@@ -11,6 +11,8 @@ import { createGateway } from './gateway.mjs'
 import { createSnapshots, defaultFiles } from './snapshot.mjs'
 import { createUsage } from './usage.mjs'
 import { createCatalog } from './catalog.mjs'
+import { createCapabilities } from './capabilities.mjs'
+import { renderModels, syncProfile } from './dsh-models.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const RENDERER = join(HERE, 'renderer')
@@ -205,6 +207,9 @@ let snapshotTimer = null
 let usage = null
 let catalog = null
 let ledgerTimer = null
+/* What each model can do, joined from the pack's model lists and the pool lanes' effort rungs;
+   and the writer that puts that answer into DeepSeek Harness's profile. */
+let capabilities = null
 /* ③ A probe run is started by the UI and then polled: 70 models at 6 in parallel takes minutes,
    longer than any sane HTTP request. One run at a time keeps the measurement honest. */
 let probeJob = null
@@ -314,6 +319,20 @@ async function boot() {
   // reasoning-only, latency, failures) and remembers the user's favourite / alias / hidden flags.
   usage = createUsage({ dir: join(dataDir, 'usage') })
   catalog = createCatalog({ file: join(dataDir, 'catalog.json'), log: (line) => console.log('[xiom] ' + line) })
+  /* ④ Capability catalogue: DSH keeps a static snapshot of XIOM's models, so it cannot know which
+     ones still answer, nor that they reason at all. This joins the pack's per-provider model lists
+     with the pool lanes' supportedEfforts, and dsh-models.mjs writes the result into the profile. */
+  capabilities = createCapabilities({
+    base: 'http://127.0.0.1:' + (ws?.port ?? 8325),
+    stateFile: join(dshHome, 'channel-pack', 'state.json'),
+    exposed: async () => { try { return await gateway.listModels() } catch { return [] } },
+    cooling: () => new Set((catalog?.cooling(Date.now()) ?? []).map((entry) => entry.id)),
+    log: (line) => console.warn('[xiom] ' + line),
+  })
+  /* Warm the capability catalogue in the background at boot: a cold build is 4-13s (the pack
+     answers one RPC per channel, and buddy alone can need 7s), so the first press of "模型"
+     would otherwise sit on a blank panel. */
+  void capabilities.snapshot().catch(() => {})
   try { usage.prune() } catch (e) { console.warn('[xiom] usage prune failed', e?.message) }
   ledgerTimer = setInterval(() => { try { usage.prune() } catch {} }, 6 * 60 * 60 * 1000)
   if (typeof ledgerTimer.unref === 'function') ledgerTimer.unref()
@@ -504,6 +523,63 @@ async function boot() {
       })),
     }
   }
+  // ---- ④ DeepSeek Harness 里的模型清单 --------------------------------------------------------
+  // DSH's profile carries a hand-written provider table; without contextWindow/maxTokens an entry
+  // still works, but without reasoningEfforts pi-ai treats the model as non-reasoning and the
+  // thinking dial never appears. Rewrite only the xiom provider's models list.
+  const profilePath = () => join(dshHome, 'profiles', 'desktop', 'cordis.patch.yml')
+  /* `disabled` in the pack is its own model picker, not reachability — models it marks disabled
+     answer fine (verified against glm-5.3 / deepseek-v4-pro / space-bunny). Only a dead entry, or
+     one the gateway is cooling down right now, is kept out of the list DSH gets. */
+  const dshUsable = async () => {
+    const snapshot = await capabilities.snapshot()
+    /* A model the user hid in the catalogue panel is the one exclusion that is deliberate. */
+    return { snapshot, models: snapshot.models.filter((model) => !model.dead && !model.cooling && catalog?.get(model.id)?.hidden !== true) }
+  }
+  /* How many models the profile currently declares, so the UI can say "65 → 32". */
+  const profileCount = (path) => {
+    if (!existsSync(path)) return null
+    const lines = readFileSync(path, 'utf8').split(/\r?\n/)
+    const keyAt = lines.findIndex((line) => /^\s+xiom:\s*$/.test(line))
+    if (keyAt === -1) return null
+    let count = 0
+    for (let index = keyAt + 1; index < lines.length; index += 1) {
+      const line = lines[index]
+      if (line.trim() !== '' && !/^\s*#/.test(line)) {
+        const indent = line.length - line.trimStart().length
+        const keyIndent = lines[keyAt].length - lines[keyAt].trimStart().length
+        if (indent <= keyIndent) break
+      }
+      if (/^\s*-\s+id:/.test(line)) count += 1
+    }
+    return count
+  }
+  ws.register({ kind: 'exact', path: '/xiom/dsh-models', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    const target = profilePath()
+    if (req.method === 'GET') {
+      try {
+        const { snapshot, models } = await dshUsable()
+        return json(res, 200, { ok: true, path: target, exists: existsSync(target), at: snapshot.at,
+          served: snapshot.served, usable: models.length, leftOut: snapshot.models.length - models.length,
+          declared: profileCount(target), channels: snapshot.channels, models,
+          yaml: renderModels(models).join('\n') })
+      } catch (error) { return json(res, 500, { ok: false, error: String(error?.message ?? error) }) }
+    }
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = []; for await (const c of req) chunks.push(c)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    try {
+      const { models } = await dshUsable()
+      if (patch.write !== true) return json(res, 200, { ok: true, written: false, count: models.length, yaml: renderModels(models).join('\n') })
+      if (!existsSync(target)) return json(res, 404, { ok: false, error: '找不到 DeepSeek Harness 的 profile：' + target })
+      const before = profileCount(target)
+      const result = await syncProfile({ profilePath: target, models })
+      console.log('[xiom] dsh-models: ' + before + ' → ' + result.count + ' models written to ' + target)
+      return json(res, 200, { ok: true, written: true, before, ...result })
+    } catch (error) { return json(res, 500, { ok: false, error: String(error?.message ?? error) }) }
+  } })
   ws.register({ kind: 'exact', path: '/xiom/keys', handler: async (req, res) => {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method === 'GET') return json(res, 200, keysPublic())
@@ -680,6 +756,33 @@ async function boot() {
       item.setSavePath(target)
     } catch { /* if this fails Electron uses its own routine */ }
   })
+
+  /* DSH holds a static copy of the provider table: a login refresh that brings models back stays
+     invisible there until somebody presses "同步到 DSH". Refresh it once per XIOM start, well after
+     the gateway has listed its models, and never overwrite a working list with a shrunk one. */
+  const profileAutoSync = async (tries = 1) => {
+    try {
+      const target = profilePath()
+      if (!existsSync(target)) return
+      const { models } = await dshUsable()
+      const declared = profileCount(target)
+      if (models.length === 0 || (declared !== null && declared > 0 && models.length < declared / 2)) {
+        /* On a cold start the catalogue can race the gateway's first model listing; one retry
+           after the gateway is warm is enough, and the same guard still protects a real shrink. */
+        if (tries < 2) {
+          const again = setTimeout(() => { void profileAutoSync(tries + 1) }, 30000)
+          if (typeof again.unref === 'function') again.unref()
+          return
+        }
+        console.warn('[xiom] dsh-models: auto-sync skipped (' + models.length + ' models, profile declares ' + declared + ')')
+        return
+      }
+      const result = await syncProfile({ profilePath: target, models })
+      console.log('[xiom] dsh-models: auto-synced ' + declared + ' → ' + result.count + ' models (' + result.path + ')')
+    } catch (error) { console.warn('[xiom] dsh-models: auto-sync failed: ' + String(error?.message ?? error)) }
+  }
+  const autoSyncTimer = setTimeout(() => { void profileAutoSync() }, 20000)
+  if (typeof autoSyncTimer.unref === 'function') autoSyncTimer.unref()
 
   createWindow(origin)
   createTray(origin)

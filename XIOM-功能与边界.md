@@ -55,6 +55,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | `/v1/embeddings` | POST | **501** | 见 4.1：当前没有向量渠道，明确拒绝而不是假成功；可插拔真实向量服务 |
 | `/health` | GET | 可用 | `{ok, models, responses, messages, store, embeddings, modelHealth, timeouts, listen, lan, limits}` |
 
+**思考挡位**：`/v1/responses` 的 `reasoning.effort`，以及 Anthropic `/v1/messages` 的 `thinking.budget_tokens`（≤2048→low、≤10240→medium、≤32768→high、更大→max），都会翻成上游的 `reasoning_effort`；`none`/`off` 则一个字段都不发。回包里回显 `reasoning: {effort, summary: null}`。详见 6.8。
 Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic 客户端指到 `http://127.0.0.1:8326`）+ 网关 key 即可。托盘菜单里可一键复制 `/v1/responses`、`/v1/messages` 示例。
 
 ## 4. 边界与已知限制（重要，请先读）
@@ -97,6 +98,8 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 「用量账本」只记**元数据**（模型、渠道、密钥、耗时、token、状态、错误摘要），**不记对话正文**；账本与模型目录都不在「备份」导出范围内（备份是池子的配置，这两样是宿主的副产物）。
 - 流式调用只学到 token 与延迟；「支持工具 / 只推理」这两个能力标记来自**非流式**答复（上游每帧会重复发完整工具名，流式解析故意保守，不去猜）。
 - 体检失败**一次**即进 10 分钟冷却（真实调用要连续失败两次才冷却）：体检是一次刻意的测量，不该等第二次证据。
+- 思考挡位在**不受支持时会静默退化**：上游对不认识的 `reasoning_effort` 不报错，只回落到它自己的默认值（实测 `zzz-nonsense` 与不传几乎一致）。所以「同步到 DSH」只写有依据的挡位。
+- 「同步到 DSH」改的是 DeepSeek Harness 的 profile，**必须重启 DSH 才生效**（XIOM 不会替你重启，那会杀掉正在跑的会话）；名单随池子当前暴露的模型波动（实测在 40 与 70 之间），重启 XIOM 会自动重同步一次。
 - 账本按天一个文件、保留 30 天；模型目录与账本都是本机明文文件，不加密（里面没有凭据）。
 
 ## 5. 配置文件地图
@@ -113,6 +116,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 | `%APPDATA%\XIOM\xiom\catalog.json` | 模型能力目录：实测延迟、成功/失败数、工具/只推理标记、别名/收藏/隐藏、冷却截止 | 宿主（`catalog.mjs`） |
 | `C:\Users\16400\.xdpool\aggregate.json` | 聚合渠道 store（池子真正读的那份） | 池子 |
 | `C:\Users\16400\.dsh\.xdpool\aggregate.json` | 聚合渠道（DSH 宿主那一侧的另一份，XIOM 不读，仅快照） | 池子 |
+| `C:\Users\16400\.dsh\profiles\desktop\cordis.patch.yml` | DSH 的 profile：`llm-pi-ai` 里 `xiom` provider 的模型表（上下文/最大输出/思考挡位） | DSH 自己写；「同步到 DSH」只重写其中 `models:` 一段，写前备份 `.bak-xiom-models` |
 | `C:\Users\16400\.dsh\channel-pack\state.json` | 账号索引（8 个账号） | channel-pack |
 | `C:\Users\16400\.dsh\.xdpool\channel-usage.json` | 每渠道调度策略 | 池子 |
 | `C:\Users\16400\.dsh\.credentials.yaml` | 真实凭据（records + legacy refs） | channel-pack |
@@ -149,6 +153,15 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 「全量体检」用一句 `ping`（`max_tokens: 8`、`temperature: 0`）把上游全部模型量一遍（并发 6，每个 12 秒上限），面板有进度（done/total、可用/不可用），结果写进目录并**当场把失败的模型打进 10 分钟冷却**。实测 70 个模型约 75 秒，可用 43 / 不可用 27。
 - 目录跨重启保留（`catalog.json`，写入 500ms 防抖 + 原子替换）；重启后仍在冷却窗口内的模型会被自动重新置为冷却。
 - 与网关健康表的关系：健康表在内存里（`/v1/models` 的 `xiom.state` 与 `?healthy=1` 用它），目录是它的持久化影子与历史。
+
+### 6.8 同步到 DeepSeek Harness（模型清单 + 思考挡位）
+DSH 的 profile 里 `llm-pi-ai` 的 `xiom` provider 是**手写的静态快照**，每条只有 `id` 和 `name`。于是两件事同时发生：清单里混着早就死掉的模型（看不出哪个能用），而且没有 `reasoningEfforts` —— pi-ai 判定这些模型不会推理，思考挡位（off/low/medium/high…）**根本不出现在界面上**。
+两项配套修复：
+- **网关把挡位真正发下去**：`/v1/responses` 的 `reasoning.effort`、`/v1/messages` 的 `thinking.budget_tokens` 都会翻译成上游 `reasoning_effort`。实测同一句提问（buddy:auto）：不传 → 1 个推理 token / 2.9 s；传 `max` → 163 个 / 5.1 s。
+- **模型面板「同步到 DSH」**（`GET`/`POST /xiom/dsh-models`）：把 provider 表写入 profile 的 `xiom:` 段，只写网关照单里能接的（排除 `dead`、正在冷却、以及在「模型」面板里被**隐藏**的），每条带 `contextWindow` / `maxTokens` / `input`（模态）/ `reasoningEfforts`（挡位优先取池子的 `supportedEfforts`，池子没说就只给 `low/medium/high`；不自称推理的模型不写这一项）。
+- 写入安全：先备份 `cordis.patch.yml.bak-xiom-models`，再 splice → js-yaml 解析 → 结构断言（顶层是数组、找得到 `config.providers.xiom`、模型数相等、每条有 id）→ 落盘 → 读回再断言；任何一步失败立刻写回原文。只动 `xiom:` 段里的 `models:`，文件其余每一字节（含注释、CRLF、`panel` provider）原样保留。
+- 自动化：每次启动 XIOM 20 秒后自动同步一次（若新清单比现有少一半以上则跳过并记日志，避免池子刚起来还没热完就把名单写小）。
+- 未同步也不影响使用：DSH 里仍能调老清单里的模型，只是看不到新模型、也没有挡位。
 
 ### 6.5 为什么壳自己的设置不写 settings.json
 池子会用自身快照**整体重写** `settings.json`，写进去的自定义键会在下次启动被抹掉。因此壳的偏好（主题等）一律走 `ui-theme.json` 这类 sidecar。

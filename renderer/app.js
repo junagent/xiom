@@ -757,6 +757,10 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   let modelFocus = false
   let modelLive = 0
   let modelTimer = null
+  /* DSH keeps its own hand-written model table; pushing XIOM's answer into it is what makes the
+     picker honest and brings the thinking dial back. */
+  let dshNote = ''
+  let dshBusy = false
   const modelOnKey = (e) => { if (e.key === 'Escape') modelClose() }
   const modelClose = () => {
     if (modelTimer !== null) { clearTimeout(modelTimer); modelTimer = null }
@@ -768,6 +772,24 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     if (Number(entry.lastProbeAt) > 0) return entry.lastProbeOk === true ? ['体检可用', snapColors().accent] : ['体检不可用', snapColors().danger]
     if (Number(entry.okCount) > 0) return ['用过', snapColors().fg]
     return ['未测', snapColors().dim]
+  }
+  const dshSync = async () => {
+    if (dshBusy) return
+    dshBusy = true
+    dshNote = '正在写入 DeepSeek Harness 的 profile…'
+    modelShow()
+    try {
+      const answer = await fetch('/xiom/dsh-models', { method: 'POST', headers: { 'content-type': 'application/json', ...uiHeaders() }, body: JSON.stringify({ write: true }) })
+      const body = await answer.json().catch(() => ({}))
+      dshNote = body.ok === true && body.written === true
+        ? '已写入 ' + String(body.before ?? '?') + ' → ' + String(body.count) + ' 个模型（备份 ' + String(body.backup ?? '') + '）。重启 DeepSeek Harness 后生效。'
+        : '没写成：' + String(body.error ?? ('HTTP ' + answer.status))
+    } catch (error) {
+      dshNote = '没写成：' + String(error?.message ?? error)
+    } finally {
+      dshBusy = false
+      modelShow()
+    }
   }
   const modelShow = (note) => {
     if (note !== undefined) modelNote = note
@@ -791,6 +813,13 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     modelBox.appendChild(head)
     modelBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:3px 0 8px',
       '这里只列 XIOM 见过的模型（' + String(modelLive) + ' 个上游模型）。体检会用一句 ping 把上游全部模型量一遍：能出字才算可用，失败的直接进 10 分钟冷却。'))
+    /* ④ DeepSeek Harness 侧：没有 reasoningEfforts 的条目在 pi-ai 眼里就不是推理模型，
+       所以思考挡位一直不出现；清单还是手写的，死模型会一直留在选择器里。 */
+    const dshRow = snapEl('div', 'display:flex;align-items:center;gap:8px;border:1px solid ' + c.line + ';border-radius:9px;padding:7px 9px;margin:0 0 8px;background:' + c.chip)
+    dshRow.appendChild(snapEl('div', 'flex:1;font:11.5px/1.5 system-ui,sans-serif;color:' + (dshNote === '' ? c.dim : c.fg),
+      dshNote !== '' ? dshNote : '同步到 DeepSeek Harness：只写可用的模型，并带上上下文、最大输出与思考挡位。'))
+    dshRow.appendChild(snapButton(dshBusy ? '写入中…' : '同步到 DSH', false, () => { if (!dshBusy) void dshSync() }))
+    modelBox.appendChild(dshRow)
     if (modelNote !== '') modelBox.appendChild(snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line +
       ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif', modelNote))
     if (modelProbe !== null && (modelProbe.running === true || Number(modelProbe.finishedAt) > 0)) {

@@ -1008,6 +1008,9 @@ export function createGateway(options) {
     }
     if (body.parallel_tool_calls === false) chat.parallel_tool_calls = false
     if (typeof body.user === 'string') chat.user = body.user
+    /* Reasoning effort: the Responses wire says reasoning:{effort}, chat says reasoning_effort. */
+    const effort = reasoningEffortOf(body)
+    if (effort !== undefined) chat.reasoning_effort = effort
     return chat
   }
 
@@ -1018,6 +1021,29 @@ export function createGateway(options) {
     return { input_tokens: input, output_tokens: output, total_tokens: Number(usage.total_tokens ?? input + output),
       input_tokens_details: { cached_tokens: Number(usage.prompt_tokens_details?.cached_tokens ?? 0) },
       output_tokens_details: { reasoning_tokens: Number(usage.completion_tokens_details?.reasoning_tokens ?? 0) } }
+  }
+
+  /* ---- reasoning effort --------------------------------------------------------- */
+  /* Three wires name the same knob differently: Responses says reasoning:{effort}, Anthropic says
+     thinking:{budget_tokens}, and the pool (chat) says reasoning_effort. Translate in one place.
+     'none'/'off' means "do not think", which is the channel default, so the field is left out. */
+  function reasoningEffortOf(body) {
+    const raw = body?.reasoning
+    const said = typeof raw === 'string' ? raw : typeof raw?.effort === 'string' ? raw.effort : undefined
+    if (typeof said !== 'string') return undefined
+    const effort = said.trim().toLowerCase()
+    if (effort === '' || effort === 'none' || effort === 'off') return undefined
+    return effort
+  }
+  /* Anthropic budget tokens to the nearest effort rung (Claude Code asks for 4096-31999). */
+  function anthropicThinkingEffort(thinking) {
+    if (thinking == null || thinking.type !== 'enabled') return undefined
+    const budget = Number(thinking.budget_tokens ?? 0)
+    if (!Number.isFinite(budget) || budget <= 0) return 'medium'
+    if (budget <= 2048) return 'low'
+    if (budget <= 10240) return 'medium'
+    if (budget <= 32768) return 'high'
+    return 'max'
   }
 
   function completedResponse(completion, body, id) {
@@ -1037,9 +1063,11 @@ export function createGateway(options) {
         call_id: call.id ?? ('call_' + randomUUID().replace(/-/g, '').slice(0, 24)),
         name: call.function?.name ?? '', arguments: call.function?.arguments ?? '' })
     }
+    const asked = reasoningEffortOf(body)
     return { id, object: 'response', created_at: Math.floor(Date.now() / 1000), status: 'completed', model: body.model,
       output, output_text: text, parallel_tool_calls: body.parallel_tool_calls !== false,
       tool_choice: body.tool_choice ?? 'auto', tools: body.tools ?? [],
+      reasoning: asked === undefined ? null : { effort: asked, summary: null },
       usage: usageToResponses(completion?.usage) }
   }
 
@@ -1078,7 +1106,8 @@ export function createGateway(options) {
       res.write('event: ' + type + '\n' + 'data: ' + JSON.stringify({ type, sequence_number: sequence++, ...payload }) + '\n\n')
     }
     const shell = { id, object: 'response', created_at: Math.floor(Date.now() / 1000), model: body.model, output: [], status: 'in_progress',
-      store: body.store !== false, previous_response_id: previousId === '' ? null : previousId }
+      store: body.store !== false, previous_response_id: previousId === '' ? null : previousId,
+      reasoning: reasoningEffortOf(body) === undefined ? null : { effort: reasoningEffortOf(body), summary: null } }
     send('response.created', { response: shell })
     send('response.in_progress', { response: shell })
 
@@ -1281,6 +1310,9 @@ export function createGateway(options) {
     const choice = anthropicToolChoice(body.tool_choice)
     if (choice !== undefined) chat.tool_choice = choice
     if (body.disable_parallel_tool_use === true) chat.parallel_tool_calls = false
+    /* Claude Code asks for thinking with budget_tokens; the pool speaks reasoning_effort. */
+    const effort = anthropicThinkingEffort(body.thinking)
+    if (effort !== undefined) chat.reasoning_effort = effort
     return chat
   }
 

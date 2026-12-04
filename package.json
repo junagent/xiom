@@ -54,6 +54,7 @@
     "@deepseek-ai/schemastery": "^3.19.0",
     "@earendil-works/pi-ai": "0.85.1",
     "dsh-xdpool": "3.0.7",
+    "js-yaml": "^4.3.2",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
@@ -76,6 +77,8 @@
       "snapshot.mjs",
       "usage.mjs",
       "catalog.mjs",
+      "capabilities.mjs",
+      "dsh-models.mjs",
       "renderer/**/*",
       "package.json",
       "node_modules/**/*",
