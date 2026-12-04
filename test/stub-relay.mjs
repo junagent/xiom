@@ -13,6 +13,12 @@ const tail = (finish = 'stop') => frame({
   choices: [{ index: 0, delta: {}, finish_reason: finish }],
   usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 },
 })
+/* 有些渠道会把「缓存命中」与「推理 token」放在嵌套对象里，账本要能把它们取出来。 */
+const detailUsage = {
+  prompt_tokens: 7, completion_tokens: 3, total_tokens: 10,
+  prompt_tokens_details: { cached_tokens: 4 },
+  completion_tokens_details: { reasoning_tokens: 2 },
+}
 const completion = (message, finish = 'stop') => ({
   id: 'chatcmpl-stub', object: 'chat.completion', created: 1700000000, model: 'stub',
   choices: [{ index: 0, message: { role: 'assistant', ...message }, finish_reason: finish }],
@@ -20,7 +26,7 @@ const completion = (message, finish = 'stop') => ({
 })
 
 export async function startStubRelay() {
-  const state = { hits: 0, aborted: 0, models: ['stub:chat', 'stub:tools', 'stub:think', 'stub:slow'] }
+  const state = { hits: 0, aborted: 0, models: ['stub:chat', 'stub:tools', 'stub:think', 'stub:slow', 'stub:cached'] }
   const server = createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
       const body = JSON.stringify({ object: 'list', data: state.models.map((id) => ({ id, object: 'model', owned_by: 'stub' })) })
@@ -51,6 +57,12 @@ export async function startStubRelay() {
 
       const toolCalls = [{ index: 0, id: 'chatcmpl-tool-abc', type: 'function', function: { name: 'read_file', arguments: '{"path":"C:/tmp/h.txt"}' } }]
       if (!streaming) {
+        if (model === 'stub:cached') {
+          const payload = JSON.stringify({ id: 'chatcmpl-stub', object: 'chat.completion', created: 1700000000, model: 'stub',
+            choices: [{ index: 0, message: { role: 'assistant', content: '缓存与推理都上报了' }, finish_reason: 'stop' }], usage: detailUsage })
+          res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) })
+          return res.end(payload)
+        }
         const answer = model === 'stub:tools'
           ? completion({ content: '', tool_calls: toolCalls }, 'tool_calls')
           : model === 'stub:think'
@@ -83,6 +95,16 @@ export async function startStubRelay() {
         write(frame(chunk({ reasoning_content: '，答案是四十二', tool_calls: [] })))
         await wait(20)
         write(tail('stop'))
+        write('data: [DONE]\n\n')
+        return res.end()
+      }
+      if (model === 'stub:cached') {
+        write(frame(chunk({ content: '缓存与推理都上报了', tool_calls: [] })))
+        await wait(20)
+        write(frame({
+          id: 'chatcmpl-stub', object: 'chat.completion.chunk', model: 'stub',
+          choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: detailUsage,
+        }))
         write('data: [DONE]\n\n')
         return res.end()
       }

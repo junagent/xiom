@@ -69,7 +69,7 @@ test('用量账本：按天落盘、按模型/密钥/渠道归因、导出 CSV�
   assert.equal(usage.breakdown(1, 'path')[0].name, '/v1/chat/completions')
 
   const csv = usage.csv(30).split('\n')
-  assert.equal(csv[0], 'day,model,channel,calls,failed,input_tokens,output_tokens,avg_ttfb_ms,avg_ms')
+  assert.equal(csv[0], 'day,model,channel,calls,failed,input_tokens,output_tokens,reasoning_tokens,cached_tokens,avg_tps,avg_ttfb_ms,avg_ms')
   assert.ok(csv.some((line) => line.indexOf('stub:chat') !== -1))
 
   /* 保留期外的那天文件会被删掉，但账本本身不会因为旧数据而崩。 */
@@ -77,6 +77,31 @@ test('用量账本：按天落盘、按模型/密钥/渠道归因、导出 CSV�
   assert.equal(usage.stats().days, 2)
   usage.prune()
   assert.equal(usage.stats().days, 1)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('用量账本：推理/缓存 token 与解码速率（tok/s）', () => {
+  const dir = join(temp(), 'usage')
+  const usage = createUsage({ dir, keepDays: 30 })
+  const at = Date.now()
+  /* 一条足够长的回答：400ms 出首字节、600ms 吐 60 个 token，其中 40 是推理、30 命中缓存。 */
+  usage.record({ t: at, path: '/v1/chat/completions', model: 'stub:cached', keyLabel: '主密钥', status: 200, ms: 1000, ttfbMs: 400, inputTokens: 100, outputTokens: 60, reasoningTokens: 40, cachedTokens: 30 })
+  /* 40ms 出 12 个 token 不是「三百 tok/s 的神模型」，是测量误差，不能算进解码速率。 */
+  usage.record({ t: at, path: '/v1/chat/completions', model: 'stub:chat', keyLabel: '主密钥', status: 200, ms: 40, ttfbMs: 20, inputTokens: 8, outputTokens: 12 })
+
+  const totals = usage.totals(1)
+  assert.equal(totals.reasoningTokens, 40)
+  assert.equal(totals.cachedTokens, 30)
+  assert.equal(totals.avgTps, 100, '解码速率只按「首字节之后、样本足够长」的调用算')
+  assert.equal(totals.tokens, 180)
+
+  assert.equal(usage.perDay(1)[0].avgTps, 100)
+  const byModel = usage.breakdown(1, 'model')
+  assert.equal(byModel.find((row) => row.name === 'stub:cached').avgTps, 100)
+  assert.equal(byModel.find((row) => row.name === 'stub:chat').avgTps, null)
+
+  const csv = usage.csv(30).split('\n')
+  assert.ok(csv.some((line) => line.indexOf('stub:cached') !== -1 && line.indexOf(',40,30,100,') !== -1), '导出要带上推理/缓存/解码三列')
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -146,6 +171,20 @@ test('网关：每次调用落一行账、把学到的能力写进目录、体�
     assert.equal(byModel[0].name, 'stub:chat')
     assert.equal(catalog.get('stub:chat').okCount, 1)
     assert.equal(catalog.get('stub:tools').supportsTools, true, '出过工具调用就该被记成支持工具')
+
+    /* 缓存命中与推理 token 藏在 usage 的嵌套对象里，两条链路都要取到：proxy 原样转发的
+       /v1/chat/completions，以及我们翻译的 /v1/messages（走 chatOnce 折叠 SSE）。 */
+    const cachedChat = await send(base, '/v1/chat/completions', { method: 'POST', body: { model: 'stub:cached', messages: [{ role: 'user', content: 'ping' }] } })
+    assert.equal(cachedChat.status, 200)
+    const cachedMessage = await send(base, '/v1/messages', { method: 'POST', body: { model: 'stub:cached', max_tokens: 32, messages: [{ role: 'user', content: 'ping' }] } })
+    assert.equal(cachedMessage.status, 200)
+    await sleep(80)
+    const detailRows = usage.recent(20).filter((row) => row.model === 'stub:cached')
+    assert.equal(detailRows.length, 2)
+    for (const row of detailRows) {
+      assert.equal(row.cachedTokens, 4, row.path + ' 必须读出 cached_tokens')
+      assert.equal(row.reasoningTokens, 2, row.path + ' 必须读出 reasoning_tokens')
+    }
 
     /* 收藏 / 别名 / 隐藏 会立刻反映在 /v1/models 上。 */
     catalog.patch('stub:chat', { alias: '快模型', favorite: true })

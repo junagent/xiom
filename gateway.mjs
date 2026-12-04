@@ -174,13 +174,32 @@ export function createGateway(options) {
      is parked on the response and written to the ledger when it closes. */
   const traceOf = (res) => {
     if (res.xiomTrace === undefined) {
-      res.xiomTrace = { model: '', channel: '', ttfbMs: null, inputTokens: 0, outputTokens: 0, error: '', stream: false, aborted: false }
+      res.xiomTrace = { model: '', channel: '', ttfbMs: null, inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0, error: '', stream: false, aborted: false }
     }
     return res.xiomTrace
   }
+  /* A usage block carries two more numbers worth keeping: how many prompt tokens came
+     straight out of a provider-side cache, and how many of the completion tokens were
+     reasoning. Both live in nested objects (prompt_tokens_details / completion_tokens_details),
+     which a brace-free regex cannot reach, so they are picked up by name instead —
+     these keys do not appear anywhere else in a chat payload. */
+  const tokenField = (raw, key) => {
+    const hit = new RegExp('"' + key + '"\\s*:\\s*(\\d+)').exec(raw)
+    return hit === null ? 0 : Number(hit[1])
+  }
   const usageOf = (text) => {
-    const numbers = /"usage"\s*:\s*\{[^{}]*"prompt_tokens"\s*:\s*(\d+)[^{}]*"completion_tokens"\s*:\s*(\d+)/.exec(String(text))
-    return numbers === null ? null : { input: Number(numbers[1]), output: Number(numbers[2]) }
+    const raw = String(text)
+    const numbers = /"usage"\s*:\s*\{[\s\S]{0,600}?"prompt_tokens"\s*:\s*(\d+)[\s\S]{0,300}?"completion_tokens"\s*:\s*(\d+)/.exec(raw)
+    if (numbers === null) return null
+    const cached = tokenField(raw, 'cached_tokens') || tokenField(raw, 'prompt_cache_hit_tokens') || tokenField(raw, 'cache_read_input_tokens')
+    return { input: Number(numbers[1]), output: Number(numbers[2]), cached, reasoning: tokenField(raw, 'reasoning_tokens') }
+  }
+  const applyUsage = (trace, seen) => {
+    if (seen === null) return
+    trace.inputTokens = seen.input
+    trace.outputTokens = seen.output
+    trace.cachedTokens = seen.cached
+    trace.reasoningTokens = seen.reasoning
   }
   const healthEntry = (model) => {
     let h = modelHealth.get(model)
@@ -491,8 +510,7 @@ export function createGateway(options) {
           const tail = fold.flush()
           if (tail !== '' && !res.destroyed) res.write(tail)
           if (!res.destroyed) res.end()
-          const seen = usageOf(tailWindow)
-          if (seen !== null) { const trace = traceOf(res); trace.inputTokens = seen.input; trace.outputTokens = seen.output }
+          applyUsage(traceOf(res), usageOf(tailWindow))
           if (failed) traceOf(res).error = reasonText(tailWindow) || 'upstream answered ' + code
           settle(!parkable, 'upstream answered ' + code)
         })
@@ -512,8 +530,7 @@ export function createGateway(options) {
           if (folded !== null) { payload = Buffer.from(folded, 'utf8'); delete outHeaders['content-encoding'] }
         }
         if (!failed) {
-          const seen = usageOf(payload.toString('utf8'))
-          if (seen !== null) { const trace = traceOf(res); trace.inputTokens = seen.input; trace.outputTokens = seen.output }
+          applyUsage(traceOf(res), usageOf(payload.toString('utf8')))
           /* The answer itself is capability data, and chat/completions is the one path that is
              forwarded rather than rebuilt — so the same lesson the one-shot path learns has to
              be learned here, from the body we already hold in memory. */
@@ -767,6 +784,8 @@ export function createGateway(options) {
             if (usage !== undefined && usage !== null) {
               trace.inputTokens = Math.max(0, Math.round(Number(usage.prompt_tokens ?? 0)) || 0)
               trace.outputTokens = Math.max(0, Math.round(Number(usage.completion_tokens ?? 0)) || 0)
+              trace.cachedTokens = Math.max(0, Math.round(Number(usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? 0)) || 0)
+              trace.reasoningTokens = Math.max(0, Math.round(Number(usage.completion_tokens_details?.reasoning_tokens ?? 0)) || 0)
             }
           } else trace.error = String(value?.message ?? value).slice(0, 200)
         }
@@ -914,6 +933,8 @@ export function createGateway(options) {
           if (trace !== null && event.usage !== undefined && event.usage !== null) {
             trace.inputTokens = Math.max(trace.inputTokens, Math.round(Number(event.usage.prompt_tokens ?? 0)) || 0)
             trace.outputTokens = Math.max(trace.outputTokens, Math.round(Number(event.usage.completion_tokens ?? 0)) || 0)
+            trace.cachedTokens = Math.max(trace.cachedTokens, Math.round(Number(event.usage.prompt_tokens_details?.cached_tokens ?? event.usage.prompt_cache_hit_tokens ?? 0)) || 0)
+            trace.reasoningTokens = Math.max(trace.reasoningTokens, Math.round(Number(event.usage.completion_tokens_details?.reasoning_tokens ?? 0)) || 0)
           }
           try { onEvent(event) } catch { /* a handler that throws must not kill the stream */ }
         }
@@ -1656,6 +1677,8 @@ export function createGateway(options) {
             ttfbMs: trace.ttfbMs ?? null,
             inputTokens: trace.inputTokens ?? 0,
             outputTokens: trace.outputTokens ?? 0,
+            cachedTokens: trace.cachedTokens ?? 0,
+            reasoningTokens: trace.reasoningTokens ?? 0,
             stream: trace.stream === true,
             aborted: trace.aborted === true,
             error: trace.error ?? '',

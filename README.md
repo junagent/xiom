@@ -10,7 +10,8 @@ XIOM 是基于开源项目 [dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)�
 - **聚合渠道**：77 家外部厂商填 API Key 即接入
 - **路由**：把多个模型串成一条链（兜底 / 轮转），被限流自动切下一个
 - **网关**：本机 OpenAI / Anthropic 兼容端点 `http://127.0.0.1:8326/v1`，固定密钥，可对局域网开放
-- **数据看板 / 备份**：用量统计、加密导出恢复
+- **用量 / 渠道明细**：落盘 30 天的调用账本（按模型、密钥、渠道、协议归因，含推理与缓存 token、解码 tok/s、导出 CSV），外加上游自己的内存渠道明细（最近 2000 次、重启清零）
+- **备份**：加密导出/导入整份配置
 
 ## 网关协议
 
@@ -45,7 +46,7 @@ Electron 主进程 (main.mjs)
 npm install --legacy-peer-deps
 npm run build:renderer   # 打包 react 到 renderer/vendor.js
 npm start                # 开发运行
-npm test                 # 25 条协议契约测试（约 2 秒，不联网、不碰账号池）
+npm test                 # 29 条契约测试（约 2 秒，不联网、不碰账号池）
 npm run dist             # 生成安装包到 release/
 ```
 

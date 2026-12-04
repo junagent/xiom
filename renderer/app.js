@@ -563,7 +563,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   if (keyTrigger !== null) keyTrigger.addEventListener('click', (e) => { e.preventDefault(); keyOpen() })
   new MutationObserver(() => { if (keyBox !== null) keyShow() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
   // ---- ① 用量账本面板 ---------------------------------------------------------------
-  // 池子的「数据看板」只保留内存里最近 2000 次调用、重启即清零，回答不了「昨天谁烧了多少」。
+  // 池子的「渠道明细」只保留内存里最近 2000 次调用、重启即清零，回答不了「昨天谁烧了多少」。
   // 壳把每次调用写进 usage-YYYY-MM-DD.jsonl（只有元数据，没有对话正文），这里负责看和导出。
   const usageFmt = (n) => {
     const v = Number(n === undefined || n === null ? 0 : n)
@@ -576,6 +576,8 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   /* An empty day has no success rate at all — printing 0.0% would read like a failure. */
   const usagePct = (n) => (n === null || n === undefined || String(n).trim() === '' || !Number.isFinite(Number(n)) ? '—' : Number(n).toFixed(1) + '%')
   const usageBytes = (n) => (Number(n) < 1024 ? String(Number(n) || 0) + ' B' : (Number(n) / 1024).toFixed(1) + ' KB')
+  /* Decode rate only exists when a call actually decoded after its first byte. */
+  const usageTps = (n) => (n === null || n === undefined || !Number.isFinite(Number(n)) || Number(n) <= 0 ? '—' : Number(n).toFixed(1) + ' tok/s')
   let usageBox = null
   let usageData = null
   let usageNote = ''
@@ -632,7 +634,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     head.appendChild(x)
     usageBox.appendChild(head)
     usageBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:3px 0 8px',
-      '只记元数据（模型、渠道、密钥、耗时、token），不存对话正文；按天落盘，保留 ' + String(usageData === null ? 30 : (usageData.keepDays ?? 30)) + ' 天。'))
+      '只记元数据（模型、渠道、密钥、耗时、token），不存对话正文；按天落盘，保留 ' + String(usageData === null ? 30 : (usageData.keepDays ?? 30)) + ' 天。本页是落盘账本；渠道级的区域视图、重试成功率与缓存明细在侧栏「渠道明细」（上游页，仅内存、重启清零）。'))
     if (usageNote !== '') usageBox.appendChild(snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line +
       ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif', usageNote))
     if (usageData === null) return
@@ -642,6 +644,9 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     chips.appendChild(usageChip('失败 ' + usageFmt(totals.failed), Number(totals.failed) > 0 ? c.danger : c.dim))
     chips.appendChild(usageChip('成功率 ' + usagePct(totals.okRate), Number(totals.okRate) >= 95 ? c.accent : c.fg))
     chips.appendChild(usageChip('入 ' + usageFmt(totals.inputTokens) + ' / 出 ' + usageFmt(totals.outputTokens) + ' tokens'))
+    if (Number(totals.reasoningTokens) > 0) chips.appendChild(usageChip('其中推理 ' + usageFmt(totals.reasoningTokens) + ' tokens', c.accent))
+    if (Number(totals.cachedTokens) > 0) chips.appendChild(usageChip('缓存命中 ' + usageFmt(totals.cachedTokens) + ' tokens', c.accent))
+    chips.appendChild(usageChip('解码 ' + usageTps(totals.avgTps)))
     chips.appendChild(usageChip('首字节 ' + usageMs(totals.avgTtfbMs)))
     chips.appendChild(usageChip('全程 ' + usageMs(totals.avgMs)))
     usageBox.appendChild(chips)
@@ -665,6 +670,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       if (row.calls > 0) line.appendChild(usageChip(usageFmt(row.calls) + ' 次'))
       line.appendChild(usageChip(usagePct(row.okRate), Number(row.okRate) >= 95 ? c.accent : (Number(row.okRate) >= 70 ? c.fg : c.danger)))
       line.appendChild(usageChip(usageFmt(row.inputTokens) + '/' + usageFmt(row.outputTokens)))
+      if (row.avgTps !== null && row.avgTps !== undefined) line.appendChild(usageChip(usageTps(row.avgTps)))
       line.appendChild(usageChip(usageMs(row.avgTtfbMs)))
       line.appendChild(snapEl('div', 'flex:1'))
       if (row.topError) {

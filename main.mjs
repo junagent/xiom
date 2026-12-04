@@ -308,7 +308,7 @@ async function boot() {
   if (typeof snapshotTimer.unref === 'function') snapshotTimer.unref()
 
   // ---- ① 用量账本 + ② 模型能力目录 ------------------------------------------------------
-  // The pool's 数据看板 keeps the last 2000 calls in memory and forgets them on restart, so it
+  // The pool's 渠道明细 page keeps the last 2000 calls in memory and forgets them on restart, so it
   // cannot answer "who burned the quota on Tuesday". The ledger appends one metadata line per
   // finished call to usage-YYYY-MM-DD.jsonl; the catalogue learns per-model capability (tools,
   // reasoning-only, latency, failures) and remembers the user's favourite / alias / hidden flags.

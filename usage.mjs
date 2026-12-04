@@ -52,6 +52,8 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       ttfbMs: entry?.ttfbMs == null ? null : int(entry.ttfbMs),
       inputTokens: int(entry?.inputTokens),
       outputTokens: int(entry?.outputTokens),
+      reasoningTokens: int(entry?.reasoningTokens),
+      cachedTokens: int(entry?.cachedTokens),
       stream: entry?.stream === true,
       aborted: entry?.aborted === true,
       error: text(entry?.error),
@@ -111,13 +113,22 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
     return rows
   }
 
-  const empty = () => ({ calls: 0, failed: 0, aborted: 0, inputTokens: 0, outputTokens: 0, ttfbSum: 0, ttfbCount: 0, msSum: 0, models: new Set() })
+  const empty = () => ({ calls: 0, failed: 0, aborted: 0, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cachedTokens: 0,
+    ttfbSum: 0, ttfbCount: 0, msSum: 0, decodeMs: 0, decodeTokens: 0, models: new Set() })
   function add(bucket, row) {
     bucket.calls += 1
     if (row.status >= 400) bucket.failed += 1
     if (row.aborted) bucket.aborted += 1
     bucket.inputTokens += row.inputTokens
     bucket.outputTokens += row.outputTokens
+    bucket.reasoningTokens += row.reasoningTokens
+    bucket.cachedTokens += row.cachedTokens
+    /* A decode rate only means something when the answer actually decoded after the first
+       byte: a 40 ms call that emitted 12 tokens is a measurement artefact, not a fast model. */
+    if (row.ttfbMs !== null && row.outputTokens > 0 && row.ms - row.ttfbMs >= 200) {
+      bucket.decodeMs += row.ms - row.ttfbMs
+      bucket.decodeTokens += row.outputTokens
+    }
     bucket.msSum += row.ms
     if (row.ttfbMs !== null) { bucket.ttfbSum += row.ttfbMs; bucket.ttfbCount += 1 }
     if (row.model !== '') bucket.models.add(row.model)
@@ -131,7 +142,10 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       okRate: bucket.calls === 0 ? null : Math.round(((bucket.calls - bucket.failed) / bucket.calls) * 1000) / 10,
       inputTokens: bucket.inputTokens,
       outputTokens: bucket.outputTokens,
+      reasoningTokens: bucket.reasoningTokens,
+      cachedTokens: bucket.cachedTokens,
       tokens: bucket.inputTokens + bucket.outputTokens,
+      avgTps: bucket.decodeMs >= 200 ? Math.round((bucket.decodeTokens / bucket.decodeMs) * 10000) / 10 : null,
       avgTtfbMs: bucket.ttfbCount === 0 ? null : Math.round(bucket.ttfbSum / bucket.ttfbCount),
       avgMs: bucket.calls === 0 ? null : Math.round(bucket.msSum / bucket.calls),
       models: bucket.models.size,
@@ -186,7 +200,7 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
   }
 
   function csv(days = 30, now = Date.now()) {
-    const header = ['day', 'model', 'channel', 'calls', 'failed', 'input_tokens', 'output_tokens', 'avg_ttfb_ms', 'avg_ms']
+    const header = ['day', 'model', 'channel', 'calls', 'failed', 'input_tokens', 'output_tokens', 'reasoning_tokens', 'cached_tokens', 'avg_tps', 'avg_ttfb_ms', 'avg_ms']
     const lines = [header.join(',')]
     for (const day of windowDays(days, now)) {
       const buckets = new Map()
@@ -199,7 +213,7 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       for (const [model, bucket] of buckets) {
         const stat = finish(bucket)
         const row = [day, model, channelOf(model), stat.calls, stat.failed, stat.inputTokens, stat.outputTokens,
-          stat.avgTtfbMs ?? '', stat.avgMs ?? '']
+          stat.reasoningTokens, stat.cachedTokens, stat.avgTps ?? '', stat.avgTtfbMs ?? '', stat.avgMs ?? '']
         lines.push(row.map((cell) => {
           const value = String(cell)
           return /[",\n]/.test(value) ? '"' + value.replace(/"/g, '""') + '"' : value
