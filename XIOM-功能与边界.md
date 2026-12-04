@@ -53,7 +53,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | `/v1/messages` | POST | 可用 | Anthropic 协议（Claude Code / Cline 直连）；流式/非流式、`tool_use`、`ping` 心跳 |
 | `/v1/messages/count_tokens` | POST | 可用 | 估算值（JSON 长度 / 4），非真实分词 |
 | `/v1/embeddings` | POST | **501** | 见 4.1：当前没有向量渠道，明确拒绝而不是假成功；可插拔真实向量服务 |
-| `/health` | GET | 可用 | `{ok, models, responses, messages, store, embeddings, modelHealth, timeouts, listen, lan, limits}` |
+| `/health` | GET | 可用 | `{ok, models, responses, messages, store, embeddings, modelHealth, channels, channelLimits, timeouts, listen, lan, limits}` |
 
 **思考挡位**：`/v1/responses` 的 `reasoning.effort`，以及 Anthropic `/v1/messages` 的 `thinking.budget_tokens`（≤2048→low、≤10240→medium、≤32768→high、更大→max），都会翻成上游的 `reasoning_effort`；`none`/`off` 则一个字段都不发。回包里回显 `reasoning: {effort, summary: null}`。详见 6.8。
 Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic 客户端指到 `http://127.0.0.1:8326`）+ 网关 key 即可。托盘菜单里可一键复制 `/v1/responses`、`/v1/messages` 示例。
@@ -101,6 +101,9 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 思考挡位在**不受支持时会静默退化**：上游对不认识的 `reasoning_effort` 不报错，只回落到它自己的默认值（实测 `zzz-nonsense` 与不传几乎一致）。所以「同步到 DSH」只写有依据的挡位。
 - 「同步到 DSH」改的是 DeepSeek Harness 的 profile，**必须重启 DSH 才生效**（XIOM 不会替你重启，那会杀掉正在跑的会话）；名单随池子当前暴露的模型波动（实测在 40 与 70 之间），重启 XIOM 会自动重同步一次。
 - 账本按天一个文件、保留 30 天；模型目录与账本都是本机明文文件，不加密（里面没有凭据）。
+- 非流式请求有 120 秒的「整段回答」上限（超时即 504）：如果要让模型写很长的非流式内容，请改用流式，或调大 `XIOM_GATEWAY_NONSTREAM_MS`。
+- 渠道熔断是**本机进程内**的判断（内存计数 + 目录冷却），重启 XIOM 会清掉失败计数（冷却截止时间仍在目录里）。
+- 渠道熔断按「模型名的渠道前缀」归并，所以同一个渠道的不同账号共享这一个开关；它不区分是哪个账号坏了（账号级归因见后续计划）。
 
 ## 5. 配置文件地图
 
@@ -162,6 +165,15 @@ DSH 的 profile 里 `llm-pi-ai` 的 `xiom` provider 是**手写的静态快照**
 - 写入安全：先备份 `cordis.patch.yml.bak-xiom-models`，再 splice → js-yaml 解析 → 结构断言（顶层是数组、找得到 `config.providers.xiom`、模型数相等、每条有 id）→ 落盘 → 读回再断言；任何一步失败立刻写回原文。只动 `xiom:` 段里的 `models:`，文件其余每一字节（含注释、CRLF、`panel` provider）原样保留。
 - 自动化：每次启动 XIOM 20 秒后自动同步一次（若新清单比现有少一半以上则跳过并记日志，避免池子刚起来还没热完就把名单写小）。
 - 未同步也不影响使用：DSH 里仍能调老清单里的模型，只是看不到新模型、也没有挡位。
+
+### 6.9 死渠道快速失败 + 渠道熔断
+池子最坏的情况不是「报错」，而是**什么都不回**：凭据过期的渠道会把请求挂住（实测 `loomy:spark-x` 90 秒零字节），而原来的非流式路径只受 300 秒总超时约束——调用方在那里白等五分钟。
+- **非流式也有看门狗**：非流式没有中间字节，所以那 120 秒（`XIOM_GATEWAY_NONSTREAM_MS`）是「整段回答」的期限，超时立刻 504 `upstream_slow`，文案直接说明"这个渠道是死的不是慢的"。流式仍是三道闸：首字节 45s / 空闲 60s / 总 300s。
+- **渠道级熔断**：同一个渠道（模型名冒号前那段，如 `loomy`）连续 3 次**渠道级**硬失败（5xx / 429 / 408 / 超时 / 「无可用凭据」「余额不足」这类文案），且至少涉及 2 个模型，就把整个渠道停 10 分钟。停用期间该渠道的请求**立即** 503 `channel_cooling_down`（实测 <700ms 返回），不再逐个模型等超时；提示里会给出同家族还能用的模型。
+- 单模型连败只停那个模型（两次即冷却 10 分钟），不会被误判成渠道故障。
+- 渠道被停时，它名下的模型也会以同一截止时间写进 `catalog.json`，所以「模型」面板显示「冷却中」、`/v1/models?healthy=1` 也不再推荐它们；重启后冷却时段继续有效。
+- 流式流量现在也进健康表（此前只有非流式调用会记账，流式失败无人知晓）。
+- 可用环境变量调：`XIOM_GATEWAY_NONSTREAM_MS`（默认 120000）、`XIOM_GATEWAY_CHANNEL_FAILS`（默认 3）、`XIOM_GATEWAY_CHANNEL_COOLDOWN_MS`（默认 600000）。
 
 ### 6.5 为什么壳自己的设置不写 settings.json
 池子会用自身快照**整体重写** `settings.json`，写进去的自定义键会在下次启动被抹掉。因此壳的偏好（主题等）一律走 `ui-theme.json` 这类 sidecar。

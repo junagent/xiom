@@ -10,6 +10,7 @@ XIOM 是基于开源项目 [dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)�
 - **聚合渠道**：77 家外部厂商填 API Key 即接入
 - **路由**：把多个模型串成一条链（兜底 / 轮转），被限流自动切下一个
 - **网关**：本机 OpenAI / Anthropic 兼容端点 `http://127.0.0.1:8326/v1`，固定密钥，可对局域网开放
+- **不会白等**：非流式也有 120 秒看门狗（死渠道立刻 504，而不是等五分钟），同一个渠道连续硬失败会整体熔断 10 分钟并立即 503
 - **用量 / 渠道明细**：落盘 30 天的调用账本（按模型、密钥、渠道、协议归因，含推理与缓存 token、解码 tok/s、导出 CSV），外加上游自己的内存渠道明细（最近 2000 次、重启清零）
 - **备份**：加密导出/导入整份配置
 
@@ -22,7 +23,7 @@ XIOM 是基于开源项目 [dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)�
 | `POST /v1/responses` | OpenAI Responses；支持 `store`、`previous_response_id` 续接、`GET /v1/responses/{id}`、`…/input_items`、`DELETE` |
 | `POST /v1/messages` | Anthropic Messages（Claude Code / Cline 直连），含 `count_tokens` |
 | `POST /v1/embeddings` | 仅在配置了向量上游时转发；没有就**明确 501**，不编造向量 |
-| `GET /health` | 六条协议的路径、超时档位、并发与密钥限额 |
+| `GET /health` | 六条协议的路径、超时档位、渠道熔断状态、并发与密钥限额 |
 
 鉴权：`Authorization: Bearer <key>` 或 `x-api-key: <key>`。主密钥之外可以在顶栏「密钥」面板新建若干把，
 每把可单独设置 rpm 与并发，明文只在创建时显示一次（磁盘上只有 sha256）。

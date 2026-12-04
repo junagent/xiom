@@ -37,9 +37,12 @@ const UPSTREAM_IDLE_TIMEOUT_MS = (() => {
 
 /* ---- model health, circuit breaker, timing --------------------------------------- */
 /*
- * Two-tier timing. A streaming answer must start quickly; a non-streaming one carries no
- * intermediate bytes at all, so only its total duration can be bounded. Measured on this
- * machine: the slowest channel that did answer took 28.6s, dead channels never answered.
+ * Two-tier timing. A streaming answer must start quickly, so its first byte is bounded hard.
+ * A non-streaming answer carries no intermediate bytes at all — the pool either answers or
+ * says nothing — so the same deadline is really a deadline for the whole generation and gets
+ * a longer value; it still catches the case that hurt: measured on this machine the slowest
+ * channel that did answer took 28.6s, while a logged-out one (loomy) delivered no byte at all,
+ * and the old code made the caller wait the full 300s total for it.
  */
 const envMs = (name, fallback, min) => {
   const raw = Number.parseInt(process.env[name] ?? '', 10)
@@ -52,6 +55,13 @@ const TOTAL_TIMEOUT_MS = envMs('XIOM_GATEWAY_TOTAL_MS', 300000, 10000)
    caller gets an honest 503 in milliseconds instead of waiting out another timeout. */
 const MODEL_FAIL_LIMIT = 2
 const MODEL_COOLDOWN_MS = 10 * 60 * 1000
+/* A non-streaming call that has produced no byte at all by now is a dead channel, not a slow one. */
+const NONSTREAM_TIMEOUT_MS = Math.min(envMs('XIOM_GATEWAY_NONSTREAM_MS', 120000, 1000), TOTAL_TIMEOUT_MS - 1000)
+/* The pool groups models by channel (the part before the ':'). One channel is one account, one
+   credential, one provider — it fails as a whole, and the same failure would otherwise be paid
+   for once per model it serves. */
+const CHANNEL_FAIL_LIMIT = envMs('XIOM_GATEWAY_CHANNEL_FAILS', 3, 2)
+const CHANNEL_COOLDOWN_MS = envMs('XIOM_GATEWAY_CHANNEL_COOLDOWN_MS', 10 * 60 * 1000, 30000)
 
 /**
  * Streaming passthrough that repairs the one thing some clients cannot read: an answer that
@@ -214,6 +224,7 @@ export function createGateway(options) {
   }
   const markModelOk = (model, ms) => {
     if (model === '') return
+    markChannelOk(channelOf(model))
     const h = healthEntry(model)
     h.fails = 0
     h.until = 0
@@ -225,7 +236,7 @@ export function createGateway(options) {
   }
   /* `park` is for deliberate measurements: a probe that fails once has already told us the
      model is not answering, so it does not have to fail twice the way live traffic does. */
-  const markModelFail = (model, reason, park = false) => {
+  const markModelFail = (model, reason, park = false, status = undefined) => {
     if (model === '') return
     const h = healthEntry(model)
     h.fails += 1
@@ -234,6 +245,9 @@ export function createGateway(options) {
     if (h.fails >= MODEL_FAIL_LIMIT || park) h.until = Date.now() + MODEL_COOLDOWN_MS
     const entry = options.catalog?.note({ model, ok: false, error: h.err })
     if (entry !== undefined && entry !== null && h.until > 0) entry.coolingUntil = h.until
+    /* Judged last, on purpose: whatever trips the breaker has to be in the catalogue already,
+       otherwise closeChannel() cannot park the very model that broke the channel. */
+    markChannelFail(channelOf(model), model, reason, status)
   }
   /* Suggest a sibling that is actually answering — same model name on another channel first. */
   const suggestFor = (model) => {
@@ -255,6 +269,107 @@ export function createGateway(options) {
     const sibling = suggestFor(model)
     return 'model ' + model + ' is cooling down for ' + Math.ceil(left / 1000) + 's after ' + (h.err || 'repeated failures')
       + (sibling !== '' ? '; a channel that is answering right now: ' + sibling : '')
+  }
+
+  /* ---- channel health ------------------------------------------------------------ */
+  /*
+   * Why a second breaker. Model parking answers "this model is broken". The failures that
+   * actually cost the caller time are channel-wide: a logged-out account, an expired
+   * credential, a provider outage — and they arrive as a hang, not as an error, so parking
+   * them model by model costs one full timeout per model. Measured: loomy's credential expired
+   * 15 days ago, its 16 models still appeared in /v1/models, and loomy:spark-x answered
+   * nothing at all. A channel that fails hard on more than one model is therefore closed for
+   * ten minutes, and everything it serves answers 503 in a millisecond with the reason.
+   *
+   * The `models` set is the guard against collateral damage: three 502s on one model is a
+   * broken model, not a broken channel (trae:glm-5.4 does exactly that), so a trip needs the
+   * failures to spread over at least two models — unless the reason itself is channel-wide
+   * (credit, credentials, logged out), which is a fact about the account, not about a model.
+   */
+  const CHANNEL_WIDE = /(no usable credential|insufficient_balance|无权调用|余额|logged out|not logged in|credential (expired|dead)|token expired|unauthorized|forbidden)/i
+  const channelHealth = new Map()
+  const channelOf = (model) => (typeof model === 'string' && model.includes(':') ? model.slice(0, model.indexOf(':')) : '')
+  const channelEntry = (channel) => {
+    let h = channelHealth.get(channel)
+    if (h === undefined) { h = { fails: 0, until: 0, at: 0, err: '', models: new Set() }; channelHealth.set(channel, h) }
+    return h
+  }
+  const channelLeft = (channel) => {
+    const h = channel === '' ? undefined : channelHealth.get(channel)
+    if (h === undefined || h.until === 0) return 0
+    const left = h.until - Date.now()
+    return left > 0 ? left : 0
+  }
+  /* Which failures are about the channel rather than about the request. A malformed body or an
+     unknown model id is the caller's business and must never close a channel; a timeout, a
+     socket that never opened, a 5xx/429/408 or an out-of-credit wording is the channel's. */
+  const channelWideReason = (status, reason) => {
+    if (typeof status === 'number' && (status >= 500 || status === 429 || status === 408)) return true
+    const text = String(reason ?? '')
+    if (CHANNEL_WIDE.test(text)) return true
+    return /(timeout|timed out|silent|no first byte|no answer|ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|upstream idle)/i.test(text)
+  }
+  const markChannelOk = (channel) => {
+    const h = channel === '' ? undefined : channelHealth.get(channel)
+    if (h === undefined) return
+    h.fails = 0
+    h.until = 0
+    h.err = ''
+    h.at = Date.now()
+    h.models.clear()
+  }
+  /* Closing a channel has to be visible everywhere a model is listed, not just in this
+     process: the model panel reads the catalogue on disk. So the models that channel serves are
+     parked there with the same deadline, which also means a restart keeps them parked for the
+     remaining minutes instead of handing the caller the same dead channel. */
+  const closeChannel = (channel, until) => {
+    for (const [id, entry] of modelHealth) {
+      if (channelOf(id) === channel && entry.until < until) entry.until = until
+    }
+    const catalog = options.catalog
+    if (catalog === undefined) return
+    try {
+      let touched = false
+      for (const known of catalog.list()) {
+        const id = String(known?.id ?? '')
+        if (channelOf(id) !== channel) continue
+        const entry = catalog.get(id)
+        if (entry === null || entry === undefined || Number(entry.coolingUntil ?? 0) >= until) continue
+        entry.coolingUntil = until
+        touched = true
+      }
+      if (touched) catalog.flush?.()
+    } catch { /* a catalogue we cannot write must not break the breaker */ }
+  }
+  const markChannelFail = (channel, model, reason, status) => {
+    if (channel === '' || !channelWideReason(status, reason)) return
+    const h = channelEntry(channel)
+    h.fails += 1
+    h.at = Date.now()
+    h.err = String(reason ?? '').slice(0, 160)
+    if (model !== '') h.models.add(model)
+    if (h.fails >= CHANNEL_FAIL_LIMIT && (h.models.size >= 2 || CHANNEL_WIDE.test(h.err))) {
+      h.until = Date.now() + CHANNEL_COOLDOWN_MS
+      closeChannel(channel, h.until)
+    }
+  }
+  const channelReply = (model) => {
+    const channel = channelOf(model)
+    const left = channelLeft(channel)
+    if (left <= 0) return ''
+    const h = channelHealth.get(channel) ?? { fails: 0, err: '' }
+    const sibling = suggestFor(model)
+    return 'the ' + channel + ' channel is out of service for ' + Math.ceil(left / 1000) + 's after ' + h.fails
+      + ' failed call' + (h.fails === 1 ? '' : 's') + (h.err !== '' ? ' (' + h.err + ')' : '')
+      + (sibling !== '' ? '; a model that is answering right now: ' + sibling : '')
+  }
+  const channelReport = () => {
+    const now = Date.now()
+    const out = {}
+    for (const [channel, h] of channelHealth) {
+      out[channel] = { fails: h.fails, models: h.models.size, coolingForMs: Math.max(0, h.until - now), lastError: h.err, lastAt: h.at }
+    }
+    return out
   }
 
 
@@ -458,14 +573,17 @@ export function createGateway(options) {
     const started = Date.now()
     let firstByteMs = null
     let firstByteTimer = null
+    let answerTimer = null
     let done = false
     const clearFirstByte = () => { if (firstByteTimer !== null) { clearTimeout(firstByteTimer); firstByteTimer = null } }
-    const settle = (ok, reason) => {
+    const clearAnswer = () => { if (answerTimer !== null) { clearTimeout(answerTimer); answerTimer = null } }
+    const settle = (ok, reason, status = undefined) => {
       if (done) return
       done = true
       clearFirstByte()
+      clearAnswer()
       if (ok) markModelOk(model, firstByteMs)
-      else markModelFail(model, reason)
+      else markModelFail(model, reason, false, status)
     }
     let upstreamAnswer = null
     /* A caller that hits Esc (or whose app crashes) must not keep paying for tokens. Closing
@@ -474,6 +592,7 @@ export function createGateway(options) {
       if (done || res.writableEnded) return
       done = true
       clearFirstByte()
+      clearAnswer()
       state.stats.aborted += 1
       traceOf(res).aborted = true
       try { out.destroy(new Error('client disconnected')) } catch { /* already gone */ }
@@ -512,7 +631,7 @@ export function createGateway(options) {
           if (!res.destroyed) res.end()
           applyUsage(traceOf(res), usageOf(tailWindow))
           if (failed) traceOf(res).error = reasonText(tailWindow) || 'upstream answered ' + code
-          settle(!parkable, 'upstream answered ' + code)
+          settle(!parkable, 'upstream answered ' + code, code)
         })
         return
       }
@@ -555,12 +674,13 @@ export function createGateway(options) {
            is as final as a 500, so those park too — while a 400 caused by the caller's own
            malformed body must not take a healthy model out of service. */
         const parked = parkable || (failed && /(not found|unavailable|not service info|no usable credential|insufficient_balance|无权调用|余额)/i.test(reason))
-        settle(!parked, reason !== '' ? reason : 'upstream answered ' + code)
+        settle(!parked, reason !== '' ? reason : 'upstream answered ' + code, code)
       })
       up.on('error', (e) => settle(false, String(e?.message ?? e)))
     })
-    /* Streaming callers notice silence immediately, so bound the wait for the first byte.
-       A non-streaming answer has no intermediate bytes, so only its total is bounded. */
+    /* Streaming callers notice silence immediately, so bound the wait for the first byte. A
+       non-streaming caller cannot tell a slow answer from a dead channel, so it gets a longer
+       deadline of the same kind: the first byte is the whole answer there. */
     if (streaming) {
       firstByteTimer = setTimeout(() => {
         if (firstByteMs !== null || res.headersSent) return
@@ -568,26 +688,41 @@ export function createGateway(options) {
         state.error = 'upstream silent for ' + seconds + 's'
         traceOf(res).error = 'no first byte within ' + seconds + 's'
         state.stats.failed += 1
-        settle(false, 'no first byte within ' + seconds + 's')
+        settle(false, 'no first byte within ' + seconds + 's', 504)
         if (!res.headersSent) openaiError(res, 504, 'the channel for ' + (model === '' ? 'this request' : model) + ' did not start answering within ' + seconds + 's', 'upstream_slow')
         out.destroy(new Error('first byte timeout'))
       }, FIRST_BYTE_TIMEOUT_MS)
+    } else {
+      answerTimer = setTimeout(() => {
+        if (firstByteMs !== null || res.headersSent) return
+        const seconds = Math.round(NONSTREAM_TIMEOUT_MS / 1000)
+        state.error = 'upstream silent for ' + seconds + 's'
+        traceOf(res).error = 'no answer within ' + seconds + 's'
+        state.stats.failed += 1
+        settle(false, 'no answer within ' + seconds + 's', 504)
+        if (!res.headersSent) {
+          openaiError(res, 504, 'the channel for ' + (model === '' ? 'this request' : model) + ' sent nothing in '
+            + seconds + 's, which means the channel is dead rather than slow; use another model or raise XIOM_GATEWAY_NONSTREAM_MS', 'upstream_slow')
+        }
+        out.destroy(new Error('answer timeout'))
+      }, NONSTREAM_TIMEOUT_MS)
     }
     out.setTimeout(streaming ? STREAM_IDLE_TIMEOUT_MS : TOTAL_TIMEOUT_MS, () => {
       const seconds = Math.round((streaming ? STREAM_IDLE_TIMEOUT_MS : TOTAL_TIMEOUT_MS) / 1000)
       state.error = 'upstream idle for ' + seconds + 's'
       traceOf(res).error = 'silent for ' + seconds + 's'
       state.stats.failed += 1
-      settle(false, 'silent for ' + seconds + 's')
+      settle(false, 'silent for ' + seconds + 's', 504)
       if (!res.headersSent) openaiError(res, 504, 'the upstream channel did not answer within ' + seconds + 's', 'upstream_timeout')
       out.destroy(new Error('upstream idle timeout'))
     })
     out.on('error', (e) => {
       if (done) return
       const message = String(e?.message ?? e)
-      if (message !== 'first byte timeout' && message !== 'upstream idle timeout') state.error = message
+      const selfInflicted = message === 'first byte timeout' || message === 'upstream idle timeout' || message === 'answer timeout'
+      if (!selfInflicted) state.error = message
       traceOf(res).error = message
-      settle(false, message)
+      settle(false, message, 504)
       if (!res.headersSent) { state.stats.failed += 1; openaiError(res, 502, message, 'upstream_error') }
     })
     if (buffered !== undefined) out.end(buffered)
@@ -881,6 +1016,16 @@ export function createGateway(options) {
   function chatStream(body, onEvent, onDone, onError, clientRes) {
     const trace = clientRes === undefined ? null : traceOf(clientRes)
     const streamStarted = Date.now()
+    const streamModel = typeof body?.model === 'string' ? body.model : ''
+    /* Streaming traffic used to teach the health table nothing: only the one-shot path marked a
+       model good or bad, so a channel that hung on every streamed call stayed "unknown" for ever. */
+    let streamSettled = false
+    const streamOk = () => {
+      if (streamSettled) return
+      streamSettled = true
+      if (trace !== null && trace.error !== '') return
+      markModelOk(streamModel, trace === null ? undefined : (trace.ttfbMs ?? undefined))
+    }
     if (trace !== null) {
       trace.stream = true
       if (typeof body?.model === 'string' && body.model !== '') {
@@ -910,7 +1055,10 @@ export function createGateway(options) {
         up.on('data', (c) => chunks.push(c))
         up.on('end', () => {
           const detail = Buffer.concat(chunks).toString('utf8')
-          if (trace !== null) trace.error = upstreamErrorText(detail)
+          const reason = upstreamErrorText(detail)
+          streamSettled = true
+          if (trace !== null) trace.error = reason
+          markModelFail(streamModel, reason, false, up.statusCode ?? 500)
           onError(new Error(detail.slice(0, 400)))
         })
         return
@@ -926,7 +1074,7 @@ export function createGateway(options) {
           buffer = buffer.slice(index + 1)
           if (!line.startsWith('data:')) continue
           const data = line.slice(5).trim()
-          if (data === '[DONE]') { onDone(); return }
+          if (data === '[DONE]') { streamOk(); onDone(); return }
           let event = null
           try { event = JSON.parse(data) } catch { /* keep-alive or partial frame */ }
           if (event === null) continue
@@ -939,10 +1087,18 @@ export function createGateway(options) {
           try { onEvent(event) } catch { /* a handler that throws must not kill the stream */ }
         }
       })
-      up.on('end', () => onDone())
+      up.on('end', () => { streamOk(); onDone() })
     })
     req.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => { req.destroy(new Error('upstream idle for ' + Math.round(UPSTREAM_IDLE_TIMEOUT_MS / 1000) + 's')) })
-    req.on('error', onError)
+    req.on('error', (error) => {
+      const message = String(error?.message ?? error)
+      /* A caller who hangs up is not a sick channel. */
+      if (!/client disconnected/.test(message) && !streamSettled) {
+        streamSettled = true
+        markModelFail(streamModel, message, false, /timeout|idle/i.test(message) ? 504 : undefined)
+      }
+      onError(error)
+    })
     req.end(payload)
   }
 
@@ -1530,14 +1686,19 @@ export function createGateway(options) {
     const annotated = list.map((entry) => {
       const id = typeof entry?.id === 'string' ? entry.id : ''
       const h = id === '' ? undefined : modelHealth.get(id)
-      const left = coolingLeft(id)
-      const state = left > 0 ? 'cooling' : (h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok'))
+      const channel = channelOf(id)
+      const channelLeftMs = channelLeft(channel)
+      const left = Math.max(coolingLeft(id), channelLeftMs)
+      /* A closed channel outranks the model's own record: nothing it serves can answer. */
+      const state = channelLeftMs > 0 ? 'cooling' : (coolingLeft(id) > 0 ? 'cooling' : (h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok')))
       /* What we measured ourselves (catalog.mjs) outranks the bare pool listing: it knows the
          rolling first-byte time, whether the model ever answered, and whether the user hid it. */
       const meta = options.catalog?.get(id) ?? null
       return { ...entry, xiom: {
         state,
         coolingForMs: left,
+        channel,
+        channelCoolingForMs: channelLeftMs,
         lastTtfbMs: h?.ttfb ?? meta?.ttfbMs ?? null,
         failures: h?.fails ?? meta?.failCount ?? 0,
         alias: meta?.alias ?? '',
@@ -1557,6 +1718,7 @@ export function createGateway(options) {
       cooling: annotated.filter((e) => e.xiom.state === 'cooling').length,
       failing: annotated.filter((e) => e.xiom.state === 'failing').length,
       filter: healthyOnly ? 'healthy' : 'all',
+      channels: channelReport(),
     } })
   }
   /** Ask the relay what it knows. The probe needs the same menu the gateway serves. */
@@ -1721,7 +1883,8 @@ export function createGateway(options) {
       res.once('close', write)
     }
     if (applyCors(req, res)) return
-    if (path === '/health') return json(res, 200, { ok: true, models: '/v1/models', responses: '/v1/responses', messages: '/v1/messages', store: '/v1/responses/{id}', embeddings: '/v1/embeddings', modelHealth: '/v1/models?healthy=1', timeouts: { firstByteMs: FIRST_BYTE_TIMEOUT_MS, streamIdleMs: STREAM_IDLE_TIMEOUT_MS, totalMs: TOTAL_TIMEOUT_MS },
+    if (path === '/health') return json(res, 200, { ok: true, models: '/v1/models', responses: '/v1/responses', messages: '/v1/messages', store: '/v1/responses/{id}', embeddings: '/v1/embeddings', modelHealth: '/v1/models?healthy=1', timeouts: { firstByteMs: FIRST_BYTE_TIMEOUT_MS, streamIdleMs: STREAM_IDLE_TIMEOUT_MS, nonStreamMs: NONSTREAM_TIMEOUT_MS, totalMs: TOTAL_TIMEOUT_MS },
+      channels: channelReport(), channelLimits: { failLimit: CHANNEL_FAIL_LIMIT, cooldownMs: CHANNEL_COOLDOWN_MS },
       listen: { host: state.host, port: state.port }, lan: state.host === '0.0.0.0' ? (options.lanAddresses?.() ?? []) : [], limits: { keys: keyring().filter((k) => k?.enabled !== false).length + (state.key === '' ? 0 : 1), maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } })
     if (!state.enabled) { state.stats.failed += 1; return openaiError(res, 503, 'the XIOM gateway is switched off', 'service_unavailable') }
     const identity = identify(req)
@@ -1743,6 +1906,10 @@ export function createGateway(options) {
         try { body = JSON.parse(raw === '' ? '{}' : raw) } catch { state.stats.failed += 1; return openaiError(res, 400, 'body is not JSON', 'invalid_request_error') }
         const problem = chatBodyProblem(body)
         if (problem !== '') { state.stats.failed += 1; return openaiError(res, 400, problem, 'invalid_request_error') }
+        /* A closed channel is the bigger fact: everything it serves is unreachable, so say that
+           before blaming the one model the caller happened to pick. */
+        const chatChannel = channelReply(typeof body.model === 'string' ? body.model : '')
+        if (chatChannel !== '') { state.stats.failed += 1; return openaiError(res, 503, chatChannel, 'channel_cooling_down') }
         const chatCooling = cooldownReply(typeof body.model === 'string' ? body.model : '')
         if (chatCooling !== '') { state.stats.failed += 1; return openaiError(res, 503, chatCooling, 'model_cooling_down') }
         /* xdpoolDualTools: rewrite tools[] so every channel adapter can read the function name. */
@@ -1764,6 +1931,8 @@ export function createGateway(options) {
           return anthropicError(res, 400, 'body is not JSON')
         }
         if (COUNT_TOKENS_PATHS.has(path)) return json(res, 200, { input_tokens: estimateTokens(body) })
+        const msgChannel = channelReply(typeof body.model === 'string' ? body.model : '')
+        if (msgChannel !== '') { state.stats.failed += 1; return anthropicError(res, 503, msgChannel, 'api_error') }
         const msgCooling = cooldownReply(typeof body.model === 'string' ? body.model : '')
         if (msgCooling !== '') { state.stats.failed += 1; return anthropicError(res, 503, msgCooling, 'api_error') }
         return await handleMessages(res, body)
@@ -1776,6 +1945,8 @@ export function createGateway(options) {
         for await (const chunk of req) chunks.push(chunk)
         let body
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return openaiError(res, 400, 'body is not JSON') }
+        const respChannel = channelReply(typeof body.model === 'string' ? body.model : '')
+        if (respChannel !== '') { state.stats.failed += 1; return openaiError(res, 503, respChannel, 'channel_cooling_down') }
         const respCooling = cooldownReply(typeof body.model === 'string' ? body.model : '')
         if (respCooling !== '') { state.stats.failed += 1; return openaiError(res, 503, respCooling, 'model_cooling_down') }
         return await handleResponses(req, res, body)
