@@ -1,6 +1,7 @@
 # XIOM Desktop
 
 XIOM 是基于开源项目 [dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)（MIT）构建的**独立大模型路由桌面应用**。
+上游插件原样运行，宿主、界面、网关和运维设施是我们自己的。
 
 ## 它做什么
 
@@ -8,8 +9,22 @@ XIOM 是基于开源项目 [dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)�
 - **登录通道**：24 家厂商扫码 / 网页登录，登一次即可用其免费模型
 - **聚合渠道**：77 家外部厂商填 API Key 即接入
 - **路由**：把多个模型串成一条链（兜底 / 轮转），被限流自动切下一个
-- **网关**：本机 OpenAI 兼容端点 `http://127.0.0.1:8326/v1`，固定密钥，可对局域网开放
+- **网关**：本机 OpenAI / Anthropic 兼容端点 `http://127.0.0.1:8326/v1`，固定密钥，可对局域网开放
 - **数据看板 / 备份**：用量统计、加密导出恢复
+
+## 网关协议
+
+| 路径 | 说明 |
+| --- | --- |
+| `GET /v1/models` | 模型列表，每条带健康标记；`?healthy=1` 只看当前可用 |
+| `POST /v1/chat/completions` | OpenAI Chat Completions，流式/非流式，工具调用透传 |
+| `POST /v1/responses` | OpenAI Responses；支持 `store`、`previous_response_id` 续接、`GET /v1/responses/{id}`、`…/input_items`、`DELETE` |
+| `POST /v1/messages` | Anthropic Messages（Claude Code / Cline 直连），含 `count_tokens` |
+| `POST /v1/embeddings` | 仅在配置了向量上游时转发；没有就**明确 501**，不编造向量 |
+| `GET /health` | 六条协议的路径、超时档位、并发与密钥限额 |
+
+鉴权：`Authorization: Bearer <key>` 或 `x-api-key: <key>`。主密钥之外可以在顶栏「密钥」面板新建若干把，
+每把可单独设置 rpm 与并发，明文只在创建时显示一次（磁盘上只有 sha256）。
 
 ## 架构
 
@@ -17,8 +32,12 @@ XIOM 是基于开源项目 [dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)�
 Electron 主进程 (main.mjs)
  ├─ backend.mjs  cordis 容器 + DSH 宿主服务(llm/webServer/settings/credentials/connection)
  │               └─ 原版 dsh-xdpool 插件 apply()  → 全部 lane + OpenAI shim + LAN relay
+ ├─ gateway.mjs  对外 8326：四个协议、多密钥、限额、熔断、快照不在这里（见 snapshot.mjs）
+ ├─ snapshot.mjs 三份不可重建配置的滚动快照与一键回滚
  └─ BrowserWindow → http://127.0.0.1:<port>/  渲染原版 React 卡片 (renderer/)
 ```
+
+端口：UI `8325` · 网关 `8326` · 池子 relay `8331`（仅本机）。
 
 ## 开发
 
@@ -26,7 +45,33 @@ Electron 主进程 (main.mjs)
 npm install --legacy-peer-deps
 npm run build:renderer   # 打包 react 到 renderer/vendor.js
 npm start                # 开发运行
+npm test                 # 25 条协议契约测试（约 2 秒，不联网、不碰账号池）
 npm run dist             # 生成安装包到 release/
 ```
 
-上游插件数据目录沿用 `~/.dsh/.xdpool`（与 DSH 共享账号池、路由链、API Key）。
+`npm run strip` 会在打包前对 `node_modules/dsh-xdpool` 打一串补丁（去社区入口、改文案、修显示等），
+`predist` 已把它挂在 `dist` 之前，所以直接 `npm run dist` 即可。
+
+上游插件数据目录沿用 `~/.dsh/.xdpool`（与 DSH 共享账号池、路由链、API Key）；
+XIOM 自己的设置放 `%APPDATA%\XIOM\xiom\`（`settings.json` 会被上游整体重写，因此壳层偏好走 sidecar：
+`ui-theme.json`、`keys.json`、`embeddings.json`、`snapshots/`、`logs/`）。
+
+## 测试
+
+```sh
+npm test
+```
+
+`test/contract.test.mjs` 用 `test/stub-relay.mjs` 这个脚本化的假 relay 顶替上游，真网关跑在
+`127.0.0.1:0`，覆盖四个协议的形状、翻译、错误面，以及踩过的坑（上游每帧重复工具名、只回
+推理内容、客户端断开要中止上游、上游把错误套两层 JSON）。不依赖账号池、不联网、可重复。
+
+## 文档
+
+- [`XIOM-功能与边界.md`](XIOM-功能与边界.md)：端口、页面、协议矩阵、边界清单、配置地图、构建验收配方（随包发布）
+- [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt)：上游与 137 个随包依赖的许可声明（随包发布）
+
+## 许可
+
+上游 dsh-xdpool（MIT, XDTrees）与 vendor/channel-pack（MIT, Jet）的归属声明保留在包内；
+本仓库自有代码 `UNLICENSED`，保留一切权利。
