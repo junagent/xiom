@@ -1,5 +1,5 @@
 /** XIOM Desktop — Electron main process. */
-import { app, BrowserWindow, shell, dialog, Tray, Menu, nativeImage, clipboard, safeStorage, nativeTheme } from 'electron'
+import { app, BrowserWindow, shell, dialog, Tray, Menu, nativeImage, clipboard, safeStorage, nativeTheme, session } from 'electron'
 import { readFileSync, existsSync, mkdirSync, writeFileSync, appendFileSync, readdirSync, unlinkSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -9,6 +9,8 @@ import { createServer } from 'node:net'
 import { startBackend, enableRelay } from './backend.mjs'
 import { createGateway } from './gateway.mjs'
 import { createSnapshots, defaultFiles } from './snapshot.mjs'
+import { createUsage } from './usage.mjs'
+import { createCatalog } from './catalog.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const RENDERER = join(HERE, 'renderer')
@@ -198,6 +200,14 @@ let gateway = null
 // the per-channel usage table cannot be rebuilt once a plugin write replaces them.
 let snapshots = null
 let snapshotTimer = null
+/* ① the call ledger (per-day JSONL) and ② the model catalogue (learned capabilities). Both are
+   sidecars in the XIOM data dir: the pool owns settings.json and rewrites it wholesale. */
+let usage = null
+let catalog = null
+let ledgerTimer = null
+/* ③ A probe run is started by the UI and then polled: 70 models at 6 in parallel takes minutes,
+   longer than any sane HTTP request. One run at a time keeps the measurement honest. */
+let probeJob = null
 // Closing the window must NOT kill the gateway: XIOM is a router, and every client that points at
 // 127.0.0.1:8326 would drop the moment the last window went away. '×' hides to the tray instead;
 // the tray menu carries the real 退出. Users who want the old behaviour uncheck the tray item.
@@ -296,6 +306,17 @@ async function boot() {
   try { snapshots.create('boot') } catch (e) { console.warn('[xiom] boot snapshot failed', e?.message) }
   snapshotTimer = setInterval(() => { try { snapshots.auto() } catch {} }, 120000)
   if (typeof snapshotTimer.unref === 'function') snapshotTimer.unref()
+
+  // ---- ① 用量账本 + ② 模型能力目录 ------------------------------------------------------
+  // The pool's 数据看板 keeps the last 2000 calls in memory and forgets them on restart, so it
+  // cannot answer "who burned the quota on Tuesday". The ledger appends one metadata line per
+  // finished call to usage-YYYY-MM-DD.jsonl; the catalogue learns per-model capability (tools,
+  // reasoning-only, latency, failures) and remembers the user's favourite / alias / hidden flags.
+  usage = createUsage({ dir: join(dataDir, 'usage') })
+  catalog = createCatalog({ file: join(dataDir, 'catalog.json'), log: (line) => console.log('[xiom] ' + line) })
+  try { usage.prune() } catch (e) { console.warn('[xiom] usage prune failed', e?.message) }
+  ledgerTimer = setInterval(() => { try { usage.prune() } catch {} }, 6 * 60 * 60 * 1000)
+  if (typeof ledgerTimer.unref === 'function') ledgerTimer.unref()
   const snapshotPayload = () => ({ dir: snapshots.dir, keep: snapshots.keep, files: snapshots.status(), snapshots: snapshots.list().slice(0, 240) })
   ws.register({ kind: 'exact', path: '/xiom/snapshots', handler: async (req, res) => {
     if (snapshots === null) return json(res, 503, { error: 'snapshots not ready' })
@@ -405,6 +426,10 @@ async function boot() {
     keys: () => keysDoc.keys,
     maxConcurrent: keysDoc.maxConcurrent ?? 32,
     lanAddresses: () => lanUrls(gateway.state.port),
+    /* The gateway writes one ledger row per finished call and teaches the catalogue what each
+       model can actually do. Both are optional: without them it behaves exactly as before. */
+    usage,
+    catalog,
     log: (line) => console.log('[xiom] ' + line),
   })
   secrets.add(gatewayKey)
@@ -529,6 +554,133 @@ async function boot() {
     } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
   }})
 
+  // ---- ① 用量账本 / ② 模型能力目录 / ③ 一键体检：壳的侧栏之外再加两张自己的面板 ---------
+  // Everything here is gated on the per-launch UI token: the ledger answers "which key spent what",
+  // which is not something an arbitrary local process should be able to read.
+  const daysParam = (raw, fallback) => clampInt(raw, 1, 365, fallback)
+  ws.register({ kind: 'exact', path: '/xiom/usage', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const days = daysParam(url.searchParams.get('days'), 7)
+    const wanted = String(url.searchParams.get('by') ?? 'model')
+    const by = ['model', 'key', 'channel', 'path'].indexOf(wanted) === -1 ? 'model' : wanted
+    try {
+      json(res, 200, {
+        ok: true, days, by, keepDays: usage.keepDays,
+        stats: usage.stats(), totals: usage.totals(days),
+        perDay: usage.perDay(days), breakdown: usage.breakdown(days, by),
+        recent: usage.recent(24),
+      })
+    } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+  /* The ledger's own export: the面板 asks for a download, so it must be a real CSV body rather
+     than JSON the browser has to reshape. */
+  ws.register({ kind: 'exact', path: '/xiom/usage.csv', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    try {
+      const body = usage.csv(daysParam(url.searchParams.get('days'), 30))
+      res.setHeader('content-type', 'text/csv; charset=utf-8')
+      res.setHeader('content-disposition', 'attachment; filename="xiom-usage-' + new Date().toISOString().slice(0, 10) + '.csv"')
+      res.end(body)
+    } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+
+  // The catalogue: what each model was measured to do, plus the user's alias / favourite / hidden.
+  ws.register({ kind: 'exact', path: '/xiom/models', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method === 'GET') {
+      try { return json(res, 200, { ok: true, file: catalog.file, summary: catalog.summary(), models: catalog.list() }) }
+      catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
+    }
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = []; for await (const c of req) chunks.push(c)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    const id = String(patch.id ?? '').trim()
+    if (id === '') return json(res, 400, { error: 'id is required' })
+    try {
+      const entry = catalog.patch(id, { alias: patch.alias, favorite: patch.favorite, hidden: patch.hidden })
+      catalog.flush()
+      json(res, 200, { ok: true, model: entry, summary: catalog.summary() })
+    } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+
+  // The probe is started here and polled from there: 70 models at six in parallel outlives any
+  // sensible HTTP request, and the panel wants to show progress while it runs.
+  const startProbe = (models, timeoutMs) => {
+    const job = { running: true, startedAt: Date.now(), finishedAt: 0, total: 0, done: 0, ok: 0, failed: 0, note: '', results: [] }
+    probeJob = job
+    void (async () => {
+      try {
+        let ids = Array.isArray(models) && models.length > 0
+          ? models.filter((m) => typeof m === 'string' && m.trim() !== '').map((m) => m.trim())
+          : await gateway.listModels()
+        ids = [...new Set(ids)].slice(0, 400)
+        job.total = ids.length
+        if (ids.length === 0) { job.note = '上游没有返回任何模型。'; return }
+        /* Batches of six so the panel can show movement; the gateway caps the real concurrency. */
+        for (let i = 0; i < ids.length; i += 6) {
+          const part = await gateway.probe({ models: ids.slice(i, i + 6), concurrency: 6, timeoutMs })
+          for (const row of part.results) {
+            job.results.push(row)
+            job.done += 1
+            if (row.ok === true) job.ok += 1
+            else job.failed += 1
+          }
+        }
+        job.note = '体检完成：可用 ' + job.ok + ' 个，不可用 ' + job.failed + ' 个。'
+      } catch (e) {
+        job.note = '体检中断：' + String(e?.message ?? e)
+      } finally {
+        job.running = false
+        job.finishedAt = Date.now()
+        try { catalog.flush() } catch {}
+      }
+    })()
+    return job
+  }
+  const probePublic = () => {
+    const job = probeJob
+    if (job === null) return { running: false, startedAt: 0, finishedAt: 0, total: 0, done: 0, ok: 0, failed: 0, note: '', results: [] }
+    return {
+      running: job.running, startedAt: job.startedAt, finishedAt: job.finishedAt,
+      total: job.total, done: job.done, ok: job.ok, failed: job.failed, note: job.note,
+      results: job.results.slice().sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0)),
+    }
+  }
+  ws.register({ kind: 'exact', path: '/xiom/probe', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method === 'GET') return json(res, 200, { ok: true, summary: catalog.summary(), job: probePublic() })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    if (probeJob !== null && probeJob.running === true) return json(res, 409, { error: '体检正在进行中', job: probePublic() })
+    const chunks = []; for await (const c of req) chunks.push(c)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    const timeoutMs = clampInt(patch.timeoutMs, 3000, 60000, 12000)
+    try {
+      startProbe(patch.models, timeoutMs)
+      json(res, 200, { ok: true, job: probePublic() })
+    } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+
+  /* Downloads belong in the Downloads folder. Without a save path Electron falls back to a
+     modal save dialog, which for "export the ledger as CSV" is pure noise — and while that
+     dialog is up the file sits in the folder as an orphan .tmp. */
+  session.defaultSession.on('will-download', (event, item) => {
+    try {
+      const wanted = String(item.getFilename() ?? '').replace(/[\\/:*?"<>|]/g, '_') || 'xiom-download'
+      const dot = wanted.lastIndexOf('.')
+      const stem = dot > 0 ? wanted.slice(0, dot) : wanted
+      const ext = dot > 0 ? wanted.slice(dot) : ''
+      let target = join(app.getPath('downloads'), wanted)
+      for (let n = 1; existsSync(target) && n < 200; n += 1) target = join(app.getPath('downloads'), stem + ' (' + String(n) + ')' + ext)
+      item.setSavePath(target)
+    } catch { /* if this fails Electron uses its own routine */ }
+  })
+
   createWindow(origin)
   createTray(origin)
 }
@@ -621,4 +773,4 @@ app.whenReady().then(() => { boot().catch((e) => { console.error('[xiom] boot fa
 app.on('second-instance', () => { if (win !== null) { if (win.isMinimized()) win.restore(); win.show(); win.focus() } })
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0 && backend) createWindow('http://127.0.0.1:' + backend.webServer.port) })
-app.on('before-quit', () => { quitting = true; saveWindowState(); try { snapshots?.create('quit') } catch {} })
+app.on('before-quit', () => { quitting = true; saveWindowState(); try { snapshots?.create('quit') } catch {} ; try { catalog?.close() } catch {} })

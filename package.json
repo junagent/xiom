@@ -73,6 +73,8 @@
       "repair-accounts.mjs",
       "gateway.mjs",
       "snapshot.mjs",
+    "usage.mjs",
+    "catalog.mjs",
       "renderer/**/*",
       "package.json",
       "node_modules/**/*",

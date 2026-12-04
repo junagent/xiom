@@ -159,6 +159,29 @@ export function createGateway(options) {
   /* Per-model memory only: the gateway restarts with the app, and a stale health record
      from yesterday would park a model that has since been fixed. */
   const modelHealth = new Map()
+  /* The host keeps a measured record per model on disk (catalog.mjs); a restart reinstates only
+     the models that are still inside their cooling window, so a crash does not hand the caller
+     the same dead channel again. */
+  if (options.catalog !== undefined) {
+    const now = Date.now()
+    for (const entry of options.catalog.cooling(now)) {
+      if (modelHealth.has(entry.id)) continue
+      modelHealth.set(entry.id, { fails: 2, until: Number(entry.coolingUntil), ttfb: entry.ttfbMs ?? null,
+        at: Number(entry.lastFailAt) || now, err: String(entry.lastError ?? '') })
+    }
+  }
+  /* Everything a request learns (which model, how long the first byte took, how many tokens)
+     is parked on the response and written to the ledger when it closes. */
+  const traceOf = (res) => {
+    if (res.xiomTrace === undefined) {
+      res.xiomTrace = { model: '', channel: '', ttfbMs: null, inputTokens: 0, outputTokens: 0, error: '', stream: false, aborted: false }
+    }
+    return res.xiomTrace
+  }
+  const usageOf = (text) => {
+    const numbers = /"usage"\s*:\s*\{[^{}]*"prompt_tokens"\s*:\s*(\d+)[^{}]*"completion_tokens"\s*:\s*(\d+)/.exec(String(text))
+    return numbers === null ? null : { input: Number(numbers[1]), output: Number(numbers[2]) }
+  }
   const healthEntry = (model) => {
     let h = modelHealth.get(model)
     if (h === undefined) { h = { fails: 0, until: 0, ttfb: null, at: 0, err: '' }; modelHealth.set(model, h) }
@@ -178,14 +201,20 @@ export function createGateway(options) {
     h.err = ''
     h.at = Date.now()
     if (Number.isFinite(ms) && ms > 0) h.ttfb = h.ttfb === null ? Math.round(ms) : Math.round(h.ttfb * 0.6 + ms * 0.4)
+    const entry = options.catalog?.note({ model, ok: true, ms })
+    if (entry !== undefined && entry !== null) entry.coolingUntil = 0
   }
-  const markModelFail = (model, reason) => {
+  /* `park` is for deliberate measurements: a probe that fails once has already told us the
+     model is not answering, so it does not have to fail twice the way live traffic does. */
+  const markModelFail = (model, reason, park = false) => {
     if (model === '') return
     const h = healthEntry(model)
     h.fails += 1
     h.at = Date.now()
     h.err = String(reason ?? '').slice(0, 160)
-    if (h.fails >= MODEL_FAIL_LIMIT) h.until = Date.now() + MODEL_COOLDOWN_MS
+    if (h.fails >= MODEL_FAIL_LIMIT || park) h.until = Date.now() + MODEL_COOLDOWN_MS
+    const entry = options.catalog?.note({ model, ok: false, error: h.err })
+    if (entry !== undefined && entry !== null && h.until > 0) entry.coolingUntil = h.until
   }
   /* Suggest a sibling that is actually answering — same model name on another channel first. */
   const suggestFor = (model) => {
@@ -380,6 +409,10 @@ export function createGateway(options) {
     return false
   }
 
+  const reasonText = (raw) => {
+    try { return String(JSON.parse(raw)?.error?.message ?? '').slice(0, 160) } catch { return '' }
+  }
+
   /** Forward one request to the pool relay, streaming the answer back untouched. */
   function proxy(req, res, buffered) {
     const url = new URL(upstreamBase + req.url)
@@ -396,6 +429,10 @@ export function createGateway(options) {
         if (typeof parsed.model === 'string') model = parsed.model
         streaming = parsed.stream === true
       } catch { /* a body we cannot read is forwarded as-is; the upstream will answer 400 */ }
+      const trace = traceOf(res)
+      trace.model = model
+      trace.channel = model.includes(':') ? model.slice(0, model.indexOf(':')) : ''
+      trace.stream = streaming
     }
     const upstreamKey = options.upstreamKey?.() ?? ''
     if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
@@ -419,6 +456,7 @@ export function createGateway(options) {
       done = true
       clearFirstByte()
       state.stats.aborted += 1
+      traceOf(res).aborted = true
       try { out.destroy(new Error('client disconnected')) } catch { /* already gone */ }
       try { upstreamAnswer?.destroy() } catch { /* already gone */ }
     }
@@ -429,16 +467,33 @@ export function createGateway(options) {
       const failed = code >= 400
       const parkable = code >= 500 || code === 429 || code === 408
       if (!failed) state.error = ''
-      up.on('data', () => { if (firstByteMs === null) { firstByteMs = Date.now() - started; clearFirstByte() } })
+      up.on('data', () => {
+        if (firstByteMs === null) {
+          firstByteMs = Date.now() - started
+          clearFirstByte()
+          traceOf(res).ttfbMs = firstByteMs
+        }
+      })
       if (streaming) {
         /* Stream straight through, but repair an answer that lives only in reasoning_content. */
         const fold = createSseFold()
+        /* The token counts travel in the last frame of the stream, but the answer is already on
+           its way out: keep the tail of the raw text just long enough to read the usage block. */
+        let tailWindow = ''
         res.writeHead(code, up.headers)
-        up.on('data', (chunk) => { const out1 = fold.push(chunk.toString('utf8')); if (out1 !== '' && !res.destroyed) res.write(out1) })
+        up.on('data', (chunk) => {
+          const raw = chunk.toString('utf8')
+          tailWindow = (tailWindow + raw).slice(-4096)
+          const out1 = fold.push(raw)
+          if (out1 !== '' && !res.destroyed) res.write(out1)
+        })
         up.on('end', () => {
           const tail = fold.flush()
           if (tail !== '' && !res.destroyed) res.write(tail)
           if (!res.destroyed) res.end()
+          const seen = usageOf(tailWindow)
+          if (seen !== null) { const trace = traceOf(res); trace.inputTokens = seen.input; trace.outputTokens = seen.output }
+          if (failed) traceOf(res).error = reasonText(tailWindow) || 'upstream answered ' + code
           settle(!parkable, 'upstream answered ' + code)
         })
         return
@@ -456,6 +511,23 @@ export function createGateway(options) {
           const folded = foldChatBody(payload.toString('utf8'))
           if (folded !== null) { payload = Buffer.from(folded, 'utf8'); delete outHeaders['content-encoding'] }
         }
+        if (!failed) {
+          const seen = usageOf(payload.toString('utf8'))
+          if (seen !== null) { const trace = traceOf(res); trace.inputTokens = seen.input; trace.outputTokens = seen.output }
+          /* The answer itself is capability data, and chat/completions is the one path that is
+             forwarded rather than rebuilt — so the same lesson the one-shot path learns has to
+             be learned here, from the body we already hold in memory. */
+          if (model !== '' && options.catalog !== undefined) {
+            try {
+              const message = JSON.parse(payload.toString('utf8'))?.choices?.[0]?.message
+              if (message !== undefined && message !== null) {
+                const calledTool = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
+                const thinkingOnly = typeof message.content !== 'string' && typeof message.reasoning_content === 'string'
+                if (calledTool || thinkingOnly) options.catalog.note({ model, ok: true, toolCall: calledTool, reasoningOnly: thinkingOnly })
+              }
+            } catch { /* a body we cannot parse teaches us nothing */ }
+          }
+        } else traceOf(res).error = reason !== '' ? reason : 'upstream answered ' + code
         delete outHeaders['content-length']
         delete outHeaders['transfer-encoding']
         if (!res.destroyed) {
@@ -477,6 +549,7 @@ export function createGateway(options) {
         if (firstByteMs !== null || res.headersSent) return
         const seconds = Math.round(FIRST_BYTE_TIMEOUT_MS / 1000)
         state.error = 'upstream silent for ' + seconds + 's'
+        traceOf(res).error = 'no first byte within ' + seconds + 's'
         state.stats.failed += 1
         settle(false, 'no first byte within ' + seconds + 's')
         if (!res.headersSent) openaiError(res, 504, 'the channel for ' + (model === '' ? 'this request' : model) + ' did not start answering within ' + seconds + 's', 'upstream_slow')
@@ -486,6 +559,7 @@ export function createGateway(options) {
     out.setTimeout(streaming ? STREAM_IDLE_TIMEOUT_MS : TOTAL_TIMEOUT_MS, () => {
       const seconds = Math.round((streaming ? STREAM_IDLE_TIMEOUT_MS : TOTAL_TIMEOUT_MS) / 1000)
       state.error = 'upstream idle for ' + seconds + 's'
+      traceOf(res).error = 'silent for ' + seconds + 's'
       state.stats.failed += 1
       settle(false, 'silent for ' + seconds + 's')
       if (!res.headersSent) openaiError(res, 504, 'the upstream channel did not answer within ' + seconds + 's', 'upstream_timeout')
@@ -495,6 +569,7 @@ export function createGateway(options) {
       if (done) return
       const message = String(e?.message ?? e)
       if (message !== 'first byte timeout' && message !== 'upstream idle timeout') state.error = message
+      traceOf(res).error = message
       settle(false, message)
       if (!res.headersSent) { state.stats.failed += 1; openaiError(res, 502, message, 'upstream_error') }
     })
@@ -566,6 +641,10 @@ export function createGateway(options) {
         return openaiError(res, 400, 'body is not JSON', 'invalid_request_error')
       }
       const problem = embeddingsBodyProblem(body)
+      /* Name the model in the ledger even when the answer is a local 501 — an unattributed row
+         is a row the owner cannot read. */
+      traceOf(res).model = typeof body.model === 'string' ? body.model : ''
+      traceOf(res).channel = traceOf(res).model.includes(':') ? traceOf(res).model.slice(0, traceOf(res).model.indexOf(':')) : ''
       if (problem !== '') { state.stats.failed += 1; return openaiError(res, 400, problem, 'invalid_request_error') }
       /* dimensions/encoding_format pass through untouched: they mean the same upstream. */
       const payload = JSON.stringify({ ...body, stream: undefined })
@@ -675,11 +754,35 @@ export function createGateway(options) {
          health table, so /v1/responses and /v1/messages also take models out of service. */
       const startedAt = Date.now()
       const onceModel = typeof body?.model === 'string' ? body.model : ''
+      const trace = clientRes === undefined ? null : traceOf(clientRes)
+      if (trace !== null) {
+        trace.model = onceModel
+        trace.channel = onceModel.includes(':') ? onceModel.slice(0, onceModel.indexOf(':')) : ''
+      }
       const finish = (ok, value) => {
         if (clientRes) clientRes.off('close', hangUp)
+        if (trace !== null) {
+          if (ok) {
+            const usage = value?.usage
+            if (usage !== undefined && usage !== null) {
+              trace.inputTokens = Math.max(0, Math.round(Number(usage.prompt_tokens ?? 0)) || 0)
+              trace.outputTokens = Math.max(0, Math.round(Number(usage.completion_tokens ?? 0)) || 0)
+            }
+          } else trace.error = String(value?.message ?? value).slice(0, 200)
+        }
         if (ok) {
           state.error = ''
           markModelOk(onceModel, Date.now() - startedAt)
+          /* What the answer contains is capability data: a tool call proves the channel can do
+             tools, and a reply carried only by reasoning_content proves it is a reasoning model. */
+          const message = value?.choices?.[0]?.message
+          if (onceModel !== '' && message !== undefined && message !== null && options.catalog !== undefined) {
+            const calledTool = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
+            const thinkingOnly = typeof message.content !== 'string' && typeof message.reasoning_content === 'string'
+            if (calledTool || thinkingOnly) {
+              options.catalog.note({ model: onceModel, ok: true, toolCall: calledTool, reasoningOnly: thinkingOnly })
+            }
+          }
           resolve(value)
           return
         }
@@ -693,7 +796,10 @@ export function createGateway(options) {
       if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
       const req = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
         const chunks = []
-        up.on('data', (c) => chunks.push(c))
+        up.on('data', (c) => {
+          if (trace !== null && trace.ttfbMs === null) trace.ttfbMs = Date.now() - startedAt
+          chunks.push(c)
+        })
         up.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8')
           if ((up.statusCode ?? 500) >= 400) {
@@ -754,6 +860,15 @@ export function createGateway(options) {
   }
   /** Open a streaming chat/completions call and hand back parsed SSE deltas. */
   function chatStream(body, onEvent, onDone, onError, clientRes) {
+    const trace = clientRes === undefined ? null : traceOf(clientRes)
+    const streamStarted = Date.now()
+    if (trace !== null) {
+      trace.stream = true
+      if (typeof body?.model === 'string' && body.model !== '') {
+        trace.model = body.model
+        trace.channel = body.model.includes(':') ? body.model.slice(0, body.model.indexOf(':')) : ''
+      }
+    }
     const url = new URL(upstreamBase + '/v1/chat/completions')
     const payload = Buffer.from(JSON.stringify({ ...body, stream: true }))
     const headers = { 'content-type': 'application/json', 'content-length': payload.length, accept: 'text/event-stream' }
@@ -764,6 +879,7 @@ export function createGateway(options) {
       clientRes.on('close', () => {
         if (clientRes.writableEnded) return
         state.stats.aborted += 1
+        if (trace !== null) trace.aborted = true
         try { req.destroy(new Error('client disconnected')) } catch { /* already gone */ }
         try { upstreamAnswer?.destroy() } catch { /* already gone */ }
       })
@@ -773,12 +889,17 @@ export function createGateway(options) {
       if ((up.statusCode ?? 500) >= 400) {
         const chunks = []
         up.on('data', (c) => chunks.push(c))
-        up.on('end', () => onError(new Error(Buffer.concat(chunks).toString('utf8').slice(0, 400))))
+        up.on('end', () => {
+          const detail = Buffer.concat(chunks).toString('utf8')
+          if (trace !== null) trace.error = upstreamErrorText(detail)
+          onError(new Error(detail.slice(0, 400)))
+        })
         return
       }
       let buffer = ''
       up.setEncoding('utf8')
       up.on('data', (chunk) => {
+        if (trace !== null && trace.ttfbMs === null) trace.ttfbMs = Date.now() - streamStarted
         buffer += chunk
         let index
         while ((index = buffer.indexOf('\n')) >= 0) {
@@ -787,7 +908,14 @@ export function createGateway(options) {
           if (!line.startsWith('data:')) continue
           const data = line.slice(5).trim()
           if (data === '[DONE]') { onDone(); return }
-          try { onEvent(JSON.parse(data)) } catch { /* keep-alive or partial frame */ }
+          let event = null
+          try { event = JSON.parse(data) } catch { /* keep-alive or partial frame */ }
+          if (event === null) continue
+          if (trace !== null && event.usage !== undefined && event.usage !== null) {
+            trace.inputTokens = Math.max(trace.inputTokens, Math.round(Number(event.usage.prompt_tokens ?? 0)) || 0)
+            trace.outputTokens = Math.max(trace.outputTokens, Math.round(Number(event.usage.completion_tokens ?? 0)) || 0)
+          }
+          try { onEvent(event) } catch { /* a handler that throws must not kill the stream */ }
         }
       })
       up.on('end', () => onDone())
@@ -1345,33 +1473,204 @@ export function createGateway(options) {
       return res.end(answer.payload)
     }
     const list = Array.isArray(parsed?.data) ? parsed.data : []
+    const showAll = ['1', 'true', 'yes'].includes(String(asked.searchParams.get('all') ?? '').toLowerCase())
     const annotated = list.map((entry) => {
       const id = typeof entry?.id === 'string' ? entry.id : ''
       const h = id === '' ? undefined : modelHealth.get(id)
       const left = coolingLeft(id)
       const state = left > 0 ? 'cooling' : (h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok'))
-      return { ...entry, xiom: { state, coolingForMs: left, lastTtfbMs: h?.ttfb ?? null, failures: h?.fails ?? 0 } }
+      /* What we measured ourselves (catalog.mjs) outranks the bare pool listing: it knows the
+         rolling first-byte time, whether the model ever answered, and whether the user hid it. */
+      const meta = options.catalog?.get(id) ?? null
+      return { ...entry, xiom: {
+        state,
+        coolingForMs: left,
+        lastTtfbMs: h?.ttfb ?? meta?.ttfbMs ?? null,
+        failures: h?.fails ?? meta?.failCount ?? 0,
+        alias: meta?.alias ?? '',
+        favorite: meta?.favorite === true,
+        hidden: meta?.hidden === true,
+        supportsTools: meta?.supportsTools ?? null,
+        reasoningOnly: meta?.reasoningOnly === true,
+        lastOkAt: meta?.lastOkAt ?? 0,
+      } }
     })
-    const data = healthyOnly ? annotated.filter((e) => e.xiom.state !== 'cooling' && e.xiom.state !== 'failing') : annotated
+    const visible = showAll ? annotated : annotated.filter((e) => e.xiom.hidden !== true)
+    const data = healthyOnly ? visible.filter((e) => e.xiom.state !== 'cooling' && e.xiom.state !== 'failing') : visible
     return json(res, 200, { ...parsed, data, xiom: {
       total: annotated.length,
       shown: data.length,
+      hidden: annotated.filter((e) => e.xiom.hidden === true).length,
       cooling: annotated.filter((e) => e.xiom.state === 'cooling').length,
       failing: annotated.filter((e) => e.xiom.state === 'failing').length,
       filter: healthyOnly ? 'healthy' : 'all',
     } })
   }
+  /** Ask the relay what it knows. The probe needs the same menu the gateway serves. */
+  async function listModels() {
+    const target = new URL(upstreamBase)
+    const headers = { host: target.host, accept: 'application/json' }
+    const upstreamKey = options.upstreamKey?.() ?? ''
+    if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
+    const answer = await new Promise((resolve) => {
+      const call = httpRequest({ hostname: target.hostname, port: target.port, path: '/v1/models', method: 'GET', headers }, (up) => {
+        const chunks = []
+        up.on('data', (c) => chunks.push(c))
+        up.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+      })
+      call.on('error', () => resolve(''))
+      call.setTimeout(TOTAL_TIMEOUT_MS, () => call.destroy(new Error('upstream idle timeout')))
+      call.end()
+    })
+    try {
+      const parsed = JSON.parse(answer)
+      return (Array.isArray(parsed?.data) ? parsed.data : []).map((entry) => String(entry?.id ?? '')).filter((id) => id !== '')
+    } catch { return [] }
+  }
+
+  /**
+   * One deliberate measurement of one model: a two-token prompt, a short ceiling.
+   *
+   * This is what the 体检 button runs. It answers the question the pool cannot — is this model
+   * usable *today* — and it is also the only way to tell "only reasoning" from "empty answer".
+   */
+  function probeOne(model, timeoutMs) {
+    return new Promise((resolve) => {
+      const started = Date.now()
+      const payload = JSON.stringify({ model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8, temperature: 0, stream: false })
+      const url = new URL(upstreamBase + '/v1/chat/completions')
+      const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload), accept: 'application/json' }
+      const upstreamKey = options.upstreamKey?.() ?? ''
+      if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
+      let settled = false
+      let ttfbMs = null
+      const finish = (ok, error) => {
+        if (settled) return
+        settled = true
+        resolve({ model, ok, ms: Date.now() - started, ttfbMs, error: String(error ?? '').slice(0, 160) })
+      }
+      const call = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
+        const chunks = []
+        up.on('data', (c) => { if (ttfbMs === null) ttfbMs = Date.now() - started; chunks.push(c) })
+        up.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8')
+          if ((up.statusCode ?? 500) >= 400) return finish(false, upstreamErrorText(raw) || 'HTTP ' + up.statusCode)
+          let spoken = ''
+          let reasoning = ''
+          let tools = 0
+          if (raw.trimStart().startsWith('data:')) {
+            for (const line of raw.split('\n')) {
+              const row = line.trim()
+              if (!row.startsWith('data:')) continue
+              const data = row.slice(5).trim()
+              if (data === '[DONE]') break
+              let event = null
+              try { event = JSON.parse(data) } catch { continue }
+              const delta = event?.choices?.[0]?.delta
+              if (delta === undefined) continue
+              if (typeof delta.content === 'string') spoken += delta.content
+              if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content
+              if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) tools += 1
+            }
+          } else {
+            try {
+              const parsed = JSON.parse(raw)
+              const message = parsed?.choices?.[0]?.message ?? {}
+              spoken = typeof message.content === 'string' ? message.content : ''
+              reasoning = typeof message.reasoning_content === 'string' ? message.reasoning_content : ''
+              tools = Array.isArray(message.tool_calls) ? message.tool_calls.length : 0
+            } catch { return finish(false, 'could not read the answer') }
+          }
+          const spoke = spoken.trim() !== '' || reasoning.trim() !== '' || tools > 0
+          finish(spoke, spoke ? '' : 'answered with an empty message')
+        })
+      })
+      const limit = Math.max(3000, Number(timeoutMs) || 12000)
+      call.setTimeout(limit, () => call.destroy(new Error('no answer within ' + Math.round(limit / 1000) + 's')))
+      call.on('error', (error) => finish(false, String(error?.message ?? error)))
+      call.end(payload)
+    })
+  }
+
+  /**
+   * Probe a batch, a few at a time.
+   *
+   * Everything measured is written to the catalogue; only hard failures (logged out channel,
+   * no entitlement, no balance, dead service) park the model, so a slow-but-alive model is not
+   * taken out of service by a probe that used a two-token prompt.
+   */
+  async function probe({ models = [], concurrency = 6, timeoutMs = 12000 } = {}) {
+    const began = Date.now()
+    let ids = Array.isArray(models) ? models.filter((m) => typeof m === 'string' && m.trim() !== '') : []
+    if (ids.length === 0) ids = await listModels()
+    const results = []
+    let cursor = 0
+    const workers = Array.from({ length: Math.max(1, Math.min(12, Number(concurrency) || 6)) }, async () => {
+      while (cursor < ids.length) {
+        const model = ids[cursor]
+        cursor += 1
+        const outcome = await probeOne(model, timeoutMs)
+        /* A probe failure parks the model exactly like live traffic would: the point of the
+           button is that a dead channel stops being offered to clients. */
+        if (outcome.ok) markModelOk(model, outcome.ttfbMs ?? outcome.ms)
+        else markModelFail(model, outcome.error, true)
+        options.catalog?.probeResult({ model, ok: outcome.ok, ms: outcome.ttfbMs ?? outcome.ms, error: outcome.error })
+        results.push(outcome)
+      }
+    })
+    await Promise.all(workers)
+    results.sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0))
+    options.catalog?.flush?.()
+    return { startedAt: began, finishedAt: Date.now(), total: ids.length, ok: results.filter((r) => r.ok === true).length,
+      failed: results.filter((r) => r.ok !== true).length, results }
+  }
+
   const handler = async (req, res) => {
     state.stats.requests += 1
+    const startedAt = Date.now()
     const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
     /* The caller can disappear at any moment (Esc in a client, app killed); a write to the
        closed socket must not turn into an uncaught exception. */
     res.on('error', () => {})
+    /* One ledger row per finished call. The identity is only known a few lines down, so the
+       writer reads it when the response closes rather than when it starts. */
+    let ledgerIdentity = null
+    const billable = path === '/v1/chat/completions' || path.startsWith('/v1/responses/') || RESPONSES_PATHS.has(path)
+      || MESSAGES_PATHS.has(path) || EMBEDDINGS_PATHS.has(path)
+    if (options.usage !== undefined && billable) {
+      let written = false
+      const write = () => {
+        if (written) return
+        written = true
+        const trace = res.xiomTrace ?? {}
+        try {
+          options.usage.record({
+            t: startedAt,
+            path,
+            model: trace.model ?? '',
+            channel: trace.channel ?? '',
+            keyId: ledgerIdentity?.id ?? '',
+            keyLabel: ledgerIdentity?.label ?? '',
+            status: res.statusCode,
+            ms: Date.now() - startedAt,
+            ttfbMs: trace.ttfbMs ?? null,
+            inputTokens: trace.inputTokens ?? 0,
+            outputTokens: trace.outputTokens ?? 0,
+            stream: trace.stream === true,
+            aborted: trace.aborted === true,
+            error: trace.error ?? '',
+          })
+        } catch { /* the ledger must never break a model call */ }
+      }
+      res.once('finish', write)
+      res.once('close', write)
+    }
     if (applyCors(req, res)) return
     if (path === '/health') return json(res, 200, { ok: true, models: '/v1/models', responses: '/v1/responses', messages: '/v1/messages', store: '/v1/responses/{id}', embeddings: '/v1/embeddings', modelHealth: '/v1/models?healthy=1', timeouts: { firstByteMs: FIRST_BYTE_TIMEOUT_MS, streamIdleMs: STREAM_IDLE_TIMEOUT_MS, totalMs: TOTAL_TIMEOUT_MS },
       listen: { host: state.host, port: state.port }, lan: state.host === '0.0.0.0' ? (options.lanAddresses?.() ?? []) : [], limits: { keys: keyring().filter((k) => k?.enabled !== false).length + (state.key === '' ? 0 : 1), maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } })
     if (!state.enabled) { state.stats.failed += 1; return openaiError(res, 503, 'the XIOM gateway is switched off', 'service_unavailable') }
     const identity = identify(req)
+    ledgerIdentity = identity
     if (identity === null) { state.stats.failed += 1; return openaiError(res, 401, 'a valid XIOM gateway key is required', 'invalid_api_key') }
     const limited = limitProblem(identity)
     if (limited !== null) {
@@ -1459,6 +1758,8 @@ export function createGateway(options) {
 
   return {
     state,
+    probe,
+    listModels,
     async start({ host = state.host, port = state.port } = {}) {
       state.host = host
       state.port = port

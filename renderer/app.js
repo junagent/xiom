@@ -562,5 +562,408 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   const keyTrigger = document.getElementById('xiom-keys')
   if (keyTrigger !== null) keyTrigger.addEventListener('click', (e) => { e.preventDefault(); keyOpen() })
   new MutationObserver(() => { if (keyBox !== null) keyShow() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
+  // ---- ① 用量账本面板 ---------------------------------------------------------------
+  // 池子的「数据看板」只保留内存里最近 2000 次调用、重启即清零，回答不了「昨天谁烧了多少」。
+  // 壳把每次调用写进 usage-YYYY-MM-DD.jsonl（只有元数据，没有对话正文），这里负责看和导出。
+  const usageFmt = (n) => {
+    const v = Number(n === undefined || n === null ? 0 : n)
+    if (!Number.isFinite(v)) return '0'
+    if (Math.abs(v) >= 1000000) return (v / 1000000).toFixed(1) + 'M'
+    if (Math.abs(v) >= 1000) return (v / 1000).toFixed(1) + 'k'
+    return String(Math.round(v))
+  }
+  const usageMs = (n) => (n === null || n === undefined || !Number.isFinite(Number(n)) || Number(n) <= 0 ? '—' : Math.round(Number(n)) + ' ms')
+  /* An empty day has no success rate at all — printing 0.0% would read like a failure. */
+  const usagePct = (n) => (n === null || n === undefined || String(n).trim() === '' || !Number.isFinite(Number(n)) ? '—' : Number(n).toFixed(1) + '%')
+  const usageBytes = (n) => (Number(n) < 1024 ? String(Number(n) || 0) + ' B' : (Number(n) / 1024).toFixed(1) + ' KB')
+  let usageBox = null
+  let usageData = null
+  let usageNote = ''
+  let usageDays = 7
+  let usageBy = 'model'
+  const usageOnKey = (e) => { if (e.key === 'Escape') usageClose() }
+  const usageClose = () => { if (usageBox !== null) { usageBox.remove(); usageBox = null; document.removeEventListener('keydown', usageOnKey) } }
+  const usageChip = (text, color) => snapEl('div', 'border-radius:999px;padding:1px 8px;border:1px solid ' + snapColors().line +
+    ';background:' + snapColors().chip + ';font:10.5px/1.7 system-ui,sans-serif;color:' + (color || snapColors().dim), text)
+  const usageSegment = (label, active, onClick) => {
+    const c = snapColors()
+    const b = snapEl('button', 'cursor:pointer;border-radius:7px;padding:2px 8px;font:11px/1.6 system-ui,sans-serif;' +
+      (active ? 'border:1px solid ' + c.accent + ';background:' + c.accent + ';color:' + (snapLight() ? '#F9FBF7' : '#04140C') + ';font-weight:600'
+        : 'border:1px solid ' + c.line + ';background:' + c.btn + ';color:' + c.fg), label)
+    b.type = 'button'
+    b.addEventListener('click', onClick)
+    return b
+  }
+  const usageShow = (note) => {
+    if (note !== undefined) usageNote = note
+    if (usageBox === null) return
+    const c = snapColors()
+    usageBox.innerHTML = ''
+    usageBox.style.cssText = 'position:fixed;top:calc(var(--xiom-caption) + 10px);right:14px;z-index:2147482000;' +
+      'width:520px;max-width:calc(100vw - 28px);max-height:calc(100vh - var(--xiom-caption) - 64px);overflow:auto;' +
+      'border:1px solid ' + c.line + ';border-radius:12px;padding:13px 14px 11px;background:' + c.bg + ';color:' + c.fg + ';' +
+      'font:12.5px/1.5 system-ui,sans-serif;box-shadow:0 22px 54px rgba(0,0,0,.5);-webkit-app-region:no-drag'
+    const head = snapEl('div', 'display:flex;align-items:center;gap:6px')
+    head.appendChild(snapEl('div', 'font:600 13px/1.4 system-ui,sans-serif', '用量账本'))
+    head.appendChild(snapEl('div', 'flex:1'))
+    head.appendChild(usageSegment('7 天', usageDays === 7, () => { usageDays = 7; usageLoad() }))
+    head.appendChild(usageSegment('30 天', usageDays === 30, () => { usageDays = 30; usageLoad() }))
+    const csv = snapButton('导出 CSV', false, () => {
+      fetch('/xiom/usage.csv?days=' + String(usageDays), { credentials: 'same-origin', headers: uiHeaders() })
+        .then((r) => r.text())
+        .then((body) => {
+          const url = URL.createObjectURL(new Blob([body], { type: 'text/csv;charset=utf-8' }))
+          const link = document.createElement('a')
+          link.href = url
+          link.download = 'xiom-usage-' + String(usageDays) + 'd.csv'
+          document.body.appendChild(link)
+          link.click()
+          link.remove()
+          setTimeout(() => URL.revokeObjectURL(url), 4000)
+          usageShow('已导出最近 ' + String(usageDays) + ' 天的用量 CSV。')
+        })
+        .catch((e) => usageShow('导出失败：' + String(e && e.message || e)))
+    })
+    head.appendChild(csv)
+    const x = snapEl('button', 'cursor:pointer;border:0;background:none;font-size:16px;line-height:1;padding:0 2px;color:' + c.dim, '×')
+    x.type = 'button'
+    x.setAttribute('aria-label', '关闭用量面板')
+    x.addEventListener('click', usageClose)
+    head.appendChild(x)
+    usageBox.appendChild(head)
+    usageBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:3px 0 8px',
+      '只记元数据（模型、渠道、密钥、耗时、token），不存对话正文；按天落盘，保留 ' + String(usageData === null ? 30 : (usageData.keepDays ?? 30)) + ' 天。'))
+    if (usageNote !== '') usageBox.appendChild(snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line +
+      ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif', usageNote))
+    if (usageData === null) return
+    const totals = usageData.totals || {}
+    const chips = snapEl('div', 'display:flex;flex-wrap:wrap;gap:6px;margin-bottom:9px')
+    chips.appendChild(usageChip('调用 ' + usageFmt(totals.calls)))
+    chips.appendChild(usageChip('失败 ' + usageFmt(totals.failed), Number(totals.failed) > 0 ? c.danger : c.dim))
+    chips.appendChild(usageChip('成功率 ' + usagePct(totals.okRate), Number(totals.okRate) >= 95 ? c.accent : c.fg))
+    chips.appendChild(usageChip('入 ' + usageFmt(totals.inputTokens) + ' / 出 ' + usageFmt(totals.outputTokens) + ' tokens'))
+    chips.appendChild(usageChip('首字节 ' + usageMs(totals.avgTtfbMs)))
+    chips.appendChild(usageChip('全程 ' + usageMs(totals.avgMs)))
+    usageBox.appendChild(chips)
+    // 口径切换：同一份账本，按模型 / 按密钥 / 按渠道 / 按接口看。
+    const switcher = snapEl('div', 'display:flex;align-items:center;gap:5px;margin-bottom:6px')
+    switcher.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', '归因'))
+    for (const kind of [['model', '模型'], ['key', '密钥'], ['channel', '渠道'], ['path', '接口']]) {
+      switcher.appendChild(usageSegment(kind[1], usageBy === kind[0], () => { usageBy = kind[0]; usageLoad() }))
+    }
+    usageBox.appendChild(switcher)
+    const rows = usageData.breakdown || []
+    const table = snapEl('div', 'border-top:1px solid ' + c.line + ';padding-top:4px')
+    if (rows.length === 0) table.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;padding:3px 0',
+      '这段时间还没有调用。让某个客户端连上网关跑一次就会出现。'))
+    for (const row of rows.slice(0, 14)) {
+      const line = snapEl('div', 'display:flex;align-items:center;gap:7px;padding:2px 0')
+      const name = snapEl('div', 'font:11.5px/1.6 ui-monospace,Consolas,monospace;max-width:196px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',
+        String(row.name === '' ? '(未知)' : row.name))
+      name.title = String(row.name)
+      line.appendChild(name)
+      if (row.calls > 0) line.appendChild(usageChip(usageFmt(row.calls) + ' 次'))
+      line.appendChild(usageChip(usagePct(row.okRate), Number(row.okRate) >= 95 ? c.accent : (Number(row.okRate) >= 70 ? c.fg : c.danger)))
+      line.appendChild(usageChip(usageFmt(row.inputTokens) + '/' + usageFmt(row.outputTokens)))
+      line.appendChild(usageChip(usageMs(row.avgTtfbMs)))
+      line.appendChild(snapEl('div', 'flex:1'))
+      if (row.topError) {
+        const badge = snapEl('div', 'font:10.5px/1.6 system-ui,sans-serif;color:' + c.danger + ';max-width:112px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', String(row.topError))
+        badge.title = String(row.topError)
+        line.appendChild(badge)
+      }
+      table.appendChild(line)
+    }
+    if (rows.length > 14) table.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', '另有 ' + String(rows.length - 14) + ' 项（导出的 CSV 里是全的）'))
+    usageBox.appendChild(table)
+    const days = usageData.perDay || []
+    if (days.length > 0) {
+      const dayBox = snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:7px;padding-top:7px')
+      dayBox.appendChild(snapEl('div', 'font:600 12.5px/1.5 system-ui,sans-serif;margin-bottom:3px', '按天'))
+      for (const row of days) {
+        const line = snapEl('div', 'display:flex;align-items:center;gap:7px;padding:1px 0')
+        line.appendChild(snapEl('div', 'font:11.5px/1.6 ui-monospace,Consolas,monospace;color:' + c.dim, String(row.day)))
+        line.appendChild(usageChip(usageFmt(row.calls) + ' 次'))
+        line.appendChild(usageChip('成功 ' + usagePct(row.okRate), Number(row.okRate) >= 95 ? c.accent : c.fg))
+        line.appendChild(usageChip(usageFmt(row.tokens) + ' tokens'))
+        line.appendChild(usageChip('首字节 ' + usageMs(row.avgTtfbMs)))
+        line.appendChild(snapEl('div', 'flex:1'))
+        line.appendChild(snapEl('div', 'font:10.5px/1.7 system-ui,sans-serif;color:' + c.dim, String(row.models) + ' 个模型'))
+        dayBox.appendChild(line)
+      }
+      usageBox.appendChild(dayBox)
+    }
+    const recent = usageData.recent || []
+    if (recent.length > 0) {
+      const lastBox = snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:7px;padding-top:7px')
+      lastBox.appendChild(snapEl('div', 'font:600 12.5px/1.5 system-ui,sans-serif;margin-bottom:3px', '最近调用'))
+      for (const row of recent.slice(0, 8)) {
+        const line = snapEl('div', 'display:flex;align-items:center;gap:6px;padding:1px 0')
+        line.appendChild(snapEl('div', 'font:10.5px/1.7 ui-monospace,Consolas,monospace;color:' + c.dim, snapWhen(row.t)))
+        const name = snapEl('div', 'font:11px/1.6 ui-monospace,Consolas,monospace;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', String(row.model))
+        name.title = String(row.model)
+        line.appendChild(name)
+        line.appendChild(usageChip(String(row.status), Number(row.status) < 400 ? c.accent : c.danger))
+        line.appendChild(usageChip(usageMs(row.ms)))
+        if (row.stream === true) line.appendChild(usageChip('流式'))
+        line.appendChild(snapEl('div', 'flex:1'))
+        if (row.keyLabel) line.appendChild(snapEl('div', 'font:10.5px/1.7 system-ui,sans-serif;color:' + c.dim, String(row.keyLabel)))
+      }
+      usageBox.appendChild(lastBox)
+    }
+    const stats = usageData.stats || {}
+    usageBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:6px;padding-top:7px;color:' + c.dim +
+      ';font:10.5px/1.6 ui-monospace,Consolas,monospace;word-break:break-all',
+      String(stats.dir || '') + '  ·  ' + String(stats.days || 0) + ' 天  ·  ' + usageBytes(stats.bytes)))
+  }
+  const usageLoad = (note) => fetch('/xiom/usage?days=' + String(usageDays) + '&by=' + encodeURIComponent(usageBy), { credentials: 'same-origin', headers: uiHeaders() })
+    .then((r) => r.json())
+    .then((d) => {
+      if (d.ok !== true) { usageData = null; return usageShow('读取失败：' + String(d.error === undefined ? '未知错误' : d.error)) }
+      usageData = d
+      usageShow(note === undefined ? '' : note)
+    })
+    .catch((e) => usageShow('读取失败：' + String(e && e.message || e)))
+  const usageOpen = () => {
+    if (usageBox !== null) return usageClose()
+    usageBox = snapEl('div', '')
+    usageBox.id = 'xiom-usage-panel'
+    usageNote = '正在读取…'
+    usageData = null
+    usageShow()
+    document.body.appendChild(usageBox)
+    document.addEventListener('keydown', usageOnKey)
+    usageLoad()
+  }
+  const usageTrigger = document.getElementById('xiom-usage')
+  if (usageTrigger !== null) usageTrigger.addEventListener('click', (e) => { e.preventDefault(); usageOpen() })
+  new MutationObserver(() => { if (usageBox !== null) usageShow() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
+
+  // ---- ② 模型能力目录 + ③ 一键体检 ---------------------------------------------------
+  // 上游 /v1/models 只给 id/object/created/owned_by，不告诉你哪个能出字、哪个只吐推理、哪个
+  // 其实已经死了一周。壳在每次真实调用后记一笔，体检按钮再主动量一遍。
+  let modelBox = null
+  let modelData = null
+  let modelProbe = null
+  let modelNote = ''
+  let modelQuery = ''
+  let modelShowHidden = false
+  let modelFocus = false
+  let modelLive = 0
+  let modelTimer = null
+  const modelOnKey = (e) => { if (e.key === 'Escape') modelClose() }
+  const modelClose = () => {
+    if (modelTimer !== null) { clearTimeout(modelTimer); modelTimer = null }
+    if (modelBox !== null) { modelBox.remove(); modelBox = null; document.removeEventListener('keydown', modelOnKey) }
+  }
+  const modelState = (entry) => {
+    const now = Date.now()
+    if (Number(entry.coolingUntil) > now) return ['冷却中', snapColors().danger]
+    if (Number(entry.lastProbeAt) > 0) return entry.lastProbeOk === true ? ['体检可用', snapColors().accent] : ['体检不可用', snapColors().danger]
+    if (Number(entry.okCount) > 0) return ['用过', snapColors().fg]
+    return ['未测', snapColors().dim]
+  }
+  const modelShow = (note) => {
+    if (note !== undefined) modelNote = note
+    if (modelBox === null) return
+    const c = snapColors()
+    modelBox.innerHTML = ''
+    modelBox.style.cssText = 'position:fixed;top:calc(var(--xiom-caption) + 10px);right:14px;z-index:2147482000;' +
+      'width:560px;max-width:calc(100vw - 28px);max-height:calc(100vh - var(--xiom-caption) - 64px);overflow:auto;' +
+      'border:1px solid ' + c.line + ';border-radius:12px;padding:13px 14px 11px;background:' + c.bg + ';color:' + c.fg + ';' +
+      'font:12.5px/1.5 system-ui,sans-serif;box-shadow:0 22px 54px rgba(0,0,0,.5);-webkit-app-region:no-drag'
+    const running = modelProbe !== null && modelProbe.running === true
+    const head = snapEl('div', 'display:flex;align-items:center;gap:6px')
+    head.appendChild(snapEl('div', 'font:600 13px/1.4 system-ui,sans-serif', '模型能力目录'))
+    head.appendChild(snapEl('div', 'flex:1'))
+    head.appendChild(snapButton(running ? '体检中…' : '全量体检', true, () => { if (!running) modelStartProbe() }))
+    const x = snapEl('button', 'cursor:pointer;border:0;background:none;font-size:16px;line-height:1;padding:0 2px;color:' + c.dim, '×')
+    x.type = 'button'
+    x.setAttribute('aria-label', '关闭模型面板')
+    x.addEventListener('click', modelClose)
+    head.appendChild(x)
+    modelBox.appendChild(head)
+    modelBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:3px 0 8px',
+      '这里只列 XIOM 见过的模型（' + String(modelLive) + ' 个上游模型）。体检会用一句 ping 把上游全部模型量一遍：能出字才算可用，失败的直接进 10 分钟冷却。'))
+    if (modelNote !== '') modelBox.appendChild(snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line +
+      ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif', modelNote))
+    if (modelProbe !== null && (modelProbe.running === true || Number(modelProbe.finishedAt) > 0)) {
+      const box = snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line + ';background:' + c.chip)
+      const total = Number(modelProbe.total) || 0
+      const done = Number(modelProbe.done) || 0
+      const pct = total === 0 ? 0 : Math.round((done / total) * 100)
+      box.appendChild(snapEl('div', 'font:11.5px/1.6 system-ui,sans-serif', '体检 ' + String(done) + '/' + String(total) +
+        ' · 可用 ' + String(modelProbe.ok || 0) + ' · 不可用 ' + String(modelProbe.failed || 0)))
+      const bar = snapEl('div', 'height:4px;border-radius:999px;background:' + c.line + ';margin:5px 0 4px;overflow:hidden')
+      bar.appendChild(snapEl('div', 'height:4px;width:' + String(pct) + '%;background:' + c.accent))
+      box.appendChild(bar)
+      if (modelProbe.note) box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', String(modelProbe.note)))
+      modelBox.appendChild(box)
+    }
+    if (modelData === null) return
+    const summary = modelData.summary || {}
+    const chips = snapEl('div', 'display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px')
+    chips.appendChild(usageChip('已记录 ' + String(summary.tracked || 0)))
+    chips.appendChild(usageChip('收藏 ' + String(summary.favorite || 0), c.accent))
+    chips.appendChild(usageChip('隐藏 ' + String(summary.hidden || 0)))
+    chips.appendChild(usageChip('支持工具 ' + String(summary.toolsOk || 0)))
+    chips.appendChild(usageChip('只推理 ' + String(summary.reasoningOnly || 0)))
+    chips.appendChild(usageChip('已体检 ' + String(summary.probed || 0)))
+    if (Number(summary.cooling) > 0) chips.appendChild(usageChip('冷却中 ' + String(summary.cooling), c.danger))
+    modelBox.appendChild(chips)
+    const finder = snapEl('div', 'display:flex;align-items:center;gap:6px;margin-bottom:7px')
+    const input = snapEl('input', 'flex:1;height:23px;padding:0 7px;border-radius:6px;border:1px solid ' + c.line +
+      ';background:' + c.btn + ';color:' + c.fg + ';font:11.5px/1.4 system-ui,sans-serif;box-sizing:border-box')
+    input.type = 'text'
+    input.id = 'xiom-model-search'
+    input.placeholder = '筛选：模型名 / 别名 / 渠道'
+    input.value = modelQuery
+    /* Re-rendering rebuilds this input, so the caret is restored below instead of being lost. */
+    input.addEventListener('input', () => { modelQuery = input.value; modelFocus = true; modelShow() })
+    finder.appendChild(input)
+    finder.appendChild(usageSegment(modelShowHidden ? '含隐藏' : '不含隐藏', modelShowHidden, () => { modelShowHidden = !modelShowHidden; modelShow() }))
+    modelBox.appendChild(finder)
+    const needle = modelQuery.trim().toLowerCase()
+    let rows = (modelData.models || []).filter((entry) => {
+      if (modelShowHidden !== true && entry.hidden === true) return false
+      if (needle === '') return true
+      return String(entry.id).toLowerCase().indexOf(needle) !== -1 || String(entry.alias || '').toLowerCase().indexOf(needle) !== -1 ||
+        String(entry.channel || '').toLowerCase().indexOf(needle) !== -1
+    })
+    rows = rows.sort((a, b) => {
+      const fav = (b.favorite === true ? 1 : 0) - (a.favorite === true ? 1 : 0)
+      if (fav !== 0) return fav
+      const ok = Number(b.okCount) - Number(a.okCount)
+      if (ok !== 0) return ok
+      return String(a.id) < String(b.id) ? -1 : 1
+    })
+    const list = snapEl('div', 'border-top:1px solid ' + c.line + ';padding-top:4px')
+    if (rows.length === 0) list.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;padding:3px 0',
+      '没有匹配的模型。跑一次体检就能把上游的模型都记进来。'))
+    for (const entry of rows.slice(0, 60)) {
+      const box = snapEl('div', 'border-top:1px solid ' + c.line + ';padding:5px 0 3px')
+      const line = snapEl('div', 'display:flex;align-items:center;gap:6px')
+      const idNode = snapEl('div', 'font:11.5px/1.6 ui-monospace,Consolas,monospace;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', String(entry.id))
+      idNode.title = String(entry.id)
+      line.appendChild(idNode)
+      if (entry.alias) line.appendChild(usageChip(String(entry.alias), c.accent))
+      const state = modelState(entry)
+      line.appendChild(usageChip(state[0], state[1]))
+      if (entry.supportsTools === true) line.appendChild(usageChip('工具', c.accent))
+      if (entry.reasoningOnly === true) line.appendChild(usageChip('只推理', c.fg))
+      if (entry.favorite === true) line.appendChild(usageChip('★'))
+      line.appendChild(snapEl('div', 'flex:1'))
+      line.appendChild(snapButton(entry.favorite === true ? '取消收藏' : '收藏', false, () => modelPatch(entry.id, { favorite: entry.favorite !== true })))
+      line.appendChild(snapButton(entry.hidden === true ? '取消隐藏' : '隐藏', false, () => modelPatch(entry.id, { hidden: entry.hidden !== true })))
+      line.appendChild(snapButton('测', false, () => modelStartProbe([entry.id])))
+      box.appendChild(line)
+      const facts = []
+      if (Number(entry.ttfbMs) > 0) facts.push('延迟 ' + Math.round(Number(entry.ttfbMs)) + ' ms')
+      facts.push('成功 ' + String(entry.okCount || 0) + ' / 失败 ' + String(entry.failCount || 0))
+      if (Number(entry.lastProbeAt) > 0) facts.push('体检于 ' + snapWhen(entry.lastProbeAt) + '（' + String(entry.lastProbeMs === null ? '—' : entry.lastProbeMs + ' ms') + '）')
+      if (entry.lastError) facts.push('最后错误 ' + String(entry.lastError))
+      box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', facts.join('  ·  ')))
+      const aliasRow = snapEl('div', 'display:flex;align-items:center;gap:5px;margin-top:3px')
+      const aliasInput = snapEl('input', 'width:168px;height:21px;padding:0 6px;border-radius:6px;border:1px solid ' + c.line +
+        ';background:' + c.btn + ';color:' + c.fg + ';font:11px/1.5 system-ui,sans-serif;box-sizing:border-box')
+      aliasInput.type = 'text'
+      aliasInput.placeholder = '别名（留空清除）'
+      aliasInput.value = String(entry.alias || '')
+      aliasRow.appendChild(aliasInput)
+      aliasRow.appendChild(snapButton('存别名', false, () => modelPatch(entry.id, { alias: aliasInput.value })))
+      box.appendChild(aliasRow)
+      list.appendChild(box)
+    }
+    if (rows.length > 60) list.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;padding:3px 0',
+      '另有 ' + String(rows.length - 60) + ' 个没显示，用上面的筛选找。'))
+    modelBox.appendChild(list)
+    modelBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:6px;padding-top:7px;color:' + c.dim +
+      ';font:10.5px/1.6 ui-monospace,Consolas,monospace;word-break:break-all', String(modelData.file || '')))
+    if (modelFocus === true) {
+      modelFocus = false
+      const again = modelBox.querySelector('#xiom-model-search')
+      if (again !== null) { again.focus(); again.setSelectionRange(again.value.length, again.value.length) }
+    }
+  }
+  const modelPoll = () => {
+    if (modelBox === null) return
+    fetch('/xiom/probe', { credentials: 'same-origin', headers: uiHeaders() })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.ok !== true) return
+        modelProbe = d.job === undefined ? null : d.job
+        if (modelProbe !== null && modelProbe.running === true) { modelShow(); modelTimer = setTimeout(modelPoll, 1500); return }
+        modelLoad(modelProbe === null ? '' : '体检完成：可用 ' + String(modelProbe.ok) + ' 个，不可用 ' + String(modelProbe.failed) + ' 个。')
+      })
+      .catch(() => {})
+  }
+  const modelLoad = (note) => {
+    if (modelBox === null) return
+    Promise.all([
+      fetch('/xiom/models', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()),
+      fetch('/xiom/probe', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()).catch(() => null),
+      fetch('/xiom/gateway/models', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => null),
+    ]).then(([models, probe, live]) => {
+      if (models.ok !== true) { modelData = null; return modelShow('读取失败：' + String(models.error === undefined ? '未知错误' : models.error)) }
+      modelData = models
+      if (probe && probe.ok === true) modelProbe = probe.job === undefined ? null : probe.job
+      const data = live && Array.isArray(live.data) ? live.data : []
+      modelLive = data.length
+      modelShow(note === undefined ? '' : note)
+    }).catch((e) => modelShow('读取失败：' + String(e && e.message || e)))
+  }
+  const modelPatch = (id, patch) => {
+    const body = Object.assign({ id: id }, patch)
+    fetch('/xiom/models', { method: 'POST', credentials: 'same-origin', headers: Object.assign({ 'content-type': 'application/json' }, uiHeaders()), body: JSON.stringify(body) })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.ok !== true) return modelShow('保存失败：' + String(d.error === undefined ? '未知错误' : d.error))
+        modelLoad('已更新 ' + String(id) + '。')
+      })
+      .catch((e) => modelShow('保存失败：' + String(e && e.message || e)))
+  }
+  const modelStartProbe = (ids) => {
+    modelNote = '正在体检…'
+    fetch('/xiom/probe', {
+      method: 'POST', credentials: 'same-origin',
+      headers: Object.assign({ 'content-type': 'application/json' }, uiHeaders()),
+      body: JSON.stringify(ids === undefined ? { timeoutMs: 12000 } : { models: ids, timeoutMs: 15000 }),
+    }).then((r) => r.json())
+      .then((d) => {
+        if (d.ok !== true) return modelShow('体检没能开始：' + String(d.error === undefined ? '未知错误' : d.error))
+        modelProbe = d.job === undefined ? null : d.job
+        modelShow('体检已开始，跑完会自己刷新。')
+        if (modelTimer !== null) clearTimeout(modelTimer)
+        modelTimer = setTimeout(modelPoll, 1500)
+      })
+      .catch((e) => modelShow('体检没能开始：' + String(e && e.message || e)))
+  }
+  const modelOpen = () => {
+    if (modelBox !== null) return modelClose()
+    modelBox = snapEl('div', '')
+    modelBox.id = 'xiom-models-panel'
+    modelNote = '正在读取…'
+    modelData = null
+    modelProbe = null
+    modelShow()
+    document.body.appendChild(modelBox)
+    document.addEventListener('keydown', modelOnKey)
+    modelLoad()
+    /* A probe may already be running from a previous session of the panel. */
+    void (async () => {
+      try {
+        const probe = await (await fetch('/xiom/probe', { credentials: 'same-origin', headers: uiHeaders() })).json()
+        if (probe.ok === true && probe.job !== undefined && probe.job.running === true) {
+          modelProbe = probe.job
+          modelShow()
+          modelTimer = setTimeout(modelPoll, 1500)
+        }
+      } catch (e) {}
+    })()
+  }
+  const modelTrigger = document.getElementById('xiom-models')
+  if (modelTrigger !== null) modelTrigger.addEventListener('click', (e) => { e.preventDefault(); modelOpen() })
+  new MutationObserver(() => { if (modelBox !== null) modelShow() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
+
   window.__xdpool = { plugin, slots, settingsScope }
 })()

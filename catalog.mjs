@@ -1,0 +1,192 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+/*
+ * catalog.mjs — what we have actually measured about each model.
+ *
+ * The pool's /v1/models carries id/object/created/owned_by and nothing else: no context
+ * length, no tool support, no latency, no idea that six of the entries are channels that
+ * were logged out a week ago. Everything XIOM learns by calling a model lands here, on disk,
+ * so it survives a restart and can be shown as a menu instead of a dump.
+ */
+
+const int = (value) => (Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0)
+const text = (value, max = 160) => String(value ?? '').slice(0, max)
+
+export function channelOf(model) {
+  const id = String(model ?? '')
+  const cut = id.indexOf(':')
+  return cut > 0 ? id.slice(0, cut) : ''
+}
+
+const blank = (id) => ({
+  id,
+  channel: channelOf(id),
+  alias: '',
+  favorite: false,
+  hidden: false,
+  firstSeenAt: Date.now(),
+  lastOkAt: 0,
+  lastFailAt: 0,
+  lastError: '',
+  okCount: 0,
+  failCount: 0,
+  ttfbMs: null,
+  supportsTools: null,
+  reasoningOnly: false,
+  coolingUntil: 0,
+  lastProbeAt: 0,
+  lastProbeOk: null,
+  lastProbeMs: null,
+  lastProbeNote: '',
+})
+
+export function createCatalog({ file, log = () => {} } = {}) {
+  const path = String(file ?? '')
+  let doc = { version: 1, models: {} }
+  let timer = null
+  let flushing = false
+
+  function load() {
+    if (path === '') return
+    if (!existsSync(path)) return
+    let raw = ''
+    try { raw = readFileSync(path, 'utf8') } catch { return }
+    try {
+      const parsed = JSON.parse(raw)
+      if (parsed !== null && typeof parsed === 'object' && parsed.models !== null && typeof parsed.models === 'object') {
+        doc = { version: 1, models: parsed.models }
+      }
+    } catch {
+      /* A truncated file must not take the catalogue down: keep it aside for inspection. */
+      try { writeFileSync(path + '.broken', raw) } catch { /* ignore */ }
+      log('catalog was unreadable, starting a new one')
+    }
+  }
+
+  function flush() {
+    if (path === '' || flushing) return
+    flushing = true
+    const payload = JSON.stringify({ version: 1, updatedAt: Date.now(), models: doc.models })
+    try {
+      mkdirSync(dirname(path), { recursive: true })
+      const tmp = path + '.tmp'
+      writeFileSync(tmp, payload)
+      renameSync(tmp, path)
+    } catch (error) { log('catalog save failed: ' + String(error?.message ?? error)) }
+    flushing = false
+  }
+
+  /* Writes are batched: a busy minute is hundreds of note() calls and one rewrite. */
+  function schedule() {
+    if (timer !== null) return
+    timer = setTimeout(() => { timer = null; flush() }, 500)
+    if (typeof timer.unref === 'function') timer.unref()
+  }
+
+  function entryOf(id) {
+    const key = String(id ?? '')
+    if (key === '') return null
+    let entry = doc.models[key]
+    if (entry === undefined) { entry = blank(key); doc.models[key] = entry }
+    const merged = { ...blank(key), ...entry, id: key, channel: entry.channel || channelOf(key) }
+    doc.models[key] = merged
+    return merged
+  }
+
+  load()
+
+  return {
+    file: path,
+    get(id) { return doc.models[String(id ?? '')] ?? null },
+    list() { return Object.values(doc.models).map((entry) => ({ ...blank(entry.id), ...entry })) },
+
+    /** Feed one observed call. Called on every success and every failure the gateway sees. */
+    note({ model, ok, ms, error, reasoningOnly, toolCall } = {}) {
+      const entry = entryOf(model)
+      if (entry === null) return null
+      if (ok === true) {
+        entry.okCount += 1
+        entry.lastOkAt = Date.now()
+        /* A rolling average weights the newest sample more, so a channel that got faster is
+           visible within a few calls instead of after a hundred. */
+        if (Number.isFinite(Number(ms)) && Number(ms) > 0) {
+          const sample = Number(ms)
+          entry.ttfbMs = entry.ttfbMs === null ? Math.round(sample) : Math.round(entry.ttfbMs * 0.6 + sample * 0.4)
+        }
+        if (toolCall === true) entry.supportsTools = true
+        if (reasoningOnly === true) entry.reasoningOnly = true
+      } else if (ok === false) {
+        entry.failCount += 1
+        entry.lastFailAt = Date.now()
+        entry.lastError = text(error)
+      }
+      schedule()
+      return entry
+    },
+
+    /** A probe is a deliberate measurement of one model; keep it separate from live traffic. */
+    probeResult({ model, ok, ms, error } = {}) {
+      const entry = entryOf(model)
+      if (entry === null) return null
+      entry.lastProbeAt = Date.now()
+      entry.lastProbeOk = ok === true
+      entry.lastProbeMs = Number.isFinite(Number(ms)) ? Math.round(Number(ms)) : null
+      entry.lastProbeNote = text(error)
+      if (ok === true) {
+        entry.okCount += 1
+        entry.lastOkAt = Date.now()
+        if (entry.lastProbeMs !== null) {
+          entry.ttfbMs = entry.ttfbMs === null ? entry.lastProbeMs : Math.round(entry.ttfbMs * 0.6 + entry.lastProbeMs * 0.4)
+        }
+      } else {
+        entry.failCount += 1
+        entry.lastFailAt = Date.now()
+        entry.lastError = text(error)
+      }
+      schedule()
+      return entry
+    },
+
+    /** Which cooling models to reinstate after a restart (only ones still inside their window). */
+    cooling(now = Date.now()) {
+      const out = []
+      for (const entry of Object.values(doc.models)) if (Number(entry.coolingUntil) > now) out.push({ ...entry })
+      return out
+    },
+
+    patch(id, patch = {}) {
+      const entry = entryOf(id)
+      if (entry === null) return null
+      if (typeof patch.alias === 'string') entry.alias = patch.alias.slice(0, 40)
+      if (typeof patch.favorite === 'boolean') entry.favorite = patch.favorite
+      if (typeof patch.hidden === 'boolean') entry.hidden = patch.hidden
+      schedule()
+      return entry
+    },
+
+    healthOf(id, now = Date.now()) {
+      const entry = doc.models[String(id ?? '')]
+      if (entry === undefined) return { state: 'unknown', coolingForMs: 0, lastTtfbMs: null, failures: 0 }
+      const left = Number(entry.coolingUntil) > now ? Number(entry.coolingUntil) - now : 0
+      const state = left > 0 ? 'cooling' : (entry.okCount === 0 && entry.failCount === 0 ? 'unknown' : (entry.failCount > 0 && Number(entry.lastFailAt) > Number(entry.lastOkAt) ? 'failing' : 'ok'))
+      return { state, coolingForMs: left, lastTtfbMs: entry.ttfbMs, failures: entry.failCount }
+    },
+
+    summary() {
+      const all = Object.values(doc.models)
+      return {
+        tracked: all.length,
+        favorite: all.filter((entry) => entry.favorite === true).length,
+        hidden: all.filter((entry) => entry.hidden === true).length,
+        toolsOk: all.filter((entry) => entry.supportsTools === true).length,
+        reasoningOnly: all.filter((entry) => entry.reasoningOnly === true).length,
+        probed: all.filter((entry) => entry.lastProbeAt > 0).length,
+        cooling: all.filter((entry) => Number(entry.coolingUntil) > Date.now()).length,
+      }
+    },
+
+    flush,
+    close() { if (timer !== null) { clearTimeout(timer); timer = null } flush() },
+  }
+}
