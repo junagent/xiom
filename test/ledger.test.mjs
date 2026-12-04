@@ -69,7 +69,7 @@ test('用量账本：按天落盘、按模型/密钥/渠道归因、导出 CSV�
   assert.equal(usage.breakdown(1, 'path')[0].name, '/v1/chat/completions')
 
   const csv = usage.csv(30).split('\n')
-  assert.equal(csv[0], 'day,model,channel,calls,failed,input_tokens,output_tokens,reasoning_tokens,cached_tokens,avg_tps,avg_ttfb_ms,avg_ms')
+  assert.equal(csv[0], 'day,model,channel,accounts,calls,failed,input_tokens,output_tokens,reasoning_tokens,cached_tokens,avg_tps,avg_ttfb_ms,avg_ms')
   assert.ok(csv.some((line) => line.indexOf('stub:chat') !== -1))
 
   /* 保留期外的那天文件会被删掉，但账本本身不会因为旧数据而崩。 */
@@ -185,6 +185,23 @@ test('网关：每次调用落一行账、把学到的能力写进目录、体�
       assert.equal(row.cachedTokens, 4, row.path + ' 必须读出 cached_tokens')
       assert.equal(row.reasoningTokens, 2, row.path + ' 必须读出 reasoning_tokens')
     }
+
+    /* 账号级归因：上游失败时会在错误串里点名 [wjx1640@example.com#aa11bb22]，这是账本唯一能
+       拿到的「是哪个登录坏的」信息，必须落到行上、能按账号聚合、也能导出。 */
+    const tagged = await send(base, '/v1/chat/completions', { method: 'POST', body: { model: 'stub:tagged', messages: [{ role: 'user', content: 'ping' }] } })
+    /* /v1/chat/completions 是原样转发，上游的状态码与文案照实给出（翻译路径 /v1/messages、
+       /v1/responses 才把上游 4xx 折成 502）。重要的是这一行的归因，不是状态码。 */
+    assert.equal(tagged.status, 400)
+    assert.ok(tagged.json.error.message.indexOf('quota exhausted') !== -1)
+    await sleep(80)
+    const taggedRow = usage.recent(20).find((row) => row.model === 'stub:tagged')
+    assert.equal(taggedRow.account, 'wjx1640@example.com#aa11bb22')
+    const byAccount = usage.breakdown(1, 'account')
+    const taggedBucket = byAccount.find((row) => row.name === 'wjx1640@example.com#aa11bb22')
+    assert.equal(taggedBucket.failed, 1)
+    assert.equal(byAccount.some((row) => row.name === '(unknown)'), true, '没点名账号的调用归到「未知」而不是丢掉')
+    assert.equal(usage.totals(1).accounts[0].name, 'wjx1640@example.com#aa11bb22')
+    assert.ok(usage.csv(30).split('\n').some((line) => line.indexOf('wjx1640@example.com#aa11bb22:1') !== -1), 'CSV 要带上账号列')
 
     /* 收藏 / 别名 / 隐藏 会立刻反映在 /v1/models 上。 */
     catalog.patch('stub:chat', { alias: '快模型', favorite: true })

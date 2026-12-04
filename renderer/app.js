@@ -1000,5 +1000,142 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   if (modelTrigger !== null) modelTrigger.addEventListener('click', (e) => { e.preventDefault(); modelOpen() })
   new MutationObserver(() => { if (modelBox !== null) modelShow() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
 
+  /* ---- 凭据健康（建议 2）：谁过期了、刷新到底有没有续命 ---------------------------------- */
+  /* The pool's凭证文件 is read-only for us; this panel exists because the failure is silent: a token
+     expires, that channel's models vanish from /v1/models, and nothing anywhere says why. */
+  const CRED_LABEL = { ok: '正常', expiring: '即将过期', expired: '已过期', unknown: '无期限' }
+  const credSpan = (ms) => {
+    if (typeof ms !== 'number' || !isFinite(ms)) return '无期限'
+    const hours = Math.round(Math.abs(ms) / 3600000)
+    const days = Math.floor(hours / 24)
+    const span = days >= 1 ? String(days) + ' 天' : String(Math.max(1, hours)) + ' 小时'
+    return ms >= 0 ? span + '后过期' : '已过期 ' + span
+  }
+  const credWarn = () => (snapLight() ? '#8A5A00' : '#E0B25C')
+  const credTint = (state) => (state === 'expired' ? snapColors().danger : state === 'expiring' ? credWarn() : snapColors().dim)
+  let credBox = null
+  let credData = null
+  let credNote = ''
+  const credOnKey = (e) => { if (e.key === 'Escape') credClose() }
+  const credClose = () => { if (credBox !== null) { credBox.remove(); credBox = null; document.removeEventListener('keydown', credOnKey) } }
+  const credShow = (note) => {
+    if (note !== undefined) credNote = note
+    if (credBox === null) return
+    const c = snapColors()
+    credBox.textContent = ''
+    credBox.style.cssText = 'position:fixed;z-index:2147482000;top:calc(var(--xiom-caption) + 10px);right:14px;width:442px;' +
+      'max-height:calc(100vh - var(--xiom-caption) - 64px);overflow:auto;box-sizing:border-box;border-radius:12px;' +
+      'border:1px solid ' + c.line + ';background:' + c.bg + ';color:' + c.fg + ';' +
+      'box-shadow:0 18px 40px rgba(0,0,0,.35);padding:12px 13px;font:12px/1.55 system-ui,sans-serif'
+    const head = snapEl('div', 'display:flex;align-items:center;gap:8px;margin-bottom:2px')
+    head.appendChild(snapEl('div', 'font:600 13px/1.5 system-ui,sans-serif', '账号凭据健康'))
+    head.appendChild(snapEl('div', 'flex:1'))
+    head.appendChild(snapButton('重新读取', false, () => credLoad()))
+    const x = snapEl('button', 'cursor:pointer;border:1px solid ' + c.line + ';background:' + c.btn + ';color:' + c.dim + ';border-radius:7px;width:22px;height:22px;font:12px/1 system-ui,sans-serif', '×')
+    x.type = 'button'
+    x.addEventListener('click', credClose)
+    head.appendChild(x)
+    credBox.appendChild(head)
+    credBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-bottom:7px',
+      'XIOM 只读这份凭据文件，不会自己改账号。过期后那个渠道的模型会从 /v1/models 消失；要续命请到「登录通道」重新授权。'))
+    if (credNote !== '') {
+      credBox.appendChild(snapEl('div', 'border-radius:7px;padding:5px 8px;margin-bottom:7px;background:' + c.chip + ';color:' + c.accent + ';font:11.5px/1.6 system-ui,sans-serif', credNote))
+    }
+    const data = credData
+    if (data === null) {
+      credBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;padding:4px 0', '正在读取…'))
+      return
+    }
+    const counts = data.counts ?? { total: 0, ok: 0, expiring: 0, expired: 0, unknown: 0 }
+    const chips = snapEl('div', 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:6px')
+    const chipOf = (label, value, state) => snapEl('div', 'border-radius:999px;padding:0 7px;background:' + c.chip + ';color:' + (state === null ? c.fg : credTint(state)) + ';font:10.5px/1.8 system-ui,sans-serif', label + ' ' + String(value))
+    chips.appendChild(chipOf('账号', counts.total, null))
+    chips.appendChild(chipOf('正常', counts.ok, 'ok'))
+    if (counts.expiring > 0) chips.appendChild(chipOf('24 小时内过期', counts.expiring, 'expiring'))
+    if (counts.expired > 0) chips.appendChild(chipOf('已过期', counts.expired, 'expired'))
+    if (counts.unknown > 0) chips.appendChild(chipOf('无期限', counts.unknown, 'unknown'))
+    credBox.appendChild(chips)
+    const dead = Array.isArray(data.deadProviders) ? data.deadProviders : []
+    if (dead.length > 0) {
+      credBox.appendChild(snapEl('div', 'color:' + c.danger + ';font:11.5px/1.6 system-ui,sans-serif;margin-bottom:6px',
+        '整个渠道无凭据可用：' + dead.join('、') + '（这些渠道的模型已从 /v1/models 摘掉）'))
+    }
+    if (typeof data.error === 'string' && data.error !== '') {
+      credBox.appendChild(snapEl('div', 'color:' + c.danger + ';font:11.5px/1.6 system-ui,sans-serif;margin-bottom:6px', '读不到凭据文件：' + data.error))
+    }
+    const providers = Array.isArray(data.providers) ? data.providers : []
+    for (const p of providers) {
+      const box = snapEl('div', 'border-top:1px solid ' + c.line + ';padding-top:7px;margin-top:7px')
+      const row = snapEl('div', 'display:flex;align-items:center;gap:7px;margin-bottom:3px')
+      row.appendChild(snapEl('div', 'font:600 12px/1.5 system-ui,sans-serif', p.provider === '' ? '(未知渠道)' : p.provider))
+      row.appendChild(snapEl('div', 'border-radius:999px;padding:0 6px;background:' + c.chip + ';color:' + (p.state === 'dead' ? c.danger : p.state === 'warn' ? credWarn() : c.dim) + ';font:10.5px/1.7 system-ui,sans-serif',
+        p.state === 'dead' ? '全部过期' : p.state === 'warn' ? '有快过期的' : '正常'))
+      row.appendChild(snapEl('div', 'flex:1'))
+      row.appendChild(snapEl('div', 'color:' + c.dim + ';font:10.5px/1.7 system-ui,sans-serif', String(p.accounts) + ' 个账号'))
+      box.appendChild(row)
+      for (const a of (data.accounts ?? []).filter((item) => item.provider === p.provider)) {
+        const line = snapEl('div', 'display:flex;align-items:center;gap:6px;padding:2px 0')
+        line.appendChild(snapEl('div', 'font:11px/1.7 ui-monospace,Consolas,monospace;color:' + (a.state === 'ok' ? c.fg : credTint(a.state)), (a.nickname === '' ? a.id : a.nickname)))
+        line.appendChild(snapEl('div', 'border-radius:999px;padding:0 6px;background:' + c.chip + ';color:' + credTint(a.state) + ';font:10.5px/1.7 system-ui,sans-serif', CRED_LABEL[a.state] ?? a.state))
+        line.appendChild(snapEl('div', 'color:' + c.dim + ';font:10.5px/1.7 system-ui,sans-serif', credSpan(a.expiresInMs)))
+        if (a.expiresAt > 0) line.appendChild(snapEl('div', 'color:' + c.dim + ';font:10.5px/1.7 ui-monospace,Consolas,monospace', snapWhen(a.expiresAt)))
+        line.appendChild(snapEl('div', 'flex:1'))
+        if (a.refreshable === true) line.appendChild(snapButton('试刷新', a.state !== 'ok', () => credRefresh(a.provider, a.id)))
+        box.appendChild(line)
+      }
+      credBox.appendChild(box)
+    }
+    if (providers.length === 0) credBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;padding:4px 0', '没有读到账号记录'))
+    credBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:7px;padding-top:7px;color:' + c.dim + ';font:10.5px/1.6 ui-monospace,Consolas,monospace;word-break:break-all', String(data.file ?? '')))
+  }
+  /* These control routes are guarded by the per-launch UI token that main.mjs injects into a
+     meta tag — a page served by anyone else cannot read the credential list. */
+  const credLoad = () => fetch('/xiom/accounts', { credentials: 'same-origin', headers: uiHeaders() })
+    .then((r) => r.json())
+    .then((d) => { credData = d; credBadge(d); credShow('') })
+    .catch((e) => credShow('读取失败：' + String(e && e.message || e)))
+  /* account.refresh answers success whatever happens, so we re-read the expiry and report the
+     difference — the honest question is not 'did it say ok' but 'did the date move'. */
+  const credRefresh = (provider, accountId) => {
+    credShow('正在让上游刷新 ' + provider + '…')
+    fetch('/xiom/accounts/refresh', { method: 'POST', credentials: 'same-origin', headers: { ...uiHeaders(), 'content-type': 'application/json' }, body: JSON.stringify({ provider: provider, accountId: accountId }) })
+      .then((r) => r.json())
+      .then((d) => {
+        if (typeof d.accounts === 'object' && d.accounts !== null) credData = d.accounts
+        credBadge(credData)
+        const moved = d.refreshed === true && d.after !== null && d.after !== undefined ? '（新有效期 ' + snapWhen(d.after.expiresAt) + '）' : ''
+        credShow(String(d.note ?? '已请求刷新。') + moved)
+      })
+      .catch((e) => credShow('刷新失败：' + String(e && e.message || e)))
+  }
+  const credOpen = () => {
+    if (credBox !== null) return credClose()
+    credBox = snapEl('div', '')
+    credBox.id = 'xiom-creds-panel'
+    credNote = ''
+    credShow()
+    document.body.appendChild(credBox)
+    document.addEventListener('keydown', credOnKey)
+    credLoad()
+  }
+  const credBadge = (data) => {
+    const badge = document.getElementById('xiom-creds')
+    if (badge === null) return
+    const counts = data === null || data === undefined ? null : data.counts ?? null
+    const loud = counts === null ? 0 : counts.expired + counts.expiring
+    badge.hidden = loud === 0
+    badge.classList.toggle('warn', loud > 0)
+    if (loud === 0) { badge.textContent = '凭据'; return }
+    badge.textContent = counts.expired > 0 ? '凭据 ' + String(counts.expired) + ' 过期' : '凭据 ' + String(counts.expiring) + ' 将过期'
+  }
+  const credPoll = () => fetch('/xiom/accounts', { credentials: 'same-origin', headers: uiHeaders() })
+    .then((r) => r.json())
+    .then((d) => { credData = d; credBadge(d); if (credBox !== null) credShow() })
+    .catch(() => {})
+  const credTrigger = document.getElementById('xiom-creds')
+  if (credTrigger !== null) credTrigger.addEventListener('click', (e) => { e.preventDefault(); credOpen() })
+  credPoll()
+  setInterval(credPoll, 60000)
+  new MutationObserver(() => { if (credBox !== null) credShow() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
   window.__xdpool = { plugin, slots, settingsScope }
 })()

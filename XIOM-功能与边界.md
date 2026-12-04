@@ -20,6 +20,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 
 ### 2.1 顶栏（自绘，32px）
 - 左：应用图标（与桌面快捷方式同源，`build/icon.ico`）+ `XIOM` 字标；中：网关状态点 +「网关 127.0.0.1:8326 · 已开启 / 网关已关闭」，每 5 秒刷新，可直接反映网关开关；右：「密钥」「用量」「模型」「快照」四个按钮 + 系统窗口三键（最小化/最大化/关闭，位置由 `titleBarOverlay` 预留 152px）。
+- 左侧网关状态右侧会在**有凭据要过期/已过期时**多出一个红色胶囊「凭据 N 过期 / 凭据 N 将过期」（没有问题时完全不出现，不占位）。
 - 顶栏可拖动窗口（`-webkit-app-region: drag`）、支持双击最大化与 Win11 贴靠（snap layouts）。
 - 顶栏颜色跟随客户端主题（见 2.3）。
 
@@ -103,7 +104,9 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 账本按天一个文件、保留 30 天；模型目录与账本都是本机明文文件，不加密（里面没有凭据）。
 - 非流式请求有 120 秒的「整段回答」上限（超时即 504）：如果要让模型写很长的非流式内容，请改用流式，或调大 `XIOM_GATEWAY_NONSTREAM_MS`。
 - 渠道熔断是**本机进程内**的判断（内存计数 + 目录冷却），重启 XIOM 会清掉失败计数（冷却截止时间仍在目录里）。
-- 渠道熔断按「模型名的渠道前缀」归并，所以同一个渠道的不同账号共享这一个开关；它不区分是哪个账号坏了（账号级归因见后续计划）。
+- 渠道熔断按「模型名的渠道前缀」归并，所以同一个渠道的不同账号共享这一个开关；它**不区分是哪个账号坏了** —— 账号级证据由下面的「凭据哨兵」与账本的 `accounts` 列补上（见 6.10）。
+- 凭据哨兵**只读** `channel-pack/state.json`、只按 `expiresAt` 算天数，不猜测、不自动刷新、不外推；没有 `expiresAt` 的账号记为「无期限」，不当作健康也不当作过期。
+- 「整个渠道无凭据可用」只在**该渠道所有账号都已过期**时成立：一个渠道有 2 个账号、坏 1 个仍然算健康（池子会自动换号）。
 
 ## 5. 配置文件地图
 
@@ -120,7 +123,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 | `C:\Users\16400\.xdpool\aggregate.json` | 聚合渠道 store（池子真正读的那份） | 池子 |
 | `C:\Users\16400\.dsh\.xdpool\aggregate.json` | 聚合渠道（DSH 宿主那一侧的另一份，XIOM 不读，仅快照） | 池子 |
 | `C:\Users\16400\.dsh\profiles\desktop\cordis.patch.yml` | DSH 的 profile：`llm-pi-ai` 里 `xiom` provider 的模型表（上下文/最大输出/思考挡位） | DSH 自己写；「同步到 DSH」只重写其中 `models:` 一段，写前备份 `.bak-xiom-models` |
-| `C:\Users\16400\.dsh\channel-pack\state.json` | 账号索引（8 个账号） | channel-pack |
+| `C:\Users\16400\.dsh\channel-pack\state.json` | 账号索引（9 个账号，含各自 `expiresAt`） | channel-pack（XIOM **只读**，见 6.10） |
 | `C:\Users\16400\.dsh\.xdpool\channel-usage.json` | 每渠道调度策略 | 池子 |
 | `C:\Users\16400\.dsh\.credentials.yaml` | 真实凭据（records + legacy refs） | channel-pack |
 
@@ -174,6 +177,16 @@ DSH 的 profile 里 `llm-pi-ai` 的 `xiom` provider 是**手写的静态快照**
 - 渠道被停时，它名下的模型也会以同一截止时间写进 `catalog.json`，所以「模型」面板显示「冷却中」、`/v1/models?healthy=1` 也不再推荐它们；重启后冷却时段继续有效。
 - 流式流量现在也进健康表（此前只有非流式调用会记账，流式失败无人知晓）。
 - 可用环境变量调：`XIOM_GATEWAY_NONSTREAM_MS`（默认 120000）、`XIOM_GATEWAY_CHANNEL_FAILS`（默认 3）、`XIOM_GATEWAY_CHANNEL_COOLDOWN_MS`（默认 600000）。
+
+### 6.10 账号凭据哨兵 + 账号级归因
+池子最安静的故障是**凭据过期**：账号还在、卡片还写「已连」，但它名下的模型会从 `/v1/models` 里悄悄消失（实测 loomy 凭据过期 15 天、16 个模型全消失，日志里零条相关记录）。两件事补上：
+- **哨兵（只读）**：`accounts.mjs` 每 10 分钟读一次 `channel-pack/state.json`，按 `expiresAt` 分四态：**已过期 / 24 小时内过期 / 正常 / 无期限**。状态变化才写日志（`[xiom] accounts: loomy/cred-18f086d5 ok -> expired (已过期 0h)`），不会刷屏。
+- **顶栏徽章**：有问题时出现红色胶囊「凭据 1 过期」，点开是「账号凭据健康」面板：按渠道分组、每个账号的状态胶囊 + 剩余时长 + 到期时刻；整个渠道全过期时红字标「整个渠道无凭据可用：loomy（这些渠道的模型已从 /v1/models 摘掉）」。托盘菜单也有同名入口。
+- **出口一致**：`/v1/models` 每条模型的 `xiom` 里多出 `credential: 'expired' | 'ok' | 'missing'`，整渠道过期时 `state: 'dead'`，`?healthy=1` 会剔掉它们；`/health` 与目录冷却口径一致。
+- **「试刷新」是真核验**：`POST /xiom/accounts/refresh` 调上游 `account.refresh` 前后比自己读到的 `expiresAt`。上游常年回 `{"success":true}` 而时间**一毫秒不动**（实测 loomy），这时面板直接说「上游说成功了，但 expiresAt 一个毫秒都没动 —— 这是假成功：请到『登录通道』重新授权这个账号。」，不把假的成功当成功。
+- **账号级归因进账本**：上游错误串里本来就带账号标签（`after 1 account(s) [176****6560#59f7581a]`），以前被丢掉；现在 `accountTag()` 抽出来写进账本每行的 `account` 字段，顶栏「用量」面板有「账号」维度，CSV 第 4 列是 `accounts`（形如 `176****6560#59f7581a:3; (unknown):1`）。成功调用没有账号归属（上游不回），所以只对失败有意义。
+- 阈值与缓存：24 小时算「即将过期」，快照缓存 30 秒（面板上是「重新读取」强制刷新）。
+- 一句话边界：**它只告诉你哪个账号该重新登录，不会替你登录、不会替你改凭据文件。**
 
 ### 6.5 为什么壳自己的设置不写 settings.json
 池子会用自身快照**整体重写** `settings.json`，写进去的自定义键会在下次启动被抹掉。因此壳的偏好（主题等）一律走 `ui-theme.json` 这类 sidecar。
@@ -234,5 +247,5 @@ CDP 工具：`audit/lib.mjs`（`connect(9339)` → `{evaluate, shot, sleep}`）�
 
 ## 10. 一句话总结
 
-能用：8 个账号 / 24 家登录通道 / 77 家外部厂商 / 71 个模型，经 8326 提供 Chat Completions、Responses（含续接）、Anthropic Messages 三套协议 + 配置快照回滚 + 用量账本 + 模型能力目录与一键体检。
+能用：8 个账号 / 24 家登录通道 / 77 家外部厂商 / 71 个模型，经 8326 提供 Chat Completions、Responses（含续接）、Anthropic Messages 三套协议 + 配置快照回滚 + 用量账本（含账号归因）+ 模型能力目录与一键体检 + 凭据过期哨兵。
 不能用：向量接口（默认 501，需外接向量服务）、Anthropic thinking/PDF/cache_control、Responses 持久化会话、真正的自更新通道。

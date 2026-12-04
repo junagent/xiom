@@ -12,6 +12,7 @@ XIOM 是基于开源项目 [dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)�
 - **网关**：本机 OpenAI / Anthropic 兼容端点 `http://127.0.0.1:8326/v1`，固定密钥，可对局域网开放
 - **不会白等**：非流式也有 120 秒看门狗（死渠道立刻 504，而不是等五分钟），同一个渠道连续硬失败会整体熔断 10 分钟并立即 503
 - **用量 / 渠道明细**：落盘 30 天的调用账本（按模型、密钥、渠道、协议归因，含推理与缓存 token、解码 tok/s、导出 CSV），外加上游自己的内存渠道明细（最近 2000 次、重启清零）
+- **凭据哨兵**：按 `expiresAt` 盯住每个账号（顶栏红色「凭据 N 过期」胶囊 + 「试刷新」核验上游是不是假成功），过期的渠道其模型会从 `/v1/models` 摘掉；账本里也按账号归因
 - **备份**：加密导出/导入整份配置
 
 ## 网关协议
@@ -34,6 +35,7 @@ XIOM 是基于开源项目 [dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)�
 Electron 主进程 (main.mjs)
  ├─ backend.mjs  cordis 容器 + DSH 宿主服务(llm/webServer/settings/credentials/connection)
  │               └─ 原版 dsh-xdpool 插件 apply()  → 全部 lane + OpenAI shim + LAN relay
+ ├─ accounts.mjs 只读凭据健康哨兵（顶栏徽章、试刷新核验、/v1/models 的 credential 标记）
  ├─ gateway.mjs  对外 8326：四个协议、多密钥、限额、熔断、快照不在这里（见 snapshot.mjs）
  ├─ snapshot.mjs 三份不可重建配置的滚动快照与一键回滚
  └─ BrowserWindow → http://127.0.0.1:<port>/  渲染原版 React 卡片 (renderer/)
@@ -47,7 +49,7 @@ Electron 主进程 (main.mjs)
 npm install --legacy-peer-deps
 npm run build:renderer   # 打包 react 到 renderer/vendor.js
 npm start                # 开发运行
-npm test                 # 29 条契约测试（约 2 秒，不联网、不碰账号池）
+npm test                 # 40 条契约测试（约 2 秒，不联网、不碰账号池）
 npm run dist             # 生成安装包到 release/
 ```
 
@@ -65,7 +67,7 @@ npm test
 ```
 
 `test/contract.test.mjs` 用 `test/stub-relay.mjs` 这个脚本化的假 relay 顶替上游，真网关跑在
-`127.0.0.1:0`，覆盖四个协议的形状、翻译、错误面，以及踩过的坑（上游每帧重复工具名、只回
+`127.0.0.1:0`，覆盖四个协议的形状、翻译、错误面、渠道熔断与凭据哨兵，以及踩过的坑（上游每帧重复工具名、只回
 推理内容、客户端断开要中止上游、上游把错误套两层 JSON）。不依赖账号池、不联网、可重复。
 
 ## 文档

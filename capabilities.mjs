@@ -25,7 +25,7 @@ export const DEFAULT_EFFORTS = ['low', 'medium', 'high']
 const rpcId = () => 'xiom-cap-' + Math.random().toString(36).slice(2, 10)
 
 /** POST the channel-pack RPC envelope. Returns the `result` object, or null when it failed. */
-async function packRpc(base, method, payload, timeoutMs) {
+export async function packRpc(base, method, payload, timeoutMs) {
   let answer
   try {
     answer = await fetch(base + '/api/channel-pack', {

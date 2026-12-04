@@ -47,6 +47,9 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       channel: text(entry?.channel ?? channelOf(entry?.model), 40),
       keyId: text(entry?.keyId, 40),
       keyLabel: text(entry?.keyLabel, 60),
+      /* Which account inside the channel answered (only failures learn this, from the tag the
+         pool puts in its error text). Empty means "the upstream never named one". */
+      account: text(entry?.account, 80),
       status: int(entry?.status),
       ms: int(entry?.ms),
       ttfbMs: entry?.ttfbMs == null ? null : int(entry.ttfbMs),
@@ -114,7 +117,7 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
   }
 
   const empty = () => ({ calls: 0, failed: 0, aborted: 0, inputTokens: 0, outputTokens: 0, reasoningTokens: 0, cachedTokens: 0,
-    ttfbSum: 0, ttfbCount: 0, msSum: 0, decodeMs: 0, decodeTokens: 0, models: new Set() })
+    ttfbSum: 0, ttfbCount: 0, msSum: 0, decodeMs: 0, decodeTokens: 0, models: new Set(), accounts: new Map() })
   function add(bucket, row) {
     bucket.calls += 1
     if (row.status >= 400) bucket.failed += 1
@@ -132,6 +135,12 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
     bucket.msSum += row.ms
     if (row.ttfbMs !== null) { bucket.ttfbSum += row.ttfbMs; bucket.ttfbCount += 1 }
     if (row.model !== '') bucket.models.add(row.model)
+    if (row.account !== '') {
+      const seen = bucket.accounts.get(row.account) ?? { calls: 0, failed: 0 }
+      seen.calls += 1
+      if (row.status >= 400) seen.failed += 1
+      bucket.accounts.set(row.account, seen)
+    }
     return bucket
   }
   function finish(bucket) {
@@ -149,6 +158,12 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       avgTtfbMs: bucket.ttfbCount === 0 ? null : Math.round(bucket.ttfbSum / bucket.ttfbCount),
       avgMs: bucket.calls === 0 ? null : Math.round(bucket.msSum / bucket.calls),
       models: bucket.models.size,
+      /* Busiest accounts first: a channel with four logins is only readable if the noisy one
+         is on top. Capped, because this ends up in a chip row, not a spreadsheet. */
+      accounts: [...bucket.accounts.entries()]
+        .sort((a, b) => b[1].calls - a[1].calls)
+        .slice(0, 6)
+        .map(([name, stat]) => ({ name, calls: stat.calls, failed: stat.failed })),
     }
   }
 
@@ -161,7 +176,8 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
   }
 
   function breakdown(days = 7, by = 'model', now = Date.now()) {
-    const field = by === 'key' ? 'keyLabel' : by === 'channel' ? 'channel' : by === 'path' ? 'path' : 'model'
+    /* 'account' groups by the pool's masked account tag — the only per-login attribution we get. */
+    const field = by === 'key' ? 'keyLabel' : by === 'channel' ? 'channel' : by === 'path' ? 'path' : by === 'account' ? 'account' : 'model'
     const buckets = new Map()
     for (const row of rowsIn(days, now)) {
       const name = row[field] === '' ? (field === 'keyLabel' ? '(unknown key)' : '(unknown)') : row[field]
@@ -200,7 +216,7 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
   }
 
   function csv(days = 30, now = Date.now()) {
-    const header = ['day', 'model', 'channel', 'calls', 'failed', 'input_tokens', 'output_tokens', 'reasoning_tokens', 'cached_tokens', 'avg_tps', 'avg_ttfb_ms', 'avg_ms']
+    const header = ['day', 'model', 'channel', 'accounts', 'calls', 'failed', 'input_tokens', 'output_tokens', 'reasoning_tokens', 'cached_tokens', 'avg_tps', 'avg_ttfb_ms', 'avg_ms']
     const lines = [header.join(',')]
     for (const day of windowDays(days, now)) {
       const buckets = new Map()
@@ -212,7 +228,7 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       }
       for (const [model, bucket] of buckets) {
         const stat = finish(bucket)
-        const row = [day, model, channelOf(model), stat.calls, stat.failed, stat.inputTokens, stat.outputTokens,
+        const row = [day, model, channelOf(model), stat.accounts.map((a) => a.name + ':' + a.calls).join('; '), stat.calls, stat.failed, stat.inputTokens, stat.outputTokens,
           stat.reasoningTokens, stat.cachedTokens, stat.avgTps ?? '', stat.avgTtfbMs ?? '', stat.avgMs ?? '']
         lines.push(row.map((cell) => {
           const value = String(cell)

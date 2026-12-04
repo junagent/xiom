@@ -55,6 +55,13 @@ export async function startStubRelay() {
         return res.end(body400)
       }
 
+      if (model === 'stub:tagged') {
+        /* 上游只在错误串里点名「是哪个账号坏的」，这是唯一的账号级归因，账本要把它留下来。 */
+        const payload = JSON.stringify({ error: { message: 'buddy upstream client (http 400) after 1 account(s) [wjx1640@example.com#aa11bb22]: quota exhausted' } })
+        res.writeHead(400, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) })
+        return res.end(payload)
+      }
+
       const toolCalls = [{ index: 0, id: 'chatcmpl-tool-abc', type: 'function', function: { name: 'read_file', arguments: '{"path":"C:/tmp/h.txt"}' } }]
       if (!streaming) {
         if (model === 'stub:cached') {

@@ -59,6 +59,16 @@
   /* 一排在右：密钥、用量、模型接着窗口三键的留白，快照在最右。 */
   #xiom-keys { margin-left: auto; }
   #xiom-snap { margin-right: 10px; }
+  /* 只在有凭据要过期时才出现的警示胶囊：紧挨网关状态，属于系统健康那一类信息，
+     平时完全不存在（hidden），不占顶栏的注意力。 */
+  #xiom-creds { height: 21px; padding: 0 10px; border-radius: 999px; cursor: pointer;
+    border: 1px solid rgba(255, 138, 128, .45); background: rgba(255, 138, 128, .12); color: #ff8a80;
+    font: 11px/19px system-ui, sans-serif; letter-spacing: .02em; -webkit-app-region: no-drag;
+    margin-left: 8px; margin-right: 0; flex: none; }
+  #xiom-creds[hidden] { display: none; }
+  #xiom-creds:hover { color: #ffd7d2; border-color: rgba(255, 138, 128, .8); background: rgba(255, 138, 128, .2); }
+  html[data-xiom-theme="light"] #xiom-creds { border-color: rgba(163, 35, 27, .35); background: rgba(163, 35, 27, .08); color: #A3231B; }
+  html[data-xiom-theme="light"] #xiom-creds:hover { color: #6E1712; border-color: rgba(163, 35, 27, .6); background: rgba(163, 35, 27, .14); }
   #boot.err { color: #ff8a80; white-space: pre-wrap; padding: 24px; place-items: start center; }
 </style>
 </head>
@@ -66,6 +76,7 @@
 <div id="xiom-caption">
   <img class="cap-mark" src="/icon.png" alt="" draggable="false" /><span class="cap-brand">XIOM</span>
   <span class="cap-status" id="xiom-cap-status"><i></i><span>网关启动中…</span></span>
+  <button id="xiom-creds" type="button" title="账号凭据健康：谁过期了、刷新到底有没有续命" hidden>凭据</button>
   <button id="xiom-keys" type="button" title="网关密钥：新建、限额、局域网共享">密钥</button>
   <button id="xiom-usage" type="button" title="用量账本：按天、按模型、按密钥统计，导出 CSV">用量</button>
   <button id="xiom-models" type="button" title="模型能力目录：实测延迟、工具支持、收藏与隐藏、一键体检">模型</button>

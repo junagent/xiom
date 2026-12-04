@@ -155,6 +155,24 @@ function upstreamErrorText(raw) {
   return text.slice(0, 400)
 }
 
+/**
+ * The pool names the account it used — and blamed — inside the error string:
+ *   workbuddy upstream client (http 400) after 1 account(s) [176****6560#59f7581a]: {...}
+ * That tag is the only account-level attribution an upstream failure ever gives us, so it is
+ * fished out here and carried into the ledger. Already masked by the pool: no secret leaks.
+ */
+export function accountTag(raw) {
+  const text = String(raw ?? '')
+  const hits = text.match(/\[[^\[\]]{3,120}\]/g)
+  if (hits === null) return ''
+  for (const hit of hits) {
+    const body = hit.slice(1, -1).trim()
+    if (body === '') continue
+    if (body.includes('#') || body.includes('@')) return body.slice(0, 80)
+  }
+  return ''
+}
+
 export function createGateway(options) {
   // Callers pass either the relay root or its /v1 endpoint; normalise to the origin so a
   // request path is appended exactly once.
@@ -184,7 +202,7 @@ export function createGateway(options) {
      is parked on the response and written to the ledger when it closes. */
   const traceOf = (res) => {
     if (res.xiomTrace === undefined) {
-      res.xiomTrace = { model: '', channel: '', ttfbMs: null, inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0, error: '', stream: false, aborted: false }
+      res.xiomTrace = { model: '', channel: '', account: '', ttfbMs: null, inputTokens: 0, outputTokens: 0, cachedTokens: 0, reasoningTokens: 0, error: '', stream: false, aborted: false }
     }
     return res.xiomTrace
   }
@@ -544,7 +562,9 @@ export function createGateway(options) {
   }
 
   const reasonText = (raw) => {
-    try { return String(JSON.parse(raw)?.error?.message ?? '').slice(0, 160) } catch { return '' }
+    /* 400, not 160: the pool puts the blamed account tag inside this message and it must survive
+       into the ledger — the tag is the only account-level attribution an upstream failure gives. */
+    try { return String(JSON.parse(raw)?.error?.message ?? '').slice(0, 400) } catch { return '' }
   }
 
   /** Forward one request to the pool relay, streaming the answer back untouched. */
@@ -1683,6 +1703,10 @@ export function createGateway(options) {
     }
     const list = Array.isArray(parsed?.data) ? parsed.data : []
     const showAll = ['1', 'true', 'yes'].includes(String(asked.searchParams.get('all') ?? '').toLowerCase())
+    /* A channel whose every credential has expired cannot answer, yet the pool keeps listing its
+       models for a while. Saying so here is what turns "models vanished" into "this one is logged
+       out" — and it keeps ?healthy=1 from recommending a channel that cannot work. */
+    const deadCredential = options.deadProviders?.() ?? new Set()
     const annotated = list.map((entry) => {
       const id = typeof entry?.id === 'string' ? entry.id : ''
       const h = id === '' ? undefined : modelHealth.get(id)
@@ -1690,7 +1714,8 @@ export function createGateway(options) {
       const channelLeftMs = channelLeft(channel)
       const left = Math.max(coolingLeft(id), channelLeftMs)
       /* A closed channel outranks the model's own record: nothing it serves can answer. */
-      const state = channelLeftMs > 0 ? 'cooling' : (coolingLeft(id) > 0 ? 'cooling' : (h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok')))
+      const credentialDead = deadCredential.has(channel)
+      const state = credentialDead ? 'dead' : (channelLeftMs > 0 ? 'cooling' : (coolingLeft(id) > 0 ? 'cooling' : (h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok'))))
       /* What we measured ourselves (catalog.mjs) outranks the bare pool listing: it knows the
          rolling first-byte time, whether the model ever answered, and whether the user hid it. */
       const meta = options.catalog?.get(id) ?? null
@@ -1699,6 +1724,7 @@ export function createGateway(options) {
         coolingForMs: left,
         channel,
         channelCoolingForMs: channelLeftMs,
+        credential: credentialDead ? 'expired' : 'ok',
         lastTtfbMs: h?.ttfb ?? meta?.ttfbMs ?? null,
         failures: h?.fails ?? meta?.failCount ?? 0,
         alias: meta?.alias ?? '',
@@ -1710,13 +1736,15 @@ export function createGateway(options) {
       } }
     })
     const visible = showAll ? annotated : annotated.filter((e) => e.xiom.hidden !== true)
-    const data = healthyOnly ? visible.filter((e) => e.xiom.state !== 'cooling' && e.xiom.state !== 'failing') : visible
+    const data = healthyOnly ? visible.filter((e) => e.xiom.state !== 'cooling' && e.xiom.state !== 'failing' && e.xiom.state !== 'dead') : visible
     return json(res, 200, { ...parsed, data, xiom: {
       total: annotated.length,
       shown: data.length,
       hidden: annotated.filter((e) => e.xiom.hidden === true).length,
       cooling: annotated.filter((e) => e.xiom.state === 'cooling').length,
       failing: annotated.filter((e) => e.xiom.state === 'failing').length,
+      dead: annotated.filter((e) => e.xiom.state === 'dead').length,
+      deadProviders: [...deadCredential],
       filter: healthyOnly ? 'healthy' : 'all',
       channels: channelReport(),
     } })
@@ -1875,6 +1903,9 @@ export function createGateway(options) {
             reasoningTokens: trace.reasoningTokens ?? 0,
             stream: trace.stream === true,
             aborted: trace.aborted === true,
+            /* Derived at write time so every existing failure path is covered without touching
+               each one: the tag lives inside the error string the upstream sent. */
+            account: trace.account !== undefined && trace.account !== '' ? trace.account : accountTag(trace.error),
             error: trace.error ?? '',
           })
         } catch { /* the ledger must never break a model call */ }

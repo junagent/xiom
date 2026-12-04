@@ -1,0 +1,146 @@
+/**
+ * 凭据哨兵（accounts.mjs）的契约测试。
+ *
+ * 盯的是一件很具体的事：渠道的凭据过期之后，池子会把那个渠道的模型悄悄从 /v1/models 里摘掉，
+ * 而没有任何地方说得出原因。这里验证「谁过期了」的判定、缓存与日志节流、以及网关据此怎么标记。
+ */
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { classify, createAccounts, SOON_MS } from '../accounts.mjs'
+
+const HOUR = 3600000
+const temp = () => mkdtempSync(join(tmpdir(), 'xiom-accounts-'))
+const writeState = (file, accounts) => writeFileSync(file, JSON.stringify({ version: 3, accounts }))
+
+test('凭据判定：过期 / 24 小时内 / 正常 / 没有有效期', () => {
+  const now = 1800000000000
+  assert.equal(classify(now, now).state, 'expired')
+  assert.equal(classify(now + HOUR, now).state, 'expiring')
+  assert.equal(classify(now + SOON_MS + HOUR, now).state, 'ok')
+  assert.equal(classify(0, now).state, 'unknown', '没有 expiresAt 不是健康，也不是过期，是未知')
+  assert.equal(classify(0, now).expiresInMs, null)
+  assert.ok(classify(now + HOUR, now).expiresInMs > 0)
+  assert.ok(classify(now - HOUR, now).expiresInMs < 0)
+})
+
+test('凭据哨兵：按渠道汇总、全过期才算死、缓存与变更节流', () => {
+  const dir = temp()
+  const file = join(dir, 'state.json')
+  const now = Date.now()
+  writeState(file, [
+    { id: 'cred-a', provider: 'buddy', nickname: '主号', expiresAt: now + 100 * HOUR },
+    { id: 'cred-b', provider: 'buddy', expiresAt: now + 2 * HOUR },
+    { id: 'cred-c', provider: 'loomy', nickname: 'loomy 号', expiresAt: now - 300 * HOUR },
+    { id: 'cred-d', provider: 'doubao', expiresAt: 0 },
+    { id: 'cred-e', provider: 'trae', refreshable: true, expiresAt: now + 900 * HOUR },
+  ])
+  const seen = []
+  const accounts = createAccounts({ stateFile: file, log: (line) => seen.push(line) })
+
+  const snap = accounts.read(now)
+  assert.equal(snap.counts.total, 5)
+  assert.equal(snap.counts.ok, 2)
+  assert.equal(snap.counts.expiring, 1)
+  assert.equal(snap.counts.expired, 1)
+  assert.equal(snap.counts.unknown, 1)
+
+  const buddy = snap.providers.find((row) => row.provider === 'buddy')
+  assert.equal(buddy.state, 'warn', '一个渠道里只要有一个快过期，就该提醒，但不是死')
+  assert.equal(buddy.accounts, 2)
+  assert.equal(buddy.expiring, 1)
+  assert.equal(snap.providers.find((row) => row.provider === 'loomy').state, 'dead')
+  assert.deepEqual(snap.deadProviders, ['loomy'], '整个渠道的凭据都过期了，才摘它的模型')
+  assert.deepEqual([...accounts.deadProviders()], ['loomy'])
+  assert.equal(accounts.accountOf('cred-a').nickname, '主号')
+  assert.equal(accounts.accountOf('nope'), null)
+
+  /* 日志只在状态变化时写一行，不能每次读盘都刷一遍。 */
+  const first = accounts.snapshot(now)
+  assert.equal(first.counts.expired, 1)
+  const logged = seen.length
+  assert.ok(logged > 0, '第一次读到「已过期」应当留一条日志')
+  accounts.snapshot(now)
+  assert.equal(seen.length, logged, '状态没变就不重复记日志')
+
+  /* 缓存：同一个 staleMs 窗口内不重新读文件。 */
+  writeState(file, [])
+  assert.equal(accounts.snapshot(now).counts.total, 5, '窗口内应当给缓存')
+  assert.equal(accounts.read(now).counts.total, 0, 'read 永远读盘')
+
+  const lines = accounts.lines(now)
+  assert.ok(lines.some((line) => line.indexOf('已过期') !== -1))
+  assert.ok(lines.some((line) => line.indexOf('小时后过期') !== -1))
+  assert.equal(typeof accounts.watch({ everyMs: 60000 }), 'function', 'watch 返回停止函数')
+
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('凭据哨兵：文件缺失或坏 JSON 不抛异常，只报错', () => {
+  const dir = temp()
+  const missing = createAccounts({ stateFile: join(dir, 'nope.json') })
+  const snap = missing.read()
+  assert.equal(snap.counts.total, 0)
+  assert.equal(snap.error, 'state.json is missing')
+  assert.equal(snap.deadProviders.length, 0, '读不到不等于全都死了')
+  assert.equal(missing.lines().length, 1)
+  assert.ok(missing.lines()[0].indexOf('没有读到账号记录') !== -1)
+
+  const broken = join(dir, 'broken.json')
+  writeFileSync(broken, '{ not json')
+  const bad = createAccounts({ stateFile: broken })
+  assert.equal(bad.read().counts.total, 0)
+  assert.ok(bad.read().error.indexOf('is not JSON') !== -1)
+  assert.deepEqual([...bad.deadProviders()], [])
+
+  /* 账号条目本身残缺（没有 id）要被跳过，不能变成一行空账号。 */
+  const partial = join(dir, 'partial.json')
+  writeState(partial, [{ provider: 'buddy', expiresAt: Date.now() + HOUR }, { id: 'cred-ok', provider: 'buddy', expiresAt: Date.now() + HOUR }])
+  assert.equal(createAccounts({ stateFile: partial }).read().counts.total, 1)
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('网关：整渠道凭据过期时 /v1/models 把它标成 dead 并从 healthy 列表里摘掉', async () => {
+  const { createGateway } = await import('../gateway.mjs')
+  const { startStubRelay } = await import('./stub-relay.mjs')
+  const stub = await startStubRelay()
+  const dir = temp()
+  const stateFile = join(dir, 'state.json')
+  writeState(stateFile, [
+    { id: 'cred-stub', provider: 'stub', expiresAt: Date.now() - HOUR },
+    { id: 'cred-keep', provider: 'other', expiresAt: Date.now() + 100 * HOUR },
+  ])
+  const accounts = createAccounts({ stateFile })
+  const gateway = createGateway({
+    upstreamBase: 'http://127.0.0.1:' + stub.port,
+    upstreamKey: () => 'relay-secret',
+    getKey: () => '',
+    deadProviders: () => accounts.deadProviders(),
+    log: () => {},
+  })
+  await gateway.start({ host: '127.0.0.1', port: 0 })
+  gateway.setKey('accounts-master-key')
+  const base = 'http://127.0.0.1:' + gateway.state.port
+  try {
+    const models = await fetch(base + '/v1/models', { headers: { authorization: 'Bearer accounts-master-key' } }).then((r) => r.json())
+    assert.equal(models.data[0].xiom.state, 'dead')
+    assert.equal(models.data[0].xiom.credential, 'expired')
+    assert.equal(models.xiom.deadProviders.includes('stub'), true)
+    const healthy = await fetch(base + '/v1/models?healthy=1', { headers: { authorization: 'Bearer accounts-master-key' } }).then((r) => r.json())
+    assert.equal(healthy.data.some((row) => row.id.indexOf('stub:') === 0), false, '凭据过期的渠道不能出现在 healthy 列表里')
+
+    /* 凭据续上之后，下一次请求它就恢复正常。 */
+    writeState(stateFile, [{ id: 'cred-stub', provider: 'stub', expiresAt: Date.now() + 100 * HOUR }])
+    /* 重新授权之后要能立刻看到恢复：面板的「重新读取」拿的就是强制刷新。 */
+    accounts.snapshot(Date.now(), true)
+    const after = await fetch(base + '/v1/models', { headers: { authorization: 'Bearer accounts-master-key' } }).then((r) => r.json())
+    assert.equal(after.data[0].xiom.credential, 'ok')
+    assert.notEqual(after.data[0].xiom.state, 'dead', '续上凭据后不该再被当成死渠道')
+  } finally {
+    await gateway.stop()
+    await stub.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

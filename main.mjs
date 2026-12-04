@@ -11,7 +11,8 @@ import { createGateway } from './gateway.mjs'
 import { createSnapshots, defaultFiles } from './snapshot.mjs'
 import { createUsage } from './usage.mjs'
 import { createCatalog } from './catalog.mjs'
-import { createCapabilities } from './capabilities.mjs'
+import { createCapabilities, packRpc } from './capabilities.mjs'
+import { createAccounts } from './accounts.mjs'
 import { renderModels, syncProfile } from './dsh-models.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -210,6 +211,7 @@ let ledgerTimer = null
 /* What each model can do, joined from the pack's model lists and the pool lanes' effort rungs;
    and the writer that puts that answer into DeepSeek Harness's profile. */
 let capabilities = null
+let accounts = null
 /* ③ A probe run is started by the UI and then polled: 70 models at 6 in parallel takes minutes,
    longer than any sane HTTP request. One run at a time keeps the measurement honest. */
 let probeJob = null
@@ -333,6 +335,13 @@ async function boot() {
      answers one RPC per channel, and buddy alone can need 7s), so the first press of "模型"
      would otherwise sit on a blank panel. */
   void capabilities.snapshot().catch(() => {})
+  /* ⑤ 凭据过期哨兵 (m06994-2): the pack carries an expiresAt per account and nobody watches it, so
+     a token could expire two weeks ago while its models quietly dropped out of /v1/models. This
+     reads the same file (read-only), classifies every account, logs a transition once, and gives
+     the gateway a list of channel prefixes that have no live credential left. */
+  accounts = createAccounts({ stateFile: join(dshHome, 'channel-pack', 'state.json'), log: (line) => console.log('[xiom] ' + line) })
+  accounts.watch({ everyMs: 10 * 60 * 1000 })
+  try { for (const line of accounts.lines()) console.log('[xiom] credential: ' + line) } catch (e) { console.warn('[xiom] accounts check failed', e?.message) }
   try { usage.prune() } catch (e) { console.warn('[xiom] usage prune failed', e?.message) }
   ledgerTimer = setInterval(() => { try { usage.prune() } catch {} }, 6 * 60 * 60 * 1000)
   if (typeof ledgerTimer.unref === 'function') ledgerTimer.unref()
@@ -449,6 +458,9 @@ async function boot() {
        model can actually do. Both are optional: without them it behaves exactly as before. */
     usage,
     catalog,
+    /* Read-only view of the credential store: /v1/models marks a channel 'dead' when every one of
+       its accounts is expired, which is both honest and stops ?healthy=1 recommending it. */
+    deadProviders: () => accounts?.deadProviders() ?? new Set(),
     log: (line) => console.log('[xiom] ' + line),
   })
   secrets.add(gatewayKey)
@@ -664,6 +676,45 @@ async function boot() {
     } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
   }})
 
+  // ---- ⑤ 凭据健康：谁快过期了，以及刷新到底有没有续命 ------------------------------------
+  ws.register({ kind: 'exact', path: '/xiom/accounts', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    try {
+      const snap = accounts.snapshot(Date.now(), true)
+      return json(res, 200, { ok: true, ...snap, notes: accounts.lines() })
+    } catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+  /* account.refresh answers {ok:true, success:true} whether or not anything moved — measured on a
+     loomy account whose expiresAt did not change by a single millisecond. So the panel compares the
+     expiry before and after, and this route reports the difference instead of the claim. */
+  ws.register({ kind: 'exact', path: '/xiom/accounts/refresh', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = []; for await (const c of req) chunks.push(c)
+    let body = {}
+    try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    const provider = String(body.provider ?? '').trim()
+    const accountId = String(body.accountId ?? '').trim()
+    if (provider === '' || accountId === '') return json(res, 400, { error: 'provider and accountId are required' })
+    const before = accounts.accountOf(accountId)
+    let answer = null
+    try {
+      answer = await packRpc('http://127.0.0.1:' + (ws?.port ?? 8325), 'account.refresh', { provider, accountId }, 20000)
+    } catch (e) { answer = { error: String(e?.message ?? e) } }
+    const after = accounts.accountOf(accountId)
+    const moved = before === null || after === null ? null : after.expiresAt > before.expiresAt
+    const note = moved === true
+      ? '上游确实把有效期往后推了。'
+      : moved === false
+        ? '上游说成功了，但 expiresAt 一个毫秒都没动 —— 这是假成功：请到「登录通道」重新授权这个账号。'
+        : '没能读到刷新前后的有效期（账号记录可能不存在）。'
+    return json(res, 200, { ok: true, refreshed: moved === true, provider, accountId,
+      before: before === null ? null : { expiresAt: before.expiresAt, state: before.state, expiresInMs: before.expiresInMs },
+      after: after === null ? null : { expiresAt: after.expiresAt, state: after.state, expiresInMs: after.expiresInMs },
+      upstream: answer, note, accounts: accounts.snapshot() })
+  }})
+
   // The catalogue: what each model was measured to do, plus the user's alias / favourite / hidden.
   ws.register({ kind: 'exact', path: '/xiom/models', handler: async (req, res) => {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
@@ -834,6 +885,21 @@ function createTray(origin) {
     { label: '向量接口：如何接入', click: () => {
       void dialog.showMessageBox({ type: 'info', title: '向量接口 /v1/embeddings', message: '当前没有可用的向量渠道，网关会明确返回 501。',
         detail: '要启用，请新建配置文件（UTF-8 JSON）：\n' + embeddingsFile() + '\n\n内容示例（把 base 换成你的向量服务地址）：\n{ "base": "http://127.0.0.1:11434/v1", "key": "" }\n\n保存后重启 XIOM，/v1/embeddings 就会转发到该服务（model 名称原样透传，例如 bge-m3）。' })
+    } },
+    /* ⑤ The silent failure this exists for: a credential expires, the channel's models disappear
+       from /v1/models, and nothing anywhere says why. */
+    { label: '账号凭据健康', click: () => {
+      let lines = []
+      try { lines = accounts === null ? ['账号监视器还没就绪'] : accounts.lines() } catch (e) { lines = [String(e?.message ?? e)] }
+      let head = '凭据都还新鲜'
+      try {
+        const snap = accounts === null ? null : accounts.snapshot()
+        if (snap !== null && snap.counts.expired > 0) head = snap.counts.expired + ' 个凭据已过期'
+        else if (snap !== null && snap.counts.expiring > 0) head = snap.counts.expiring + ' 个凭据 24 小时内过期'
+      } catch { /* keep the neutral headline */ }
+      void dialog.showMessageBox({ type: 'info', title: '账号凭据健康', message: head, detail: lines.join('\n') +
+        '\n\n过期后那个渠道的模型会从 /v1/models 消失（「模型」面板会标成「凭据过期」）。' +
+        '\n到「登录通道」重新授权即可；XIOM 只读这份凭据文件，不会自己去改账号。' })
     } },
     { label: '打开日志目录', click: () => { try { mkdirSync(logDir(), { recursive: true }) } catch {} void shell.openPath(logDir()) } },
     { label: '功能与边界说明', click: () => { const p = app.isPackaged ? join(process.resourcesPath, 'XIOM-功能与边界.md') : join(HERE, 'XIOM-功能与边界.md'); void shell.openPath(p) } },

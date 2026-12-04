@@ -1,0 +1,146 @@
+import { existsSync, readFileSync } from 'node:fs'
+
+/*
+ * accounts.mjs — who is about to be logged out, and why the model list shrank.
+ *
+ * The pool's credential store (channel-pack state.json) carries an expiresAt per account and
+ * nothing else watches it. The failure mode is silent: a token expires, the pool quietly drops
+ * that channel's models from /v1/models, and the only symptom a user sees is "models vanished".
+ * This module reads the same file, classifies every account, and turns "expired" into something
+ * the UI can show and the gateway can act on.
+ *
+ * Read-only by design: XIOM never writes to the pool's credential store.
+ */
+
+const num = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0)
+const text = (value, max = 160) => String(value ?? '').slice(0, max)
+
+/** Default: warn a full day ahead, because refreshing usually needs a browser and a human. */
+export const SOON_MS = 24 * 60 * 60 * 1000
+
+/**
+ * Classify one expiry timestamp.
+ * 'unknown' means the record has no expiry at all (some providers never report one) — it is not
+ * a problem, it is an absence of information, and it must not be shown as healthy either.
+ */
+export function classify(expiresAt, now = Date.now(), soonMs = SOON_MS) {
+  const at = num(expiresAt)
+  if (at <= 0) return { state: 'unknown', expiresInMs: null }
+  const left = at - now
+  if (left <= 0) return { state: 'expired', expiresInMs: left }
+  if (left <= soonMs) return { state: 'expiring', expiresInMs: left }
+  return { state: 'ok', expiresInMs: left }
+}
+
+export function createAccounts({ stateFile = '', soonMs = SOON_MS, staleMs = 30000, log = () => {} } = {}) {
+  let cache = null
+  const lastState = new Map()
+
+  function readAccounts(now) {
+    if (stateFile === '' || !existsSync(stateFile)) return { accounts: [], error: 'state.json is missing' }
+    let raw = ''
+    try { raw = readFileSync(stateFile, 'utf8') } catch (e) { return { accounts: [], error: String(e?.message ?? e) } }
+    let doc = null
+    try { doc = JSON.parse(raw) } catch (e) { return { accounts: [], error: 'state.json is not JSON: ' + String(e?.message ?? e) } }
+    const list = Array.isArray(doc?.accounts) ? doc.accounts : []
+    const accounts = []
+    for (const entry of list) {
+      if (entry === null || typeof entry !== 'object') continue
+      const id = text(entry.id ?? entry.accountId, 80)
+      if (id === '') continue
+      const mark = classify(entry.expiresAt, now, soonMs)
+      accounts.push({
+        id,
+        provider: text(entry.provider, 40),
+        nickname: text(entry.nickname ?? entry.login ?? '', 80),
+        enabled: entry.enabled !== false,
+        refreshable: entry.refreshable === true,
+        expiresAt: num(entry.expiresAt),
+        ...mark,
+      })
+    }
+    return { accounts, error: '' }
+  }
+
+  function read(now = Date.now()) {
+    const { accounts, error } = readAccounts(now)
+    const byProvider = new Map()
+    for (const account of accounts) {
+      let row = byProvider.get(account.provider)
+      if (row === undefined) {
+        row = { provider: account.provider, accounts: 0, ok: 0, expiring: 0, expired: 0, unknown: 0, soonestExpiryMs: null }
+        byProvider.set(account.provider, row)
+      }
+      row.accounts += 1
+      row[account.state] += 1
+      if (account.expiresAt > 0 && (row.soonestExpiryMs === null || account.expiresAt < row.soonestExpiryMs)) row.soonestExpiryMs = account.expiresAt
+    }
+    /* A provider counts as dead only when it has accounts and every one of them is expired:
+       one live token is enough for the pool to keep serving that channel. */
+    const providers = [...byProvider.values()]
+      .map((row) => ({ ...row, state: row.accounts > 0 && row.expired === row.accounts ? 'dead' : (row.expired > 0 || row.expiring > 0 ? 'warn' : 'ok') }))
+      .sort((a, b) => (a.provider < b.provider ? -1 : a.provider > b.provider ? 1 : 0))
+    const counts = { total: accounts.length, ok: 0, expiring: 0, expired: 0, unknown: 0 }
+    for (const account of accounts) counts[account.state] += 1
+    return {
+      at: now,
+      file: stateFile,
+      error,
+      soonMs,
+      counts,
+      providers,
+      accounts,
+      deadProviders: providers.filter((row) => row.state === 'dead').map((row) => row.provider),
+    }
+  }
+
+  /** Cached read; also the only place that logs state transitions (once per change).
+   *  Pass force=true after the user just re-authorised an account: waiting up to staleMs for a
+   *  fresh verdict reads like the login did not work. */
+  function snapshot(now = Date.now(), force = false) {
+    if (!force && cache !== null && now - cache.at < staleMs) return cache
+    const fresh = read(now)
+    for (const account of fresh.accounts) {
+      const was = lastState.get(account.id)
+      if (was !== undefined && was !== account.state) {
+        log('accounts: ' + (account.provider || '?') + '/' + account.id + ' ' + was + ' -> ' + account.state +
+          (account.expiresInMs === null ? '' : ' (' + Math.round(account.expiresInMs / 3600000) + 'h left)'))
+      } else if (was === undefined && account.state !== 'ok') {
+        log('accounts: ' + (account.provider || '?') + '/' + account.id + ' is ' + account.state +
+          (account.expiresInMs === null ? '' : ' (' + Math.round(account.expiresInMs / 3600000) + 'h left)'))
+      }
+      lastState.set(account.id, account.state)
+    }
+    cache = fresh
+    return fresh
+  }
+
+  /** Human lines for a tray dialog / boot log. Kept short: a wall of text gets ignored. */
+  function lines(now = Date.now()) {
+    const snap = snapshot(now)
+    const out = []
+    const hours = (ms) => Math.round(Math.abs(ms) / 3600000)
+    for (const account of snap.accounts) {
+      if (account.state === 'expired') out.push((account.provider || '?') + ' · ' + (account.nickname || account.id) + '：已过期 ' + hours(account.expiresInMs) + ' 小时')
+      else if (account.state === 'expiring') out.push((account.provider || '?') + ' · ' + (account.nickname || account.id) + '：' + hours(account.expiresInMs) + ' 小时后过期')
+    }
+    if (out.length === 0) out.push(snap.counts.total === 0 ? '没有读到账号记录（' + (snap.error || stateFile) + '）' : '全部 ' + snap.counts.total + ' 个账号的凭据都还新鲜。')
+    return out
+  }
+
+  /** The gateway asks this on every /v1/models: which channel prefixes have no live credential. */
+  const deadProviders = () => {
+    try { return new Set(snapshot().deadProviders) } catch { return new Set() }
+  }
+
+  /** Single-account lookup, used to prove whether a refresh actually moved the expiry. */
+  const accountOf = (id, now = Date.now()) => read(now).accounts.find((account) => account.id === String(id ?? '')) ?? null
+
+  function watch({ everyMs = 10 * 60 * 1000 } = {}) {
+    const timer = setInterval(() => { try { snapshot() } catch { /* a broken file must not kill the tick */ } }, Math.max(60000, everyMs))
+    if (typeof timer.unref === 'function') timer.unref()
+    return () => clearInterval(timer)
+  }
+
+  return { stateFile, soonMs, read, snapshot, lines, deadProviders, accountOf, watch }
+}
