@@ -130,3 +130,79 @@ export async function syncProfile({ profilePath, models, providerKey = 'xiom', b
   return { ok: true, path: profilePath, backup, bytes: Buffer.byteLength(spliced.text), count: spliced.count,
     replaced: spliced.replaced, verified: checked.parsed, exists: existsSync(profilePath) }
 }
+
+/**
+ * Everything read back off disk about one provider's model table: the ids it declares and how many
+ * thinking-rung tables it carries. `null` means the section is gone (or the anchor is ambiguous),
+ * which is a different problem from an empty list.
+ */
+export function readTable(text, providerKey = 'xiom') {
+  const lines = String(text ?? '').split(/\r?\n/)
+  const keyAt = []
+  for (let index = 0; index < lines.length; index += 1) {
+    const match = /^(\s+)([A-Za-z0-9_.-]+):\s*$/.exec(lines[index])
+    if (match !== null && match[2] === providerKey) keyAt.push(index)
+  }
+  if (keyAt.length !== 1) return null
+  const keyIndex = keyAt[0]
+  const baseIndent = /^(\s*)/.exec(lines[keyIndex])[1].length
+  let end = lines.length
+  for (let index = keyIndex + 1; index < lines.length; index += 1) {
+    const line = lines[index]
+    if (line.trim() === '' || /^\s*#/.test(line)) continue
+    if (/^(\s*)/.exec(line)[1].length <= baseIndent) { end = index; break }
+  }
+  const ids = []
+  let rungs = 0
+  for (let index = keyIndex + 1; index < end; index += 1) {
+    const idMatch = /^\s*-\s+id:\s*(.+?)\s*$/.exec(lines[index])
+    if (idMatch !== null) {
+      const raw = idMatch[1]
+      const quoted = /^["'](.*)["']$/.exec(raw)
+      ids.push(quoted !== null ? quoted[1] : raw)
+    }
+    if (/^\s*reasoningEfforts:\s*$/.test(lines[index])) rungs += 1
+  }
+  return { ids, rungs }
+}
+
+/** Model ids only — the common case. */
+export function modelIdsOf(text, providerKey = 'xiom') {
+  const table = readTable(text, providerKey)
+  return table === null ? null : table.ids
+}
+
+/**
+ * What a profile on disk is, relative to what XIOM last wrote.
+ *
+ *   missing  — the provider section is gone (or ambiguous); nothing to compare
+ *   same     — the ids we wrote are exactly what is still there
+ *   reverted — the table lost its thinking rungs, or shrank to a subset of ours: DSH wrote its own
+ *              older snapshot back over our list. This is the one case worth repairing.
+ *   grown    — our ids are all there plus more: somebody added models deliberately
+ *   edited   — anything else: somebody rewrote the list by hand
+ *
+ * Only `reverted` is repaired automatically; a deliberate edit is never fought.
+ */
+export function driftOf(currentIds, writtenIds, currentRungs = 0, writtenRungs = 0) {
+  if (!Array.isArray(currentIds)) return 'missing'
+  if (!Array.isArray(writtenIds) || writtenIds.length === 0) return currentIds.length === 0 ? 'same' : 'unknown'
+  const current = new Set(currentIds)
+  const written = new Set(writtenIds)
+  /* Four shapes, and only two of them are provably DSH writing its own copy back:
+       - same ids, every rung gone   → the ids survived but the thinking tables did not, which no human
+         edit produces, because the tables are only ever written by us;
+       - fewer ids, every rung gone  → the older, shorter copy DSH keeps coming back with;
+     A table that still carries rungs is treated as a hand edit: we cannot tell "DSH restored an
+     older copy" from "the user dropped the models they never use", and re-adding models every five
+     seconds is worse than doing nothing. Same for a table that grew or was replaced wholesale —
+     report it, never overwrite it. */
+  const lostRungs = writtenRungs > 0 && currentRungs === 0
+  const sameIds = current.size === written.size && [...current].every((id) => written.has(id))
+  const subset = current.size < written.size && [...current].every((id) => written.has(id))
+  const superset = current.size > written.size && [...written].every((id) => current.has(id))
+  if (sameIds) return lostRungs ? 'reverted' : 'same'
+  if (subset) return lostRungs ? 'reverted' : 'edited'
+  if (superset) return 'grown'
+  return 'edited'
+}

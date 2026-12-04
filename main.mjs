@@ -1,6 +1,6 @@
 /** XIOM Desktop — Electron main process. */
 import { app, BrowserWindow, shell, dialog, Tray, Menu, nativeImage, clipboard, safeStorage, nativeTheme, session } from 'electron'
-import { readFileSync, existsSync, mkdirSync, writeFileSync, appendFileSync, readdirSync, unlinkSync } from 'node:fs'
+import { readFileSync, existsSync, mkdirSync, writeFileSync, appendFileSync, readdirSync, unlinkSync, watchFile } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomBytes, createHash } from 'node:crypto'
@@ -13,7 +13,7 @@ import { createUsage } from './usage.mjs'
 import { createCatalog } from './catalog.mjs'
 import { createCapabilities, packRpc } from './capabilities.mjs'
 import { createAccounts } from './accounts.mjs'
-import { renderModels, syncProfile } from './dsh-models.mjs'
+import { renderModels, syncProfile, readTable, driftOf } from './dsh-models.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const RENDERER = join(HERE, 'renderer')
@@ -566,15 +566,101 @@ async function boot() {
     }
     return count
   }
+  /* ---- DSH write-back watch ------------------------------------------------------------------
+     XIOM owns one provider table inside a file DSH owns. When DSH saves its own settings it can put
+     its older copy of the whole profile back, which silently wipes our model list and the thinking
+     rungs with it — the file still parses, the picker just goes dumb again. So remember exactly what
+     we wrote, and watch the file: a table that comes back without rungs (or shrunken to a subset of
+     ours) is a write-back and gets repaired; anything else is a deliberate edit and is left alone. */
+  const syncStampPath = () => join(dataDir, 'dsh-sync.json')
+  const readSyncStamp = () => { try { return JSON.parse(readFileSync(syncStampPath(), 'utf8')) } catch { return null } }
+  const writeSyncStamp = (models, target, via) => {
+    try {
+      const rungs = models.filter((model) => Array.isArray(model.efforts) && model.efforts.length > 0).length
+      writeFileSync(syncStampPath(), JSON.stringify({ at: Date.now(), count: models.length, rungs,
+        ids: models.map((model) => model.id), profile: target, via }, null, 2))
+    } catch (error) { console.warn('[xiom] dsh-models: could not record what was written: ' + String(error?.message ?? error)) }
+  }
+  let dshDrift = null
+  let dshResyncs = 0
+  let dshWriting = 0
+  /* Kept outside dshDrift, which is recomputed on every check and would drop it. */
+  let dshRepairedAt = 0
+  /* Set once the repair budget is gone, so the warning is not repeated on every watch tick. */
+  let dshGaveUp = false
+  const profileTable = (path) => {
+    if (!existsSync(path)) return null
+    try { return readTable(readFileSync(path, 'utf8')) } catch { return null }
+  }
+  const dshDriftCheck = (reason = 'watch') => {
+    const target = profilePath()
+    const table = profileTable(target)
+    const stamp = readSyncStamp()
+    const writtenIds = Array.isArray(stamp?.ids) ? stamp.ids : []
+    const mode = table === null ? 'missing' : driftOf(table.ids, writtenIds, table.rungs, Number(stamp?.rungs) || 0)
+    const before = dshDrift
+    dshDrift = { at: Date.now(), mode, disk: table === null ? 0 : table.ids.length,
+      rungs: table === null ? 0 : table.rungs, written: writtenIds.length, reason, resyncs: dshResyncs }
+    if (mode === 'reverted') void dshResync('drift')
+    else if (before === null || before.mode !== mode) {
+      console.log('[xiom] dsh-models: profile on disk is ' + mode + ' (' + (table === null ? 'provider section gone' : table.ids.length + ' models, ' + table.rungs + ' with thinking rungs') + ')')
+    }
+    return dshDrift
+  }
+  const dshResync = async (because) => {
+    if (dshResyncs >= 3) {
+      if (!dshGaveUp) {
+        dshGaveUp = true
+        console.warn('[xiom] dsh-models: profile keeps getting overwritten — stopped after ' + dshResyncs + ' repairs; press 同步到 DSH if you want it back')
+      }
+      return
+    }
+    const target = profilePath()
+    if (!existsSync(target)) return
+    const { models } = await dshUsable()
+    if (models.length === 0) return
+    dshResyncs += 1
+    dshGaveUp = false
+    dshWriting += 1
+    try {
+      const before = profileCount(target)
+      const result = await syncProfile({ profilePath: target, models })
+      writeSyncStamp(models, target, because)
+      console.log('[xiom] dsh-models: DSH wrote its own table back over ours (' + String(before ?? '?') + ' models, no rungs) → re-synced ' + result.count)
+      dshRepairedAt = Date.now()
+      dshDrift = { at: dshRepairedAt, mode: 'same', disk: result.count, rungs: models.filter((model) => Array.isArray(model.efforts) && model.efforts.length > 0).length,
+        written: result.count, reason: because, resyncs: dshResyncs, repairedAt: dshRepairedAt }
+    } catch (error) {
+      console.warn('[xiom] dsh-models: re-sync after write-back failed: ' + String(error?.message ?? error))
+    } finally { dshWriting -= 1 }
+  }
+  const dshWatch = () => {
+    const target = profilePath()
+    if (!existsSync(target)) return
+    let pending = null
+    watchFile(target, { interval: 5000, persistent: false }, () => {
+      /* Our own write also fires this event; the stamp we just stored makes that case a no-op. */
+      if (dshWriting > 0) return
+      if (pending !== null) clearTimeout(pending)
+      pending = setTimeout(() => { pending = null; try { dshDriftCheck('watch') } catch (error) { console.warn('[xiom] dsh-models: drift check failed: ' + String(error?.message ?? error)) } }, 1500)
+      if (typeof pending.unref === 'function') pending.unref()
+    })
+  }
   ws.register({ kind: 'exact', path: '/xiom/dsh-models', handler: async (req, res) => {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     const target = profilePath()
     if (req.method === 'GET') {
       try {
         const { snapshot, models } = await dshUsable()
+        const disk = dshDriftCheck('ui')
+        const stamp = readSyncStamp()
+        const table = profileTable(target)
         return json(res, 200, { ok: true, path: target, exists: existsSync(target), at: snapshot.at,
           served: snapshot.served, usable: models.length, leftOut: snapshot.models.length - models.length,
           declared: profileCount(target), channels: snapshot.channels, models,
+          disk: { exists: existsSync(target), count: table === null ? null : table.ids.length, rungs: table === null ? 0 : table.rungs,
+            mode: disk.mode, written: stamp === null ? null : Number(stamp.count) || 0, writtenAt: stamp === null ? null : Number(stamp.at) || null,
+            via: stamp === null ? null : String(stamp.via ?? ''), resyncs: dshResyncs, repairedAt: dshRepairedAt > 0 ? dshRepairedAt : null, gaveUp: dshGaveUp },
           yaml: renderModels(models).join('\n') })
       } catch (error) { return json(res, 500, { ok: false, error: String(error?.message ?? error) }) }
     }
@@ -587,7 +673,14 @@ async function boot() {
       if (patch.write !== true) return json(res, 200, { ok: true, written: false, count: models.length, yaml: renderModels(models).join('\n') })
       if (!existsSync(target)) return json(res, 404, { ok: false, error: '找不到 DeepSeek Harness 的 profile：' + target })
       const before = profileCount(target)
-      const result = await syncProfile({ profilePath: target, models })
+      /* A deliberate write ends any stand-off with DSH: the repair budget starts again. */
+      dshGaveUp = false
+      dshWriting += 1
+      let result = null
+      try { result = await syncProfile({ profilePath: target, models }) } finally { dshWriting -= 1 }
+      writeSyncStamp(models, target, 'manual')
+      dshDrift = { at: Date.now(), mode: 'same', disk: result.count, rungs: models.filter((model) => Array.isArray(model.efforts) && model.efforts.length > 0).length,
+        written: result.count, reason: 'manual', resyncs: dshResyncs, repairedAt: null }
       console.log('[xiom] dsh-models: ' + before + ' → ' + result.count + ' models written to ' + target)
       return json(res, 200, { ok: true, written: true, before, ...result })
     } catch (error) { return json(res, 500, { ok: false, error: String(error?.message ?? error) }) }
@@ -828,12 +921,23 @@ async function boot() {
         console.warn('[xiom] dsh-models: auto-sync skipped (' + models.length + ' models, profile declares ' + declared + ')')
         return
       }
-      const result = await syncProfile({ profilePath: target, models })
+      dshWriting += 1
+      let result = null
+      try { result = await syncProfile({ profilePath: target, models }) } finally { dshWriting -= 1 }
+      writeSyncStamp(models, target, 'auto')
+      dshDrift = { at: Date.now(), mode: 'same', disk: result.count, rungs: models.filter((model) => Array.isArray(model.efforts) && model.efforts.length > 0).length,
+        written: result.count, reason: 'auto', resyncs: dshResyncs }
       console.log('[xiom] dsh-models: auto-synced ' + declared + ' → ' + result.count + ' models (' + result.path + ')')
     } catch (error) { console.warn('[xiom] dsh-models: auto-sync failed: ' + String(error?.message ?? error)) }
   }
   const autoSyncTimer = setTimeout(() => { void profileAutoSync() }, 20000)
   if (typeof autoSyncTimer.unref === 'function') autoSyncTimer.unref()
+  /* Start the write-back watch once the first sync has had a chance to settle, and take a first
+     reading so the panel has an answer before any file event arrives. */
+  const driftTimer = setTimeout(() => {
+    try { dshDriftCheck('boot'); dshWatch() } catch (error) { console.warn('[xiom] dsh-models: watch failed: ' + String(error?.message ?? error)) }
+  }, 30000)
+  if (typeof driftTimer.unref === 'function') driftTimer.unref()
 
   createWindow(origin)
   createTray(origin)

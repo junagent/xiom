@@ -761,6 +761,8 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
      picker honest and brings the thinking dial back. */
   let dshNote = ''
   let dshBusy = false
+  /* What XIOM last wrote into DSH's profile and whether the file on disk still matches it. */
+  let dshDisk = null
   const modelOnKey = (e) => { if (e.key === 'Escape') modelClose() }
   const modelClose = () => {
     if (modelTimer !== null) { clearTimeout(modelTimer); modelTimer = null }
@@ -788,7 +790,8 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       dshNote = '没写成：' + String(error?.message ?? error)
     } finally {
       dshBusy = false
-      modelShow()
+      /* Re-read the disk state too, otherwise the row still shows the pre-write verdict. */
+      modelLoad()
     }
   }
   const modelShow = (note) => {
@@ -820,6 +823,29 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       dshNote !== '' ? dshNote : '同步到 DeepSeek Harness：只写可用的模型，并带上上下文、最大输出与思考挡位。'))
     dshRow.appendChild(snapButton(dshBusy ? '写入中…' : '同步到 DSH', false, () => { if (!dshBusy) void dshSync() }))
     modelBox.appendChild(dshRow)
+    /* 写入之后 DSH 自己保存设置时，可能把整份 profile 换回它的旧副本 —— 我们的模型表与思考挡位会
+       一起消失，而文件本身看起来没问题。这里直接显示磁盘上的现状，被覆盖过就说明已经自动补回。 */
+    if (dshDisk !== null) {
+      const drift = String(dshDisk.mode || '')
+      const covered = drift === 'reverted'
+      const gaveUp = covered && dshDisk.gaveUp === true
+      const label = gaveUp ? '反复被 DSH 覆盖，已停止自动补回 —— 请点「同步到 DSH」'
+        : covered ? '刚被 DSH 覆盖过，已自动重新同步'
+        : drift === 'same' ? 'DSH 清单与 XIOM 一致'
+        : drift === 'missing' ? 'profile 里找不到 xiom 的模型段'
+        : drift === 'grown' ? '磁盘上比 XIOM 写的更多（你手工加过）'
+        : drift === 'edited' ? '磁盘上被手工改过，XIOM 不覆盖'
+        : '还没比对过'
+      const line = snapEl('div', 'display:flex;flex-wrap:wrap;align-items:center;gap:6px;color:' + c.dim +
+        ';font:11px/1.6 ui-monospace,Consolas,monospace;margin:0 0 9px;padding:0 2px')
+      line.appendChild(snapEl('span', '', '磁盘 ' + String(dshDisk.count === null ? '—' : dshDisk.count) + ' 个 · 上次写入 ' +
+        String(dshDisk.written === null ? '—' : dshDisk.written) + ' 个' +
+        (dshDisk.writtenAt === null ? '' : '（' + snapWhen(dshDisk.writtenAt) + (dshDisk.via === 'auto' ? ' 自动' : dshDisk.via === 'drift' ? ' 自动补回' : '') + '）') +
+        ' · ' + String(dshDisk.rungs || 0) + ' 条带思考挡位'))
+      line.appendChild(snapEl('span', 'color:' + (covered ? c.danger : drift === 'same' ? c.accent : c.dim), '· ' + label))
+      if (Number(dshDisk.resyncs) > 0) line.appendChild(snapEl('span', 'color:' + c.dim, '· 本次启动已补回 ' + String(dshDisk.resyncs) + ' 次'))
+      modelBox.appendChild(line)
+    }
     if (modelNote !== '') modelBox.appendChild(snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line +
       ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif', modelNote))
     if (modelProbe !== null && (modelProbe.running === true || Number(modelProbe.finishedAt) > 0)) {
@@ -938,12 +964,14 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       fetch('/xiom/models', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()),
       fetch('/xiom/probe', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()).catch(() => null),
       fetch('/xiom/gateway/models', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => null),
-    ]).then(([models, probe, live]) => {
+      fetch('/xiom/dsh-models', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()).catch(() => null),
+    ]).then(([models, probe, live, dsh]) => {
       if (models.ok !== true) { modelData = null; return modelShow('读取失败：' + String(models.error === undefined ? '未知错误' : models.error)) }
       modelData = models
       if (probe && probe.ok === true) modelProbe = probe.job === undefined ? null : probe.job
       const data = live && Array.isArray(live.data) ? live.data : []
       modelLive = data.length
+      dshDisk = dsh !== null && dsh.ok === true ? dsh.disk || null : null
       modelShow(note === undefined ? '' : note)
     }).catch((e) => modelShow('读取失败：' + String(e && e.message || e)))
   }

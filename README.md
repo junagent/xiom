@@ -13,6 +13,7 @@ XIOM 是基于开源项目 [dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)�
 - **不会白等**：非流式也有 120 秒看门狗（死渠道立刻 504，而不是等五分钟），同一个渠道连续硬失败会整体熔断 10 分钟并立即 503
 - **用量 / 渠道明细**：落盘 30 天的调用账本（按模型、密钥、渠道、协议归因，含推理与缓存 token、解码 tok/s、导出 CSV），外加上游自己的内存渠道明细（最近 2000 次、重启清零）
 - **凭据哨兵**：按 `expiresAt` 盯住每个账号（顶栏红色「凭据 N 过期」胶囊 + 「试刷新」核验上游是不是假成功），过期的渠道其模型会从 `/v1/models` 摘掉；账本里也按账号归因
+- **思考挡位 + 回写监测**：把可用模型（含上下文、最大输出、思考挡位）写进 DeepSeek Harness 的 profile；DSH 保存设置时若把旧副本整份换回来，5 秒内发现并自动补回（一次启动最多补 3 次），面板上直接显示磁盘现状
 - **备份**：加密导出/导入整份配置
 
 ## 网关协议
@@ -36,6 +37,7 @@ Electron 主进程 (main.mjs)
  ├─ backend.mjs  cordis 容器 + DSH 宿主服务(llm/webServer/settings/credentials/connection)
  │               └─ 原版 dsh-xdpool 插件 apply()  → 全部 lane + OpenAI shim + LAN relay
  ├─ accounts.mjs 只读凭据健康哨兵（顶栏徽章、试刷新核验、/v1/models 的 credential 标记）
+ ├─ dsh-models.mjs / capabilities.mjs  DSH 模型表的读写与漂移判定、模型能力目录
  ├─ gateway.mjs  对外 8326：四个协议、多密钥、限额、熔断、快照不在这里（见 snapshot.mjs）
  ├─ snapshot.mjs 三份不可重建配置的滚动快照与一键回滚
  └─ BrowserWindow → http://127.0.0.1:<port>/  渲染原版 React 卡片 (renderer/)
@@ -49,7 +51,7 @@ Electron 主进程 (main.mjs)
 npm install --legacy-peer-deps
 npm run build:renderer   # 打包 react 到 renderer/vendor.js
 npm start                # 开发运行
-npm test                 # 40 条契约测试（约 2 秒，不联网、不碰账号池）
+npm test                 # 45 条契约测试（约 2 秒，不联网、不碰账号池）
 npm run dist             # 生成安装包到 release/
 ```
 
@@ -58,7 +60,7 @@ npm run dist             # 生成安装包到 release/
 
 上游插件数据目录沿用 `~/.dsh/.xdpool`（与 DSH 共享账号池、路由链、API Key）；
 XIOM 自己的设置放 `%APPDATA%\XIOM\xiom\`（`settings.json` 会被上游整体重写，因此壳层偏好走 sidecar：
-`ui-theme.json`、`keys.json`、`embeddings.json`、`snapshots/`、`logs/`）。
+`ui-theme.json`、`keys.json`、`embeddings.json`、`snapshots/`、`dsh-sync.json`、`logs/`）。
 
 ## 测试
 
