@@ -1,0 +1,28 @@
+
+import { connect, sleep, CLICK_BY_TEXT } from './lib.mjs';
+const c = await connect();
+const INT = "(() => { const q=(el)=>({tag:el.tagName.toLowerCase(),cls:(el.className||'').toString().slice(0,40),role:el.getAttribute('role')||'',aria:el.getAttribute('aria-label')||'',ph:el.placeholder||'',text:(el.textContent||'').replace(/\\s+/g,' ').trim().slice(0,36),checked:el.checked??null,disabled:el.disabled??null}); return [...document.querySelectorAll('main button,main input,main select,main textarea,main [role=switch],main [role=button],main [aria-pressed]')].map(q).slice(0,80); })()";
+const out = {};
+await c.evaluate(CLICK_BY_TEXT('账号池'));
+await sleep(2500);
+await c.evaluate("(() => { const el=[...document.querySelectorAll('.ch')].find(e=>(e.innerText||'').startsWith('TRAE')); if(el) el.click(); return !!el; })()");
+await sleep(3000);
+out.accountPool = await c.evaluate(INT);
+out.accountPoolText = await c.evaluate("(() => { const m=document.querySelector('main'); return (m.innerText||'').replace(/\\s+/g,' ').trim().slice(0,700); })()");
+await c.evaluate(CLICK_BY_TEXT('网关'));
+await sleep(2500);
+out.gateway = await c.evaluate(INT);
+out.gatewayText = await c.evaluate("(() => { const m=document.querySelector('main'); return (m.innerText||'').replace(/\\s+/g,' ').trim().slice(0,900); })()");
+await c.evaluate(CLICK_BY_TEXT('备份'));
+await sleep(2000);
+out.backup = await c.evaluate(INT);
+out.backupText = await c.evaluate("(() => { const m=document.querySelector('main'); return (m.innerText||'').replace(/\\s+/g,' ').trim().slice(0,600); })()");
+await c.evaluate(CLICK_BY_TEXT('数据看板'));
+await sleep(3000);
+out.dashText = await c.evaluate("(() => { const m=document.querySelector('main'); return (m.innerText||'').replace(/\\s+/g,' ').trim().slice(0,900); })()");
+await c.evaluate(CLICK_BY_TEXT('路由'));
+await sleep(2500);
+out.routing = await c.evaluate(INT);
+out.routingText = await c.evaluate("(() => { const m=document.querySelector('main'); return (m.innerText||'').replace(/\\s+/g,' ').trim().slice(0,900); })()");
+c.close();
+console.log(JSON.stringify(out, null, 1));

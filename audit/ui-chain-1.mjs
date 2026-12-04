@@ -1,0 +1,16 @@
+import { connect, sleep } from './lib.mjs';
+const c = await connect(9339);
+const ev = c.evaluate;
+const clickExact = (label) => `(() => { const norm=(s)=>(s||'').split(/\\s+/).join(' ').trim(); const b=[...document.querySelectorAll('button')].find((el)=>norm(el.textContent)===${JSON.stringify(label)}); if(!b) return 'NOT_FOUND'; b.click(); return 'CLICKED'; })()`;
+console.log('路由:', await ev(clickExact('路由')));
+await sleep(1000);
+console.log('新建规则:', await ev(clickExact('新建规则')));
+await sleep(1200);
+const dump = await ev(`(() => { const dlg=document.querySelector('dialog[open]') || document.querySelector('[role=dialog]') || document.querySelector('.modal'); if(!dlg) return 'NO_DIALOG body=' + document.body.innerText.slice(0,300);
+const NL=String.fromCharCode(10);
+const inputs=[...dlg.querySelectorAll('input,select,textarea')].map((el)=>[el.tagName,el.type||'',el.getAttribute('aria-label')||'',el.placeholder||'',el.value||''].join('/'));
+const buttons=[...dlg.querySelectorAll('button')].map((b)=>(b.textContent||'').trim().slice(0,16));
+return JSON.stringify({text: dlg.innerText.split(NL).join(' | ').slice(0,700), inputs, buttons}); })()`);
+console.log(dump);
+await c.shot('C:/Users/16400/xiom/ui-audit-new-chain-dialog.png');
+c.close();

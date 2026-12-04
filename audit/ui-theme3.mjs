@@ -1,0 +1,13 @@
+import { connect, sleep } from './lib.mjs';
+const c = await connect(9339);
+const ev=c.evaluate;
+const snap=()=>ev(`(() => { const a=document.querySelector('.app'); const cs=getComputedStyle(a); return JSON.stringify({theme:a.getAttribute('data-theme'), bg:cs.backgroundColor, color:cs.color, vars:['--bg','--surface','--text','--accent','--line'].map((k)=>k+'='+cs.getPropertyValue(k).trim())}); })()`);
+console.log('before:', await snap());
+await ev(`document.querySelector('.rail-theme').click()`);
+await sleep(1200);
+console.log('after1:', await snap());
+await c.shot('C:/Users/16400/xiom/ui-audit-theme-light.png');
+await ev(`document.querySelector('.rail-theme').click()`);
+await sleep(1200);
+console.log('after2:', await snap());
+c.close();

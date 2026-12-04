@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark" data-xiom-theme="__XIOM_CAPTHEME__">
+<head>
+<meta charset="utf-8" />
+<meta name="xiom-ui-token" content="__XIOM_UITOKEN__" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data: blob: https:; style-src 'self' 'unsafe-inline'; connect-src 'self' http://127.0.0.1:* http://localhost:*; script-src 'self'">
+<title>XIOM</title>
+<link rel="icon" href="/icon.png" />
+<style>
+  :root { --xiom-caption: __XIOM_TITLEBAR__; --xiom-surface: __XIOM_SURFACE__; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: var(--xiom-surface); color: #e6e8ec; }
+  /* The window has no system title bar: Windows paints the top --xiom-caption pixels with the
+     page colour and keeps the real minimise/maximise/close buttons (and Win11 snap layouts)
+     there. Everything the client renders is pushed below that strip. */
+  /* The band is real web content — Windows only draws the three buttons on top of its right end,
+     which is why the strip reserves that width and carries the brand plus the live gateway state. */
+  #xiom-caption {
+    position: fixed; left: 0; right: 0; top: 0; height: var(--xiom-caption);
+    display: flex; align-items: center; gap: 9px;
+    padding: 0 152px 0 14px; box-sizing: border-box;
+    background: var(--xiom-surface); border-bottom: 1px solid rgba(255, 255, 255, .05);
+    -webkit-app-region: drag; user-select: none; z-index: 2147483000;
+    font: 500 12px/1 system-ui, -apple-system, 'Segoe UI', sans-serif; color: #8b939d;
+  }
+  #xiom-caption .cap-mark { width: 18px; height: 18px; flex: none; display: block;
+    object-fit: contain; -webkit-user-drag: none; pointer-events: none; }
+  #xiom-caption .cap-brand { font-weight: 600; letter-spacing: .16em; color: #c8cdd6; }
+  #xiom-caption .cap-status { display: flex; align-items: center; gap: 7px; margin-left: 8px; color: #767e8a; }
+  #xiom-caption .cap-status i { width: 6px; height: 6px; border-radius: 50%; background: #5b6270; flex: none; }
+  #xiom-caption .cap-status.on i { background: #5fd39a; box-shadow: 0 0 6px rgba(95, 211, 154, .75); }
+  #xiom-caption .cap-status.off { color: #6b7280; }
+  #root { position: fixed; left: 0; right: 0; top: var(--xiom-caption); bottom: 0; }
+  #root > * { height: 100% !important; min-height: 0 !important; }
+  #boot { position: fixed; left: 0; right: 0; top: var(--xiom-caption); bottom: 0; display: grid; place-items: center; font: 14px/1.6 system-ui, sans-serif; color: #9aa3af; background: var(--xiom-surface); }
+  /* 护眼绿（亮色）：客户端把 .app 切成 light 时，自绘顶带和三颗系统按钮一起跟随。
+     否则深色顶带会压在亮色页面上形成硬接缝，亮色底上的浅灰按钮字形也几乎看不见。
+     靠 html[data-xiom-theme] 前缀拿到比 :root / #id 更高的特异性覆盖，无需 !important。 */
+  html[data-xiom-theme="light"] { --xiom-surface: #F7F9F3; }
+  html[data-xiom-theme="light"], html[data-xiom-theme="light"] body { background: #F7F9F3; color: #2D3A25; }
+  html[data-xiom-theme="light"] #boot { background: #F7F9F3; color: #5A6A4E; }
+  html[data-xiom-theme="light"] #boot.err { color: #A3231B; }
+  html[data-xiom-theme="light"] #xiom-caption { background: #F9FBF7; border-bottom-color: #DDE7D3; color: #4C5A43; }
+  html[data-xiom-theme="light"] #xiom-caption .cap-brand { color: #2D3A25; }
+  html[data-xiom-theme="light"] #xiom-caption .cap-status { color: #5A6A4E; }
+  html[data-xiom-theme="light"] #xiom-caption .cap-status i { background: #96A187; }
+  html[data-xiom-theme="light"] #xiom-caption .cap-status.on i { background: #416D08; box-shadow: 0 0 6px rgba(65, 109, 8, .45); }
+  html[data-xiom-theme="light"] #xiom-caption .cap-status.off { color: #7A8471; }
+  /* 配置快照：顶栏右侧的小按钮，打开壳自己渲染的快照面板。 */
+  #xiom-keys, #xiom-snap { margin-left: auto; margin-right: 10px; height: 21px; padding: 0 10px; border-radius: 999px; cursor: pointer;
+    border: 1px solid rgba(255, 255, 255, .14); background: rgba(255, 255, 255, .05); color: #9aa3af;
+    font: 11px/19px system-ui, sans-serif; letter-spacing: .02em; -webkit-app-region: no-drag; }
+  #xiom-keys:hover, #xiom-snap:hover { color: #e6e8ec; border-color: rgba(255, 255, 255, .3); background: rgba(255, 255, 255, .1); }
+  html[data-xiom-theme="light"] #xiom-keys, html[data-xiom-theme="light"] #xiom-snap { border-color: rgba(45, 58, 37, .18); background: rgba(45, 58, 37, .05); color: #5a6a4e; }
+  html[data-xiom-theme="light"] #xiom-keys:hover, html[data-xiom-theme="light"] #xiom-snap:hover { color: #2d3a25; border-color: rgba(45, 58, 37, .34); background: rgba(45, 58, 37, .1); }
+  /* 密钥在最左、紧挨窗口三键的留白，快照其次；两个都在顶带里同一行。 */
+  #xiom-keys { margin-left: auto; margin-right: 6px; }
+  #xiom-snap { margin-left: 0; }
+  #boot.err { color: #ff8a80; white-space: pre-wrap; padding: 24px; place-items: start center; }
+</style>
+</head>
+<body>
+<div id="xiom-caption">
+  <img class="cap-mark" src="/icon.png" alt="" draggable="false" /><span class="cap-brand">XIOM</span>
+  <span class="cap-status" id="xiom-cap-status"><i></i><span>网关启动中…</span></span>
+  <button id="xiom-keys" type="button" title="网关密钥：新建、限额、局域网共享">密钥</button>
+  <button id="xiom-snap" type="button" title="配置快照：查看、创建、一键回滚">快照</button>
+</div>
+<div id="root"></div>
+<div id="boot">正在启动 XIOM…</div>
+<script src="loader.js"></script>
+<script src="vendor.js"></script>
+<script src="client.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

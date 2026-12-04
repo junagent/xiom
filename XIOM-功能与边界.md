@@ -1,0 +1,193 @@
+# XIOM 功能与边界说明书
+
+版本 1.0.0 · 生成于 2026-12-04 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
+
+## 1. 这是什么
+
+XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿主 + 内嵌**未做侵入式修改**的上游插件 `dsh-xdpool` 3.0.7（通过构建期补丁脚本注入行为，源码保留原样、可回滚）。它把账号池里的多个渠道（TRAE、CodeArts、WorkBuddy、Qoder、Loomy、Raccoon、MiniMax、豆包…）聚合成一个 OpenAI 兼容网关，你也可以在自己的程序里直接调它。
+
+| 项 | 值 |
+| --- | --- |
+| 安装目录 | `C:\Users\16400\AppData\Local\Programs\XIOM\XIOM.exe` |
+| 安装包 | `release\XIOM Setup 1.0.0.exe`（129,878,850 字节，NSIS，可选安装目录） |
+| 界面端口 | `http://127.0.0.1:8325`（固定） |
+| 网关端口 | `127.0.0.1:8326`（OpenAI 兼容） |
+| 池子内部 relay | `127.0.0.1:8331`（仅本进程内部使用，不要对外暴露） |
+| 应用数据 | `%APPDATA%\XIOM\xiom\` |
+| 账号/凭据数据 | `C:\Users\16400\.dsh\`、`C:\Users\16400\.xdpool\` |
+
+## 2. 界面
+
+### 2.1 顶栏（自绘，32px）
+- 左：应用图标（与桌面快捷方式同源，`build/icon.ico`）+ `XIOM` 字标；中：网关状态点 +「网关 127.0.0.1:8326 · 已开启 / 网关已关闭」，每 5 秒刷新，可直接反映网关开关；右：「密钥」与「快照」两个按钮 + 系统窗口三键（最小化/最大化/关闭，位置由 `titleBarOverlay` 预留 152px）。
+- 顶栏可拖动窗口（`-webkit-app-region: drag`）、支持双击最大化与 Win11 贴靠（snap layouts）。
+- 顶栏颜色跟随客户端主题（见 2.3）。
+
+### 2.2 侧栏（7 个页面 + 底部 2 项）
+| 页面 | 作用 |
+| --- | --- |
+| 账号池 | 8 个已登录账号的余额/可用模型/测试调用；「账号使用方式」可对每个渠道选 priority / round-robin / balanced / sticky / expiry |
+| 登录通道 | 24 家厂商的登录入口，当前已连接 8 家；每个渠道点「登录」开浏览器，完成后自动接上 |
+| 聚合渠道 | 77 家外部厂商的 Key 接入 + 聚合组合（一条组合 = 一组渠道 + 调度策略） |
+| 数据看板 | 最近 2000 次调用的汇总、可导出 CSV |
+| 路由 | 链式规则：从上往下匹配、命中即停；链内成员按顺序试 |
+| 网关 | 开关、端口、鉴权、监听范围（仅本机 / 局域网）、模型列表口径、Client 配置说明 |
+| 备份 | 导出/导入整份配置（**含凭据，后端加密**） |
+
+侧栏底部只有两项：`护眼绿`（浅色主题开关）与 `v1.0.0`（检查更新弹窗入口）。上游的「点 Star」「交流群」「侧栏入口」「品牌字标」都已移除（见 7）。
+
+### 2.3 主题
+「护眼绿」切的是客户端自己的浅色调色板（`localStorage['xdpool.theme']`，`.app[data-theme=light]`）。XIOM 的壳会跟随：顶栏背景 `#F9FBF7`、文字 `#4C5A43`、边框 `#DDE7D3`、窗口三键字形改用深色 `#2D3A25`；用户的选择由壳自己记在 `%APPDATA%\XIOM\xiom\ui-theme.json`（**不能**放 `settings.json`，见 6.4），重启保持。
+
+## 3. 网关：协议矩阵
+
+鉴权：`Authorization: Bearer <key>` 或 `x-api-key: <key>`（两者等价，主密钥与附加密钥都认）。不带 key 一律 401；密钥被停用/删除后同样是 401。跨域请求会回 `Access-Control-Allow-Origin`，浏览器类客户端可以直接接。
+
+| 接口 | 方法 | 状态 | 说明 |
+| --- | --- | --- | --- |
+| `/v1/models` | GET | 可用 | 71 个模型，来自账号池启用列表 |
+| `/v1/chat/completions` | POST | 可用 | 流式/非流式；`tools[]` 用 OpenAI 标准嵌套形状（内部已双写兼容上游扁平形状） |
+| `/v1/responses` | POST | 可用 | OpenAI 新版接口；支持 `store`、`previous_response_id` 续接、工具调用、SSE 事件 |
+| `/v1/responses/{id}` | GET / DELETE | 可用 | 取回 / 删除上一次响应 |
+| `/v1/responses/{id}/input_items` | GET | 可用 | 取回该响应的输入历史 |
+| `/v1/messages` | POST | 可用 | Anthropic 协议（Claude Code / Cline 直连）；流式/非流式、`tool_use`、`ping` 心跳 |
+| `/v1/messages/count_tokens` | POST | 可用 | 估算值（JSON 长度 / 4），非真实分词 |
+| `/v1/embeddings` | POST | **501** | 见 4.1：当前没有向量渠道，明确拒绝而不是假成功；可插拔真实向量服务 |
+| `/health` | GET | 可用 | `{ok, models, responses, messages, store, embeddings, modelHealth, timeouts, listen, lan, limits}` |
+
+Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic 客户端指到 `http://127.0.0.1:8326`）+ 网关 key 即可。托盘菜单里可一键复制 `/v1/responses`、`/v1/messages` 示例。
+
+## 4. 边界与已知限制（重要，请先读）
+
+### 4.1 向量接口
+- 本机 8 个渠道**都只提供对话补全**，池 relay 也不转发 `/v1/embeddings`；`/v1/models` 的 71 个模型里没有向量模型。
+- 因此默认返回 **501**，并说明原因与替代方案。XIOM **不会**本地伪造向量（会静默毒化下游 RAG 索引）。
+- 想真用：新建 `%APPDATA%\XIOM\xiom\embeddings.json`，内容 `{"base":"http://127.0.0.1:11434/v1","key":""}`（例如本地 Ollama），重启后 `/v1/embeddings` 转发到该服务，`model` 原样透传（如 `bge-m3`）。托盘菜单「向量接口：如何接入」有同样说明。
+
+### 4.2 Anthropic 协议
+- 不支持 extended thinking / `thinking` 块、`document`(PDF) 块、prompt caching（`cache_control` 被忽略）、`top_k`；reasoning 内容会被丢弃或按需转成正文。
+- 未带密钥时返回的仍是 **OpenAI 形状** 401 信封（Anthropic 客户端能读 `message`，但不认 `error.type`）。
+
+### 4.3 Responses 的 store
+- 只存在**内存**（最多 200 条 / 24 小时 TTL），重启即失效；旧 id 会返回 400 并说明原因。
+- 不实现 conversation 对象、不落盘（避免明文会话写磁盘）。
+
+### 4.4 工具调用的二轮结果，取决于上游
+同一份对话（assistant `tool_use` + user `tool_result`）在纯 chat 线上也能复现，说明差异在上游而不是翻译层：
+- `buddy:auto` 能正确总结工具结果；
+- trae / qodercn / minimax / loomy / raccoon 倾向再调一次工具；
+- codearts 的适配器会把工具消息内容丢成空；
+- loomy 的 Hy4-Flash / GLM-5.3-Flash 偶发上游 429 或长时间无响应。
+
+### 4.5 账号使用方式（每渠道调度策略）的语义是**近似**实现
+上游 3.0.7 把该设置写进环境变量后没有任何代码读取（已确认），XIOM 用 `scripts/patch-usage-strategy.mjs` 注入读取与选择逻辑：
+- `priority`：完全按候选顺序（= 上游原生行为）；
+- `round-robin`：按「渠道 + 模型」轮转；
+- `balanced`：最近最少使用优先（LRU，不是加权随机）；
+- `sticky`：按模型绑定同一账号（池子没有会话键，无法做到按对话粘住）；
+- `expiry`：按凭据到期时间早的优先。
+- 修改后对**新请求**生效；通过界面改（`POST /plugins/dsh-xdpool/channels/usage`）会同步内存，直接改文件需重启。
+
+### 4.6 其他
+- 「检查更新」是**假的**：固定显示「已是最新版本 v1.0.0」，没有自更新通道（按用户指示保持现状）。
+- 快照**不含凭据**（`.credentials.yaml` 与密钥）；换机迁移请用「备份」页导出。
+- 快照回滚需重启 XIOM 生效（池子把配置缓存在内存）。
+- 网关 key 用 Windows DPAPI（safeStorage）加密存在 `settings.json` 的 `gatewayKeyEnc`；绑定当前 Windows 账号，换用户/换机需重置。
+- 备份导出/导入的加解密在**后端**完成，渲染层不接触明文。
+
+## 5. 配置文件地图
+
+| 文件 | 内容 | 谁写 |
+| --- | --- | --- |
+| `%APPDATA%\XIOM\xiom\settings.json` | 网关开关/端口/key 密文/关窗行为（`gatewayKeyEnc`、`closeToTray`…） | 宿主 + 池子（池子会用自身快照整体重写，**勿存自定义键**） |
+| `%APPDATA%\XIOM\xiom\ui-theme.json` | 顶栏主题 `{theme}` | 宿主 sidecar |
+| `%APPDATA%\XIOM\xiom\embeddings.json` | 可选向量上游 `{base,key}` | 用户手写 |
+| `%APPDATA%\XIOM\xiom\keys.json` | 附加网关密钥（**只有 sha256 + 明文提示片段**）+ 全局并发上限 | 宿主 sidecar |
+| `%APPDATA%\XIOM\xiom\logs\xiom-YYYY-MM-DD.log` | 运行日志（保留 7 天，密钥已脱敏） | 宿主 |
+| `%APPDATA%\XIOM\xiom\snapshots\<fileId>\*.json` | 配置快照（每个含 full content + sha256） | 宿主（`snapshot.mjs`） |
+| `C:\Users\16400\.xdpool\aggregate.json` | 聚合渠道 store（池子真正读的那份） | 池子 |
+| `C:\Users\16400\.dsh\.xdpool\aggregate.json` | 聚合渠道（DSH 宿主那一侧的另一份，XIOM 不读，仅快照） | 池子 |
+| `C:\Users\16400\.dsh\channel-pack\state.json` | 账号索引（8 个账号） | channel-pack |
+| `C:\Users\16400\.dsh\.xdpool\channel-usage.json` | 每渠道调度策略 | 池子 |
+| `C:\Users\16400\.dsh\.credentials.yaml` | 真实凭据（records + legacy refs） | channel-pack |
+
+## 6. 关键机制
+
+### 6.1 配置快照 + 一键回滚
+顶栏「快照」按钮：`aggregate.json` / DSH 侧 `aggregate.json` / `state.json` / `channel-usage.json` 四份各存快照。启动、退出各存一份，之后每 2 分钟一份（**内容未变则跳过**），每个文件最多 40 份。回滚前先自动存一份 `pre-restore`（回滚本身可再回滚），恢复为原子替换，完成后提示重启（面板内有「立即重启 XIOM」）。不存在的文件也记录为「当时不存在」，所以误删同样能回滚。脚本/单元测试：`snapshot.mjs`、`scripts/test-snapshot.mjs`。
+
+### 6.2 关窗到托盘
+关闭窗口 → 窗口隐藏，网关继续跑（首次会弹气泡提示）；彻底退出用托盘菜单「退出」。托盘菜单可勾选「关闭窗口时缩到托盘」取消该行为，另有「开机自启」。
+
+### 6.3 凭据自动修复
+`repair-accounts.mjs` 在启动时扫描 `.credentials.yaml` 里的 `<PREFIX>_ACCOUNT_<HEX>` 引用，把缺失的账号行补进 `state.json`（**只增不删**，写前备份 `state.json.before-repair.bak`）；随后宿主预热各 store。账号索引与凭据不一致时会通过 `/xiom/info` 的 `warnings[]` 在界面顶部提示。注意：channel-pack 的 `account.list` RPC 必须带 `provider` 参数，不带时永远返回空列表——核对账号数请读 `state.json` 或看界面。
+
+### 6.4 多密钥、限额与局域网共享
+顶栏「密钥」面板：新建附加密钥、停用/启用、删除、给每条密钥设「每分钟请求数」和「并发数」，以及全局并发上限。
+- 磁盘上只存 sha256（`keys.json`），明文只在新建那一刻显示一次；丢了只能重新生成。
+- 主密钥始终有效，所以给别的设备发附加密钥时不必外传主密钥。
+- 超出限额返回 429 + `Retry-After`；被限流**不计入**该密钥的失败数。
+- 「网关」页把监听地址改成 `0.0.0.0` 保存后，`/health` 的 `lan` 与面板、托盘「复制局域网地址」会给出 `http://<局域网 IP>:8326/v1`。Windows 防火墙首次可能弹窗，需要允许专用网络。
+- 局域网暴露即意味着同一网段任何人都能拿 key 来调你的账号池：务必给每台设备单独发密钥、设好限额，用完即停用。
+
+### 6.5 为什么壳自己的设置不写 settings.json
+池子会用自身快照**整体重写** `settings.json`，写进去的自定义键会在下次启动被抹掉。因此壳的偏好（主题等）一律走 `ui-theme.json` 这类 sidecar。
+
+## 7. 对上游的改造（全部在构建期脚本里，源码可回滚）
+
+`npm run strip`（= `predist`，17 个脚本按序执行，全部幂等、支持 `--dry`、写前备份 `*.orig-*`）：
+
+| 脚本 | 作用 |
+| --- | --- |
+| `strip-community.mjs` | 去掉「点 Star」「交流群」、二维码资源、26 条 locale、更新面板外链、DSH→XIOM 品牌替换、版本号钉到 `1.0.0` |
+| `patch-usage-strategy.mjs` | 让每渠道「账号使用方式」真正生效（见 4.5） |
+| `patch-combo-platforms.mjs` | 组合成员的展开要认得登录渠道（否则 `trae:x` 被改写成 `trae/x`） |
+| `patch-split-platforms.mjs` | 把成员还原成编辑器分组时保留 `channel:model` 形式 |
+| `patch-chain-catalog.mjs` | 链路目录拿到登录渠道名单（上游只给了个返回 `[]` 的占位） |
+| `patch-catalog-refresh.mjs` | 成员变了但 id 与数量没变时也要刷新目录（上游只比较 id 与长度） |
+| `patch-host-roster.mjs` | 登录渠道名单按渠道累积，不要因 60 秒缓存而闪空 |
+| `patch-lane-cache.mjs` | 未就绪渠道的「空模型列表」不要被缓存 60 秒 |
+| `patch-test-model.mjs` | 「账号池 → 测试」要探测账号真能调的模型（不是目录里第一个） |
+| `patch-failure-reason.mjs` | 渠道类模型失败时显示上游真实原因，而不是笼统错误 |
+| `patch-channel-prefix.mjs` | 失败信息里渠道前缀被打印两遍（`codearts: codearts: …`） |
+| `patch-minimax-tool-name.mjs` | MiniMax 的 SSE 丢了 `tool_call.name`，补回 |
+| `patch-backup-crypto.mjs` | 备份加解密下沉到后端 |
+| `patch-pool-display.mjs` | 账号池显示修复（今日已领、签到状态、凭据到期标识、冷启动「预热中」自愈） |
+| `patch-app-icon.mjs` | 侧栏品牌图标换成应用图标 `/icon.png` |
+| `patch-brand-icon-only.mjs` | 侧栏品牌区整块置空（品牌只在顶栏） |
+| `patch-remove-rail-links.mjs` | 移除无意义的「侧栏入口」开关（DSH 宿主专属功能） |
+
+## 8. 构建与验收
+
+构建（必须显式 env，`timeoutMs` 至少 300s）：
+```
+node C:\Users\16400\xiom\node_modules\electron-builder\cli.js --win
+```
+env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec`、`windir`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`TEMP`、`ELECTRON_MIRROR`、`ELECTRON_BUILDER_BINARIES_MIRROR`、`npm_config_cache`。实测 160–175 秒。
+
+静默安装并核对包内容（asar 路径**不带**前导反斜杠）：
+```
+spawnSync('release\\XIOM Setup 1.0.0.exe', ['/S'])                 // 约 36–44 秒
+asar.extractFile(arch, 'gateway.mjs')                            // 核对代码版本
+asar.extractFile(arch, 'renderer\\app.js')
+```
+注意：`fs.statSync(asar).size` 在 Electron 运行时里读作 0、`readFileSync` 会抛异常——必须用 `@electron/asar` 读。
+
+UI 自动化（需要调试端口时用计划任务，不要直接 spawn，子进程会随命令结束而退出）：
+```
+start "" "...\\XIOM.exe" --remote-debugging-port=9339
+schtasks /Create /F /TN xiom_dbg /TR <上句所在的 .cmd> /SC ONCE /ST 23:59   // 不要加 /RL HIGHEST
+schtasks /Run /TN xiom_dbg
+```
+CDP 工具：`audit/lib.mjs`（`connect(9339)` → `{evaluate, shot, sleep}`）。**教训**：`lib.CLICK_BY_TEXT` 在窗口非前台时不可靠，验证一律用 `element.click()`。
+
+## 9. 合规
+- 安装目录 `resources\THIRD-PARTY-NOTICES.txt`（15 KB）：自有代码声明 + 三个上游（dsh-xdpool MIT / XDTrees，channel-pack MIT / Jet，Electron/Chromium）+ 137 个随包 npm 依赖表 + 许可全文索引；托盘菜单「第三方许可与组件声明」可直接打开。
+- `resources\licenses\` 下附 MIT / Apache-2.0 / BSD-3-Clause / ISC / 0BSD / Unlicense 全文。
+- 生成器 `scripts/make-notices.mjs`（`npm run notices`）扫的是**实际打包的 asar**；正确顺序：构建 → 生成清单 → 再构建。
+- `package.json` 声明 `license: UNLICENSED` + `private: true`（当前不开源）。若日后开源：改为 MIT，并确保仓库**不含**密钥、`userData`、`.dsh` 凭据。
+
+## 10. 一句话总结
+
+能用：8 个账号 / 24 家登录通道 / 77 家外部厂商 / 71 个模型，经 8326 提供 Chat Completions、Responses（含续接）、Anthropic Messages 三套协议 + 配置快照回滚。
+不能用：向量接口（默认 501，需外接向量服务）、Anthropic thinking/PDF/cache_control、Responses 持久化会话、真正的自更新通道。

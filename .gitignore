@@ -1,0 +1,26 @@
+# 依赖与构建产物
+node_modules/
+release/
+dist/
+
+# 运行时产物与临时文件
+*.log
+.tmp-*/
+tmp-*/
+%SystemDrive%/
+
+# 本地补丁备份：这些是 scripts/patch-*.mjs 的历史快照，
+# 需要时用 git 就能回看，不必再存一份在磁盘上。
+*.bak-*
+*.orig-*
+scripts/client.js.orig
+
+# 验收截图与审计中间数据（体积大、随时可重跑）
+ui-*.png
+shot-*.png
+audit/**/*.png
+audit/**/*.log
+audit/**/*.txt
+audit/**/*.json
+audit/downloads/
+audit/downloads2/

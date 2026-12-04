@@ -1,0 +1,21 @@
+import { connect, sleep, CLICK_BY_TEXT } from './lib.mjs';
+import fs from 'node:fs';
+const out = {};
+const c = await connect(9339);
+const head = '(function(){var t=(document.querySelector(".main")||document.body).innerText;return t.slice(0,260);})()';
+for (const tab of ['路由','账号池','登录通道']) { await c.evaluate(CLICK_BY_TEXT(tab)); await sleep(2500); out[tab] = await c.evaluate(head); }
+await c.send('Page.enable');
+let dialogs = [];
+c.ws.on('message', (m) => { const d = JSON.parse(m.toString()); if (d.method === 'Page.javascriptDialogOpening') { dialogs.push(d.params.message); c.send('Page.handleJavaScriptDialog', { accept: true }); } });
+await c.evaluate(CLICK_BY_TEXT('备份')); await sleep(1500);
+const delClick = '(function(){var bs=[].slice.call(document.querySelectorAll("button")).filter(function(b){return b.offsetParent!==null && (b.textContent||"").trim()==="删除";});if(!bs.length)return "NO_DEL";bs[bs.length-1].click();return "CLICKED "+bs.length;})()';
+out.del = await c.evaluate(delClick);
+await sleep(2500);
+const confirmExpr = '(function(){var bs=[].slice.call(document.querySelectorAll("button")).filter(function(b){return b.offsetParent!==null;});var hit=bs.filter(function(b){return /^(确定|删除|确认|是)$/.test((b.textContent||"").trim());});if(!hit.length)return "NO_CONFIRM";hit[hit.length-1].click();return "CONFIRMED:"+hit[hit.length-1].textContent.trim();})()';
+out.confirm = await c.evaluate(confirmExpr);
+await sleep(3000);
+const hist = '(function(){var t=(document.querySelector(".main")||document.body).innerText;var i=t.indexOf("历史备份");return t.slice(i,i+120);})()';
+out.histAfter = await c.evaluate(hist);
+out.dialogs = dialogs;
+fs.writeFileSync('C:/Users/16400/xiom/audit/ui-state.json', JSON.stringify(out, null, 1));
+c.close(); process.exit(0);

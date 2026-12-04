@@ -1,0 +1,16 @@
+import { connect, sleep } from './lib.mjs';
+const c = await connect(9339);
+const ev = c.evaluate;
+const pickModel = await ev(`(() => { const card=[...document.querySelectorAll('div.card.stack')].find((d)=>(d.textContent||'').indexOf('链的名字')>=0); const sels=[...card.querySelectorAll('select')].filter((s)=>[...s.options].some((o)=>o.value==='hy4flash-free')); if(sels.length===0) return 'NO_MODEL_SELECT'; const sel=sels[0]; const setter=Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype,'value').set; setter.call(sel,'hy4flash-free'); sel.dispatchEvent(new Event('change',{bubbles:true})); return 'selected '+sel.value; })()`);
+console.log(pickModel);
+await sleep(600);
+console.log('加模型:', await ev(`(() => { const b=[...document.querySelectorAll('button')].find((x)=>(x.textContent||'').trim()==='加模型'); if(!b) return 'NO_BTN'; const d=b.disabled; b.click(); return 'clicked disabled='+d; })()`));
+await sleep(800);
+console.log('添加:', await ev(`(() => { const b=[...document.querySelectorAll('button')].find((x)=>(x.textContent||'').trim()==='添加'); if(!b) return 'NO_BTN'; const d=b.disabled; b.click(); return 'clicked disabled='+d; })()`));
+await sleep(2500);
+const table = await ev(`(() => { const NL=String.fromCharCode(10); const sec=[...document.querySelectorAll('section.sec')].find((s)=>(s.textContent||'').indexOf('已建规则')>=0); return sec ? sec.innerText.split(NL).join(' | ').slice(0,700) : 'NO_TABLE'; })()`);
+console.log('table:', table);
+const after = await fetch(location.origin + '/plugins/dsh-xdpool/combos').then((r)=>r.json()).then((j)=>j.combos.map((x)=>x.name+':'+x.models.length+'/missing '+x.missing.length));
+console.log('combos now:', JSON.stringify(after));
+await c.shot('C:/Users/16400/xiom/ui-audit-chain-created.png');
+c.close();

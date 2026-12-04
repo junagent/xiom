@@ -1,0 +1,23 @@
+import { connect, sleep } from './lib.mjs';
+const c = await connect(9339);
+const ev=c.evaluate;
+const theme=async(label)=>{
+  const before=await ev(`(() => ({pressed:document.querySelector('.rail-theme').getAttribute('aria-pressed'), attr:document.documentElement.getAttribute('data-theme')||document.body.className||'none', bg:getComputedStyle(document.body).backgroundColor}))()`);
+  await ev(`(() => { document.querySelector('.rail-theme').click(); return 'clicked'; })()`);
+  await sleep(900);
+  const after=await ev(`(() => ({pressed:document.querySelector('.rail-theme').getAttribute('aria-pressed'), attr:document.documentElement.getAttribute('data-theme')||document.body.className||'none', bg:getComputedStyle(document.body).backgroundColor}))()`);
+  console.log(label, JSON.stringify(before), '->', JSON.stringify(after));
+};
+await theme('theme toggle 1');
+await c.shot('C:/Users/16400/xiom/ui-audit-theme-on.png');
+await theme('theme toggle 2 (restore)');
+const sideBefore=await ev(`fetch('/xiom/settings').then((r)=>r.json()).then((j)=>JSON.stringify({sidebarRow:j.settings?.sidebarRow ?? j.sidebarRow}))`);
+console.log('settings before:', sideBefore);
+const side=await ev(`(() => { const b=[...document.querySelectorAll('.rail-item')].find((x)=>(x.textContent||'').startsWith('侧栏入口')); b.click(); return 'clicked aria='+b.getAttribute('aria-checked'); })()`);
+console.log('sidebar toggle:', side);
+await sleep(1200);
+console.log('after toggle:', await ev(`fetch('/xiom/settings').then((r)=>r.json()).then((j)=>JSON.stringify({sidebarRow:j.settings?.sidebarRow ?? j.sidebarRow}))`));
+console.log('restore:', await ev(`(() => { const b=[...document.querySelectorAll('.rail-item')].find((x)=>(x.textContent||'').startsWith('侧栏入口')); b.click(); return 'clicked aria='+b.getAttribute('aria-checked'); })()`));
+await sleep(1200);
+console.log('final:', await ev(`fetch('/xiom/settings').then((r)=>r.json()).then((j)=>JSON.stringify({sidebarRow:j.settings?.sidebarRow ?? j.sidebarRow}))`));
+c.close();

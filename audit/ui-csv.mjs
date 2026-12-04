@@ -1,0 +1,13 @@
+import { connect, sleep } from './lib.mjs';
+import fs from 'node:fs';
+const c = await connect(9339);
+const ev=c.evaluate;
+const dl='C:/Users/16400/xiom/audit/downloads';
+console.log('dl behavior:', JSON.stringify(await c.send('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:'C:\\Users\\16400\\xiom\\audit\\downloads',eventsEnabled:true})));
+await ev(`(() => { const b=[...document.querySelectorAll('.rail-item')].find((x)=>(x.textContent||'').startsWith('数据看板')); b.click(); return 'ok'; })()`);
+await sleep(1500);
+console.log('page:', await ev(`document.querySelector('main').innerText.split(String.fromCharCode(10)).join(' | ').slice(0,600)`));
+console.log('export click:', await ev(`(() => { const b=[...document.querySelectorAll('button')].find((x)=>(x.textContent||'').trim()==='导出 CSV'); if(!b) return 'NO_BTN'; b.click(); return 'clicked'; })()`));
+await sleep(2500);
+console.log('files:', JSON.stringify(fs.readdirSync('C:/Users/16400/xiom/audit/downloads')));
+c.close();

@@ -1,0 +1,1495 @@
+/**
+ * XIOM public gateway — the endpoint users configure in their clients.
+ *
+ * Why this exists instead of exposing the pool's own relay directly:
+ *
+ *  - The relay forwards exactly two paths (/v1/models, /v1/chat/completions) and refuses
+ *    anything else, which is the right default for a LAN shim but leaves no room to serve
+ *    the newer Responses API (/v1/responses) that Codex-style clients speak.
+ *  - The key has to belong to XIOM, not to a listener whose port or secret may move.
+ *
+ * So this server owns the public port and: proxies the two relay paths verbatim (streaming
+ * included), and translates /v1/responses into chat/completions upstream and back into
+ * Responses objects — non-streaming and streaming.
+ */
+import { createServer, request as httpRequest } from 'node:http'
+import { randomUUID, createHash, timingSafeEqual } from 'node:crypto'
+
+const RESPONSES_PATHS = new Set(['/v1/responses', '/v1/responses/'])
+const PROXIED = new Set(['/v1/models', '/v1/chat/completions'])
+/* Anthropic Messages: what Claude Code and friends speak. */
+const MESSAGES_PATHS = new Set(['/v1/messages', '/v1/messages/'])
+const COUNT_TOKENS_PATHS = new Set(['/v1/messages/count_tokens', '/v1/messages/count_tokens/'])
+/* Embeddings: relayed when an upstream offers it, answered with a plain 501 when none does —
+   see handleEmbeddings for why a fake vector would be worse than an honest refusal. */
+const EMBEDDINGS_PATHS = new Set(['/v1/embeddings', '/v1/embeddings/'])
+/**
+ * How long a channel may stay silent before the gateway gives up.
+ *
+ * Without this a stuck upstream (observed: a loomy call that never answered) leaves the
+ * caller hanging forever — the request socket simply stays open. Set XIOM_GATEWAY_TIMEOUT_MS
+ * to change it.
+ */
+const UPSTREAM_IDLE_TIMEOUT_MS = (() => {
+  const raw = Number.parseInt(process.env.XIOM_GATEWAY_TIMEOUT_MS ?? '', 10)
+  return Number.isFinite(raw) && raw >= 5000 ? raw : 180000
+})()
+
+/* ---- model health, circuit breaker, timing --------------------------------------- */
+/*
+ * Two-tier timing. A streaming answer must start quickly; a non-streaming one carries no
+ * intermediate bytes at all, so only its total duration can be bounded. Measured on this
+ * machine: the slowest channel that did answer took 28.6s, dead channels never answered.
+ */
+const envMs = (name, fallback, min) => {
+  const raw = Number.parseInt(process.env[name] ?? '', 10)
+  return Number.isFinite(raw) && raw >= min ? raw : fallback
+}
+const FIRST_BYTE_TIMEOUT_MS = envMs('XIOM_GATEWAY_FIRST_BYTE_MS', 45000, 5000)
+const STREAM_IDLE_TIMEOUT_MS = envMs('XIOM_GATEWAY_STREAM_IDLE_MS', 60000, 5000)
+const TOTAL_TIMEOUT_MS = envMs('XIOM_GATEWAY_TOTAL_MS', 300000, 10000)
+/* A model that answered twice in a row with an error is parked instead of retried, so the
+   caller gets an honest 503 in milliseconds instead of waiting out another timeout. */
+const MODEL_FAIL_LIMIT = 2
+const MODEL_COOLDOWN_MS = 10 * 60 * 1000
+
+/**
+ * Streaming passthrough that repairs the one thing some clients cannot read: an answer that
+ * lives entirely in reasoning_content. Every frame is forwarded verbatim; if the stream ends
+ * with no text and no tool call, a text delta carrying the reasoning is injected just before
+ * the finish frame. Returns complete SSE chunks only, so partial frames never leak.
+ */
+function createSseFold() {
+  let buf = ''
+  let sawText = false
+  let sawTool = false
+  let reasoning = ''
+  const inspect = (event) => {
+    let data = ''
+    for (const line of event.split('\n')) {
+      const t = line.trim()
+      if (t.startsWith('data:')) data += t.slice(5).trim()
+    }
+    if (data === '' || data === '[DONE]') return null
+    let j = null
+    try { j = JSON.parse(data) } catch { return null }
+    const choice = j?.choices?.[0] ?? null
+    if (choice === null) return null
+    const delta = choice.delta ?? {}
+    if (typeof delta.content === 'string' && delta.content !== '') sawText = true
+    if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) sawTool = true
+    if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content
+    if (choice.finish_reason && !sawText && !sawTool && reasoning !== '') {
+      sawText = true
+      const patched = { ...j, choices: [{ ...choice, delta: { role: 'assistant', content: reasoning }, finish_reason: null }] }
+      return 'data: ' + JSON.stringify(patched) + '\n\n'
+    }
+    return null
+  }
+  return {
+    push(chunk) {
+      buf += chunk
+      let out = ''
+      for (;;) {
+        const cut = buf.indexOf('\n\n')
+        if (cut < 0) break
+        const event = buf.slice(0, cut)
+        buf = buf.slice(cut + 2)
+        const extra = inspect(event)
+        if (extra !== null) out += extra
+        out += event + '\n\n'
+      }
+      return out
+    },
+    flush() {
+      const rest = buf
+      buf = ''
+      if (rest.trim() === '') return ''
+      const extra = inspect(rest)
+      return (extra !== null ? extra : '') + rest
+    },
+  }
+}
+
+/**
+ * Non-streaming counterpart: when a channel answers with reasoning only, copy it into
+ * content so a client that ignores reasoning_content still shows an answer. Returns null
+ * when there is nothing to repair, so the original bytes are forwarded untouched.
+ */
+function foldChatBody(text) {
+  let j
+  try { j = JSON.parse(text) } catch { return null }
+  const choice = Array.isArray(j?.choices) ? j.choices[0] : null
+  const message = choice?.message
+  if (!message) return null
+  const hasTool = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
+  if (typeof message.content === 'string' && message.content !== '') return null
+  if (hasTool) return null
+  if (typeof message.reasoning_content !== 'string' || message.reasoning_content === '') return null
+  message.content = message.reasoning_content
+  return JSON.stringify(j)
+}
+/** Pull a human message out of whatever the pool relay answered with (plain text or nested JSON). */
+function upstreamErrorText(raw) {
+  const text = String(raw ?? '').trim()
+  if (text === '') return 'the upstream channel returned an empty body'
+  let value = null
+  try { value = JSON.parse(text) } catch { /* not JSON: keep the plain text */ }
+  if (value !== null && typeof value === 'object') {
+    const inner = value?.error?.error?.message ?? value?.error?.message ?? value?.message ?? value?.error
+    if (typeof inner === 'string' && inner.trim() !== '') return inner.trim().slice(0, 400)
+    if (inner !== undefined && inner !== null && typeof inner === 'object') {
+      try { return JSON.stringify(inner).slice(0, 400) } catch { /* fall through */ }
+    }
+  }
+  return text.slice(0, 400)
+}
+
+export function createGateway(options) {
+  // Callers pass either the relay root or its /v1 endpoint; normalise to the origin so a
+  // request path is appended exactly once.
+  const { getKey, log = () => {} } = options
+  const upstreamBase = String(options.upstreamBase ?? '').replace(/\/v1\/?$/, '')
+  const state = {
+    enabled: true, host: '127.0.0.1', port: 8326, key: '', error: '',
+    stats: { requests: 0, failed: 0, aborted: 0, inputTokens: 0, outputTokens: 0 },
+  }
+  let server = null
+  /* ---- model health ------------------------------------------------------------- */
+  /* Per-model memory only: the gateway restarts with the app, and a stale health record
+     from yesterday would park a model that has since been fixed. */
+  const modelHealth = new Map()
+  const healthEntry = (model) => {
+    let h = modelHealth.get(model)
+    if (h === undefined) { h = { fails: 0, until: 0, ttfb: null, at: 0, err: '' }; modelHealth.set(model, h) }
+    return h
+  }
+  const coolingLeft = (model) => {
+    const h = model === '' ? undefined : modelHealth.get(model)
+    if (h === undefined || h.until === 0) return 0
+    const left = h.until - Date.now()
+    return left > 0 ? left : 0
+  }
+  const markModelOk = (model, ms) => {
+    if (model === '') return
+    const h = healthEntry(model)
+    h.fails = 0
+    h.until = 0
+    h.err = ''
+    h.at = Date.now()
+    if (Number.isFinite(ms) && ms > 0) h.ttfb = h.ttfb === null ? Math.round(ms) : Math.round(h.ttfb * 0.6 + ms * 0.4)
+  }
+  const markModelFail = (model, reason) => {
+    if (model === '') return
+    const h = healthEntry(model)
+    h.fails += 1
+    h.at = Date.now()
+    h.err = String(reason ?? '').slice(0, 160)
+    if (h.fails >= MODEL_FAIL_LIMIT) h.until = Date.now() + MODEL_COOLDOWN_MS
+  }
+  /* Suggest a sibling that is actually answering — same model name on another channel first. */
+  const suggestFor = (model) => {
+    const family = model.includes(':') ? model.slice(model.indexOf(':') + 1) : model
+    const usable = [...modelHealth.entries()].filter(([id, h]) => id !== model && h.fails === 0 && h.until <= Date.now())
+    if (usable.length === 0) return ''
+    usable.sort((a, b) => {
+      const fa = a[0].endsWith(':' + family) ? 0 : 1
+      const fb = b[0].endsWith(':' + family) ? 0 : 1
+      if (fa !== fb) return fa - fb
+      return (a[1].ttfb ?? 99999) - (b[1].ttfb ?? 99999)
+    })
+    return usable[0][0]
+  }
+  const cooldownReply = (model) => {
+    const left = coolingLeft(model)
+    if (left <= 0) return ''
+    const h = modelHealth.get(model) ?? { err: 'repeated failures' }
+    const sibling = suggestFor(model)
+    return 'model ' + model + ' is cooling down for ' + Math.ceil(left / 1000) + 's after ' + (h.err || 'repeated failures')
+      + (sibling !== '' ? '; a channel that is answering right now: ' + sibling : '')
+  }
+
+
+  /*
+   * ---- previous_response_id / store ------------------------------------------------
+   * OpenAI keeps the conversation on its side: a follow-up names the previous response and
+   * sends only the new turn. We honour that with a bounded in-memory store (newest 200, 24h)
+   * rather than a disk file — this router runs on your own machine and conversation text
+   * should not sit in plaintext on disk. A restart clears the chain, and the client gets a
+   * plain 400 telling it to resend the full history.
+   */
+  const STORE_MAX = 200
+  const STORE_TTL_MS = 24 * 60 * 60 * 1000
+  const responseStore = new Map()
+
+  function storePrune() {
+    const cutoff = Date.now() - STORE_TTL_MS
+    for (const [id, entry] of responseStore) if (entry.createdAt < cutoff) responseStore.delete(id)
+    while (responseStore.size > STORE_MAX) responseStore.delete(responseStore.keys().next().value)
+  }
+
+  function storeRemember(body, inputItems, response) {
+    if (body?.store === false) return
+    storePrune()
+    responseStore.delete(response.id)
+    responseStore.set(response.id, { id: response.id, createdAt: Date.now(), items: [...inputItems, ...(response.output ?? [])], response })
+  }
+
+  function storeGet(id) {
+    const entry = responseStore.get(id)
+    if (entry === undefined) return null
+    if (entry.createdAt < Date.now() - STORE_TTL_MS) { responseStore.delete(id); return null }
+    return entry
+  }
+
+  /* A string input is one user message; array items are already Responses input items. */
+  function inputItemsOf(input) {
+    if (typeof input === 'string') return [{ type: 'message', role: 'user', content: [{ type: 'input_text', text: input }] }]
+    if (!Array.isArray(input)) return []
+    return input.map((item) => (typeof item === 'string' ? { type: 'message', role: 'user', content: [{ type: 'input_text', text: item }] } : item))
+  }
+
+  const json = (res, code, body) => {
+    const text = JSON.stringify(body)
+    res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) })
+    res.end(text)
+  }
+  const openaiError = (res, code, message, type = 'invalid_request_error') => json(res, code, { error: { message, type, code: type } })
+  /* Anthropic clients read error.type and render error.message; they never look at error.code. */
+  const anthropicError = (res, code, message, type = 'invalid_request_error') => json(res, code, { type: 'error', error: { type, message } })
+
+  /* Compare digests instead of strings: a byte-by-byte early exit leaks the key prefix, and a
+     local client can time it. Hashing first also makes the lengths equal, whatever was sent. */
+  const digest = (text) => createHash('sha256').update(String(text), 'utf8').digest()
+  const sameSecret = (given, expected) => {
+    if (expected === '') return false
+    const a = digest(given)
+    const b = digest(expected)
+    return a.length === b.length && timingSafeEqual(a, b)
+  }
+  /* ---- multiple keys, per-key limits ------------------------------------------------
+     Extra keys are stored by the host as sha256 digests, so this side never needs the plain
+     text: it hashes what arrived and compares digests. The master key keeps working, so an
+     existing client that was handed that one never breaks on an upgrade. */
+  const keyring = () => { try { const list = options.keys?.(); return Array.isArray(list) ? list : [] } catch { return [] } }
+  const keyStats = new Map()
+  const statsFor = (id) => {
+    let s = keyStats.get(id)
+    if (s === undefined) { s = { requests: 0, failed: 0, inputTokens: 0, outputTokens: 0, lastUsedAt: 0 }; keyStats.set(id, s) }
+    return s
+  }
+  const tokenOf = (req) => {
+    const raw = req.headers.authorization ?? ''
+    return String(/^Bearer\s+(.+)$/i.exec(String(raw).trim())?.[1] ?? String(req.headers['x-api-key'] ?? '')).trim()
+  }
+  const identify = (req) => {
+    const token = tokenOf(req)
+    if (token === '') return null
+    if (state.key !== '' && sameSecret(token, state.key)) {
+      const s = statsFor('master')
+      s.lastUsedAt = Date.now()
+      return { id: 'master', label: '主密钥', hint: state.key.slice(0, 4) + '…' + state.key.slice(-4),
+        rpm: Number(options.masterRpm ?? 0), concurrent: Number(options.masterConcurrent ?? 0) }
+    }
+    const given = digest(token)
+    let found = null
+    /* Walk the whole ring: stopping at the first match would tell a local attacker which
+       position in the list their guess landed on. */
+    for (const entry of keyring()) {
+      let bin = null
+      try { bin = Buffer.from(String(entry?.hash ?? ''), 'hex') } catch { bin = null }
+      if (bin === null || bin.length !== given.length) continue
+      if (timingSafeEqual(bin, given) && entry.enabled !== false) found = entry
+    }
+    if (found === null) return null
+    const s = statsFor(found.id)
+    s.lastUsedAt = Date.now()
+    return { id: String(found.id), label: String(found.label ?? found.id), hint: String(found.hint ?? ''),
+      rpm: Number(found.rpm ?? 0), concurrent: Number(found.concurrent ?? 0) }
+  }
+
+  /* Sliding one-minute window per key, plus a cap on how many requests we hand upstream at
+     once. The pool channels rate-limit us if we pile on, and a runaway client would poison
+     every other client's latency. */
+  const rateHits = new Map()
+  const inFlight = new Map()
+  const limits = { maxConcurrent: Number(options.maxConcurrent ?? 32) }
+  const inflightTotal = () => { let n = 0; for (const v of inFlight.values()) n += v; return n }
+  const limitProblem = (identity) => {
+    const id = identity.id
+    const rpm = Number.isFinite(identity.rpm) ? identity.rpm : 0
+    if (rpm > 0) {
+      const now = Date.now()
+      const recent = (rateHits.get(id) ?? []).filter((t) => now - t < 60000)
+      if (recent.length >= rpm) {
+        rateHits.set(id, recent)
+        const soonest = Math.max(1, Math.ceil((60000 - (now - recent[0])) / 1000))
+        return { status: 429, type: 'rate_limit_exceeded', retryAfter: soonest,
+          message: 'key “' + identity.label + '” is limited to ' + rpm + ' requests per minute; retry in ' + soonest + 's' }
+      }
+      recent.push(now)
+      rateHits.set(id, recent)
+    }
+    const concurrent = Number.isFinite(identity.concurrent) ? identity.concurrent : 0
+    if (concurrent > 0 && (inFlight.get(id) ?? 0) >= concurrent) {
+      return { status: 429, type: 'rate_limit_exceeded', retryAfter: 2,
+        message: 'key “' + identity.label + '” may run ' + concurrent + ' request(s) at a time; retry shortly' }
+    }
+    if (limits.maxConcurrent > 0 && inflightTotal() >= limits.maxConcurrent) {
+      return { status: 429, type: 'rate_limit_exceeded', retryAfter: 2,
+        message: 'XIOM is already running ' + inflightTotal() + ' requests (cap ' + limits.maxConcurrent + '); retry shortly' }
+    }
+    return null
+  }
+  const enterFlight = (identity, res) => {
+    const id = identity.id
+    const stats = statsFor(id)
+    stats.requests += 1
+    /* Token counts are only global on this side, so a key's share is taken as the difference
+       across its own request. With concurrent requests the split is approximate. */
+    const baseIn = state.stats.inputTokens
+    const baseOut = state.stats.outputTokens
+    inFlight.set(id, (inFlight.get(id) ?? 0) + 1)
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      inFlight.set(id, Math.max(0, (inFlight.get(id) ?? 1) - 1))
+      stats.inputTokens += Math.max(0, state.stats.inputTokens - baseIn)
+      stats.outputTokens += Math.max(0, state.stats.outputTokens - baseOut)
+      stats.lastUsedAt = Date.now()
+      if (res.statusCode >= 400) stats.failed += 1
+    }
+    res.once('finish', release)
+    res.once('close', release)
+  }
+
+  /* Browser clients (a page, an Electron app, a web IDE) cannot even send the request unless
+     the preflight is answered and the origin is echoed back. */
+  const applyCors = (req, res) => {
+    const origin = String(req.headers.origin ?? '')
+    if (origin !== '') {
+      res.setHeader('access-control-allow-origin', origin)
+      res.setHeader('vary', 'origin')
+      res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
+      res.setHeader('access-control-allow-headers', 'authorization, content-type, x-api-key, anthropic-version, anthropic-beta, openai-beta')
+      res.setHeader('access-control-expose-headers', 'x-request-id')
+      res.setHeader('access-control-max-age', '600')
+    }
+    if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return true }
+    return false
+  }
+
+  /** Forward one request to the pool relay, streaming the answer back untouched. */
+  function proxy(req, res, buffered) {
+    const url = new URL(upstreamBase + req.url)
+    const headers = { ...req.headers, host: url.host }
+    delete headers.authorization
+    delete headers['x-api-key']
+    let model = ''
+    let streaming = false
+    if (buffered !== undefined) {
+      headers['content-length'] = String(Buffer.byteLength(buffered))
+      delete headers['transfer-encoding']
+      try {
+        const parsed = JSON.parse(buffered)
+        if (typeof parsed.model === 'string') model = parsed.model
+        streaming = parsed.stream === true
+      } catch { /* a body we cannot read is forwarded as-is; the upstream will answer 400 */ }
+    }
+    const upstreamKey = options.upstreamKey?.() ?? ''
+    if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
+    const started = Date.now()
+    let firstByteMs = null
+    let firstByteTimer = null
+    let done = false
+    const clearFirstByte = () => { if (firstByteTimer !== null) { clearTimeout(firstByteTimer); firstByteTimer = null } }
+    const settle = (ok, reason) => {
+      if (done) return
+      done = true
+      clearFirstByte()
+      if (ok) markModelOk(model, firstByteMs)
+      else markModelFail(model, reason)
+    }
+    let upstreamAnswer = null
+    /* A caller that hits Esc (or whose app crashes) must not keep paying for tokens. Closing
+       the client socket tears down the upstream leg as soon as the answer is still in flight. */
+    const hangUp = () => {
+      if (done || res.writableEnded) return
+      done = true
+      clearFirstByte()
+      state.stats.aborted += 1
+      try { out.destroy(new Error('client disconnected')) } catch { /* already gone */ }
+      try { upstreamAnswer?.destroy() } catch { /* already gone */ }
+    }
+    res.on('close', hangUp)
+    const out = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname + url.search, method: req.method, headers }, (up) => {
+      upstreamAnswer = up
+      const code = up.statusCode ?? 502
+      const failed = code >= 400
+      const parkable = code >= 500 || code === 429 || code === 408
+      if (!failed) state.error = ''
+      up.on('data', () => { if (firstByteMs === null) { firstByteMs = Date.now() - started; clearFirstByte() } })
+      if (streaming) {
+        /* Stream straight through, but repair an answer that lives only in reasoning_content. */
+        const fold = createSseFold()
+        res.writeHead(code, up.headers)
+        up.on('data', (chunk) => { const out1 = fold.push(chunk.toString('utf8')); if (out1 !== '' && !res.destroyed) res.write(out1) })
+        up.on('end', () => {
+          const tail = fold.flush()
+          if (tail !== '' && !res.destroyed) res.write(tail)
+          if (!res.destroyed) res.end()
+          settle(!parkable, 'upstream answered ' + code)
+        })
+        return
+      }
+      /* Not streaming: buffer so the answer can be repaired and the length is honest. */
+      const chunks = []
+      up.on('data', (chunk) => chunks.push(chunk))
+      up.on('end', () => {
+        let payload = Buffer.concat(chunks)
+        const outHeaders = { ...up.headers }
+        let reason = ''
+        if (failed) {
+          try { reason = String(JSON.parse(payload.toString('utf8'))?.error?.message ?? '').slice(0, 160) } catch { /* keep empty */ }
+        } else if (model !== '') {
+          const folded = foldChatBody(payload.toString('utf8'))
+          if (folded !== null) { payload = Buffer.from(folded, 'utf8'); delete outHeaders['content-encoding'] }
+        }
+        delete outHeaders['content-length']
+        delete outHeaders['transfer-encoding']
+        if (!res.destroyed) {
+          res.writeHead(code, outHeaders)
+          res.end(payload)
+        }
+        /* A 400 that says the model is gone (logged out channel, lost entitlement, no balance)
+           is as final as a 500, so those park too — while a 400 caused by the caller's own
+           malformed body must not take a healthy model out of service. */
+        const parked = parkable || (failed && /(not found|unavailable|not service info|no usable credential|insufficient_balance|无权调用|余额)/i.test(reason))
+        settle(!parked, reason !== '' ? reason : 'upstream answered ' + code)
+      })
+      up.on('error', (e) => settle(false, String(e?.message ?? e)))
+    })
+    /* Streaming callers notice silence immediately, so bound the wait for the first byte.
+       A non-streaming answer has no intermediate bytes, so only its total is bounded. */
+    if (streaming) {
+      firstByteTimer = setTimeout(() => {
+        if (firstByteMs !== null || res.headersSent) return
+        const seconds = Math.round(FIRST_BYTE_TIMEOUT_MS / 1000)
+        state.error = 'upstream silent for ' + seconds + 's'
+        state.stats.failed += 1
+        settle(false, 'no first byte within ' + seconds + 's')
+        if (!res.headersSent) openaiError(res, 504, 'the channel for ' + (model === '' ? 'this request' : model) + ' did not start answering within ' + seconds + 's', 'upstream_slow')
+        out.destroy(new Error('first byte timeout'))
+      }, FIRST_BYTE_TIMEOUT_MS)
+    }
+    out.setTimeout(streaming ? STREAM_IDLE_TIMEOUT_MS : TOTAL_TIMEOUT_MS, () => {
+      const seconds = Math.round((streaming ? STREAM_IDLE_TIMEOUT_MS : TOTAL_TIMEOUT_MS) / 1000)
+      state.error = 'upstream idle for ' + seconds + 's'
+      state.stats.failed += 1
+      settle(false, 'silent for ' + seconds + 's')
+      if (!res.headersSent) openaiError(res, 504, 'the upstream channel did not answer within ' + seconds + 's', 'upstream_timeout')
+      out.destroy(new Error('upstream idle timeout'))
+    })
+    out.on('error', (e) => {
+      if (done) return
+      const message = String(e?.message ?? e)
+      if (message !== 'first byte timeout' && message !== 'upstream idle timeout') state.error = message
+      settle(false, message)
+      if (!res.headersSent) { state.stats.failed += 1; openaiError(res, 502, message, 'upstream_error') }
+    })
+    if (buffered !== undefined) out.end(buffered)
+    else req.pipe(out)
+  }
+
+  /**
+   * Read the whole request body.
+   *
+   * Needed by the pre-flight check: without it a call that forgets `messages` is forwarded
+   * verbatim to the pool and comes back as a 502 "the channel reported a failure without a
+   * message" from whichever account answered first — which reads like a broken account.
+   */
+  async function readBody(req) {
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    return Buffer.concat(chunks).toString('utf8')
+  }
+
+  /**
+   * /v1/embeddings.
+   *
+   * Every channel in the pool serves chat completions only: the relay answers
+   * "… is not a path this relay forwards" for embeddings, and no catalog entry is an
+   * embedding model. So this handler forwards the request upstream (it will start working the
+   * day a channel exposes vectors) and otherwise returns 501 with the reason. Inventing a
+   * vector here — hashing the text into floats, say — would silently poison every RAG index
+   * built on top of it, which is worse than a clear refusal.
+   */
+  function embeddingsBodyProblem(body) {
+    if (typeof body?.model !== 'string' || body.model.trim() === '') return 'model is required'
+    const input = body.input
+    if (input === undefined) return 'input is required'
+    if (typeof input === 'string') return input.trim() === '' ? 'input must not be empty' : ''
+    if (!Array.isArray(input) || input.length === 0) return 'input must be a string or a non-empty array'
+    const first = input[0]
+    if (typeof first === 'string') {
+      return input.some((v) => typeof v !== 'string') ? 'input must be an array of strings' : ''
+    }
+    if (typeof first === 'number') {
+      return input.some((v) => typeof v !== 'number') ? 'input must be an array of numbers (token array)' : ''
+    }
+    if (Array.isArray(first)) {
+      const bad = input.some((row) => !Array.isArray(row) || row.some((v) => typeof v !== 'number'))
+      return bad ? 'input must be an array of token arrays' : ''
+    }
+    return 'input must be a string, an array of strings, a token array, or an array of token arrays'
+  }
+
+  /* A real vector service can be plugged in without touching the pool: XIOM reads
+     %APPDATA%\XIOM\xiom\embeddings.json ({"base":"http://127.0.0.1:11434/v1","key":""}) and
+     forwards /v1/embeddings there. Without it the request goes to the pool relay, which has no
+     such route — hence the 501 below. */
+  const embeddingsTarget = (() => {
+    const raw = options.embeddingsUpstream
+    const base = typeof raw?.base === 'string' ? raw.base.trim().replace(/\/+$/, '') : ''
+    if (base === '') return null
+    return { base, key: typeof raw?.key === 'string' ? raw.key : '' }
+  })()
+
+  function handleEmbeddings(req, res) {
+    return (async () => {
+      if (req.method !== 'POST') { state.stats.failed += 1; return openaiError(res, 405, 'method not allowed', 'invalid_request_error') }
+      const raw = await readBody(req)
+      let body
+      try { body = JSON.parse(raw === '' ? '{}' : raw) } catch {
+        state.stats.failed += 1
+        return openaiError(res, 400, 'body is not JSON', 'invalid_request_error')
+      }
+      const problem = embeddingsBodyProblem(body)
+      if (problem !== '') { state.stats.failed += 1; return openaiError(res, 400, problem, 'invalid_request_error') }
+      /* dimensions/encoding_format pass through untouched: they mean the same upstream. */
+      const payload = JSON.stringify({ ...body, stream: undefined })
+      const url = new URL((embeddingsTarget?.base ?? upstreamBase) + '/v1/embeddings')
+      const headers = { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }
+      const upstreamKey = embeddingsTarget !== null ? embeddingsTarget.key : (options.upstreamKey?.() ?? '')
+      if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
+      const answer = await new Promise((resolve) => {
+        const out = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
+          const chunks = []
+          up.on('data', (c) => chunks.push(c))
+          up.on('end', () => resolve({ status: up.statusCode ?? 502, text: Buffer.concat(chunks).toString('utf8') }))
+        })
+        out.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => { out.destroy(new Error('upstream idle timeout')) })
+        out.on('error', (e) => resolve({ status: 502, text: JSON.stringify({ error: { message: String(e?.message ?? e) } }) }))
+        out.end(payload)
+      })
+      if (answer.status < 400) {
+        try { return json(res, answer.status, JSON.parse(answer.text)) } catch { return json(res, 502, { error: { message: 'upstream answered non-JSON for embeddings', type: 'upstream_error' } }) }
+      }
+      let detail = answer.text.slice(0, 400)
+      try { detail = JSON.parse(answer.text)?.error?.message ?? detail } catch {}
+      if (embeddingsTarget !== null) {
+        state.stats.failed += 1
+        return openaiError(res, answer.status, '向量上游 ' + embeddingsTarget.base + ' 拒绝了请求：' + detail, 'upstream_error')
+      }
+      if (/not a path this relay forwards|relay_no_route|unsupported/i.test(detail)) {
+        state.stats.failed += 1
+        return openaiError(res, 501, 'XIOM 没有可用的向量接口：账号池里的渠道（trae / codearts / buddy / qodercn / loomy / raccoon / minimax / doubao）只提供对话补全，relay 也不转发 /v1/embeddings。请改用本地向量模型（如 Ollama 的 bge-m3 / nomic-embed-text），或在有向量能力的上游接入后再试。原始上游应答：' + detail, 'not_implemented')
+      }
+      state.stats.failed += 1
+      return openaiError(res, answer.status, detail, 'upstream_error')
+    })().catch((e) => { state.stats.failed += 1; if (!res.headersSent) openaiError(res, 500, String(e?.message ?? e), 'internal_error') })
+  }
+
+  /** Return a human message when an OpenAI chat body cannot possibly succeed. */
+  function chatBodyProblem(body) {
+    const messages = body?.messages
+    if (!Array.isArray(messages) || messages.length === 0) {
+      return 'body.messages must be a non-empty array of { role, content } — every upstream channel needs at least one message'
+    }
+    return ''
+  }
+
+  /**
+   * Make one tool definition readable by every channel adapter.
+   *
+   * xdpoolDualTools — the pool's adapters do not agree on the wire shape. codearts, loomy,
+   * raccoon, qodercn and minimax read `tool.name` (flat, the Responses shape) and answer
+   * 502 "Function name cannot empty" / "Cannot read properties of undefined" when given the
+   * standard OpenAI nested shape; the WorkBuddy and TRAE adapters pass the nested shape
+   * straight upstream. Sending both keys satisfies both, which is measurable: before this
+   * only buddy and trae accepted a tools[] payload, after it all seven channels do.
+   */
+  function dualTool(tool) {
+    if (tool == null || typeof tool !== 'object' || tool.type !== 'function') return tool
+    const nested = tool.function != null && typeof tool.function === 'object' ? tool.function : null
+    const name = nested?.name ?? tool.name
+    if (typeof name !== 'string' || name === '') return tool
+    const description = nested?.description ?? tool.description ?? ''
+    const parameters = nested?.parameters ?? tool.parameters ?? { type: 'object', properties: {} }
+    return { type: 'function', name, description, parameters, function: { name, description, parameters } }
+  }
+
+  /**
+   * Merge one streamed fragment into an accumulating string.
+   *
+   * xdpoolToolNameFrames — the channel adapters do not agree on delta framing: the TRAE adapter
+   * repeats the whole tool name in every tool_call frame (name, arguments, then the rest), so a
+   * naive += produces "read_fileread_fileread_file" and every follow-up round then asks for a tool
+   * that does not exist. A chunk that equals or extends what we already hold is therefore read as
+   * a cumulative value; anything else is a genuine fragment.
+   */
+  function mergeFragment(accumulated, chunk) {
+    if (typeof chunk !== 'string' || chunk === '') return accumulated
+    if (chunk === accumulated) return accumulated
+    if (accumulated !== '' && chunk.length > accumulated.length && chunk.startsWith(accumulated)) return chunk
+    return accumulated + chunk
+  }
+
+  /** A copy of the chat body whose tools[] carry both shapes; the input when there is nothing to do. */
+  function dualTools(body) {
+    if (!Array.isArray(body?.tools) || body.tools.length === 0) return body
+    return { ...body, tools: body.tools.map(dualTool) }
+  }
+
+  /**
+   * chat/completions (one shot) against the pool relay.
+   *
+   * The relay answers in SSE even when the caller did not ask to stream — the shim always
+   * streams from upstream. So this folds an SSE body into one completion instead of assuming
+   * JSON, which is what made the first non-streaming /v1/responses attempt answer 500.
+   */
+  function chatOnce(body, clientRes) {
+    return new Promise((resolve, reject) => {
+      /* Same contract as proxy(): if the caller hangs up, stop the upstream generation. */
+      let request = null
+      let hungUp = false
+      const hangUp = () => {
+        if (hungUp) return
+        hungUp = true
+        state.stats.aborted += 1
+        try { request?.destroy(new Error('client disconnected')) } catch { /* already gone */ }
+      }
+      if (clientRes) clientRes.on('close', hangUp)
+      /* Success here is as healthy as a proxied success: clear the stale error and feed the
+         health table, so /v1/responses and /v1/messages also take models out of service. */
+      const startedAt = Date.now()
+      const onceModel = typeof body?.model === 'string' ? body.model : ''
+      const finish = (ok, value) => {
+        if (clientRes) clientRes.off('close', hangUp)
+        if (ok) {
+          state.error = ''
+          markModelOk(onceModel, Date.now() - startedAt)
+          resolve(value)
+          return
+        }
+        markModelFail(onceModel, String(value?.message ?? value))
+        reject(value)
+      }
+      const url = new URL(upstreamBase + '/v1/chat/completions')
+      const payload = Buffer.from(JSON.stringify(body))
+      const headers = { 'content-type': 'application/json', 'content-length': payload.length, accept: 'text/event-stream, application/json' }
+      const upstreamKey = options.upstreamKey?.() ?? ''
+      if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
+      const req = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
+        const chunks = []
+        up.on('data', (c) => chunks.push(c))
+        up.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8')
+          if ((up.statusCode ?? 500) >= 400) {
+            const failure = new Error(upstreamErrorText(text))
+            failure.upstreamStatus = up.statusCode ?? 500
+            return finish(false, failure)
+          }
+          const trimmed = text.trimStart()
+          if (!trimmed.startsWith('data:')) {
+            try { return finish(true, JSON.parse(text)) } catch (e) { return finish(false, e) }
+          }
+          const message = { role: 'assistant', content: '' }
+          let usage
+          let reasoning = ''
+          for (const rawLine of trimmed.split('\n')) {
+            const line = rawLine.trim()
+            if (!line.startsWith('data:')) continue
+            const data = line.slice(5).trim()
+            if (data === '[DONE]') break
+            let event
+            try { event = JSON.parse(data) } catch { continue }
+            if (event.usage) usage = event.usage
+            const delta = event.choices?.[0]?.delta
+            if (delta === undefined) continue
+            if (typeof delta.content === 'string') message.content += delta.content
+            if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content
+            if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
+              message.tool_calls ??= []
+              for (const call of delta.tool_calls) {
+                const index = call.index ?? 0
+                message.tool_calls[index] ??= { id: call.id ?? '', type: 'function', function: { name: '', arguments: '' } }
+                if (call.id) message.tool_calls[index].id = call.id
+                if (call.function?.name) message.tool_calls[index].function.name = mergeFragment(message.tool_calls[index].function.name, call.function.name)
+                if (call.function?.arguments) message.tool_calls[index].function.arguments = mergeFragment(message.tool_calls[index].function.arguments, call.function.arguments)
+              }
+            }
+          }
+          if (message.content === '') delete message.content
+          /* Upstream relays emit tool_calls: [] on every frame; never leak an empty array. */
+          if (Array.isArray(message.tool_calls)) {
+            message.tool_calls = message.tool_calls.filter((call) => call !== undefined && (call.function?.name !== '' || call.function?.arguments !== ''))
+            if (message.tool_calls.length === 0) delete message.tool_calls
+          }
+          /* Reasoning-only channels keep the whole answer in reasoning_content. */
+          if (reasoning !== '') message.reasoning_content = reasoning
+          finish(true, { choices: [{ index: 0, message, finish_reason: 'stop' }], usage })
+        })
+      })
+      request = req
+      req.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => { req.destroy(new Error('upstream idle for ' + Math.round(UPSTREAM_IDLE_TIMEOUT_MS / 1000) + 's')) })
+      req.on('error', (error) => {
+        const message = String(error?.message ?? error)
+        if (message !== '' && error?.code !== undefined) state.error = message
+        finish(false, error)
+      })
+      req.end(payload)
+    })
+  }
+  /** Open a streaming chat/completions call and hand back parsed SSE deltas. */
+  function chatStream(body, onEvent, onDone, onError, clientRes) {
+    const url = new URL(upstreamBase + '/v1/chat/completions')
+    const payload = Buffer.from(JSON.stringify({ ...body, stream: true }))
+    const headers = { 'content-type': 'application/json', 'content-length': payload.length, accept: 'text/event-stream' }
+    const upstreamKey = options.upstreamKey?.() ?? ''
+    if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
+    let upstreamAnswer = null
+    if (clientRes) {
+      clientRes.on('close', () => {
+        if (clientRes.writableEnded) return
+        state.stats.aborted += 1
+        try { req.destroy(new Error('client disconnected')) } catch { /* already gone */ }
+        try { upstreamAnswer?.destroy() } catch { /* already gone */ }
+      })
+    }
+    const req = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
+      upstreamAnswer = up
+      if ((up.statusCode ?? 500) >= 400) {
+        const chunks = []
+        up.on('data', (c) => chunks.push(c))
+        up.on('end', () => onError(new Error(Buffer.concat(chunks).toString('utf8').slice(0, 400))))
+        return
+      }
+      let buffer = ''
+      up.setEncoding('utf8')
+      up.on('data', (chunk) => {
+        buffer += chunk
+        let index
+        while ((index = buffer.indexOf('\n')) >= 0) {
+          const line = buffer.slice(0, index).trim()
+          buffer = buffer.slice(index + 1)
+          if (!line.startsWith('data:')) continue
+          const data = line.slice(5).trim()
+          if (data === '[DONE]') { onDone(); return }
+          try { onEvent(JSON.parse(data)) } catch { /* keep-alive or partial frame */ }
+        }
+      })
+      up.on('end', () => onDone())
+    })
+    req.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => { req.destroy(new Error('upstream idle for ' + Math.round(UPSTREAM_IDLE_TIMEOUT_MS / 1000) + 's')) })
+    req.on('error', onError)
+    req.end(payload)
+  }
+
+  // ---- Responses ⇄ chat conversions -------------------------------------------------
+
+  function contentToChat(content) {
+    if (typeof content === 'string') return content
+    if (!Array.isArray(content)) return ''
+    return content.map((part) => {
+      if (typeof part === 'string') return { type: 'text', text: part }
+      if (part?.type === 'input_image' || part?.type === 'image_url') {
+        const url = part.image_url?.url ?? part.image_url ?? part.url
+        return url ? { type: 'image_url', image_url: { url } } : undefined
+      }
+      const text = part?.text ?? part?.content
+      return typeof text === 'string' ? { type: 'text', text } : undefined
+    }).filter(Boolean)
+  }
+
+  function toolsToChat(tools) {
+    if (!Array.isArray(tools)) return undefined
+    const out = tools.filter((t) => t?.type === 'function' && typeof t.name === 'string').map((t) => ({
+      type: 'function',
+      function: { name: t.name, description: t.description ?? '', parameters: t.parameters ?? { type: 'object', properties: {} } },
+    }))
+    return out.length === 0 ? undefined : out
+  }
+
+  function requestToChat(body) {
+    const messages = []
+    if (typeof body.instructions === 'string' && body.instructions !== '') messages.push({ role: 'system', content: body.instructions })
+    const input = body.input
+    if (typeof input === 'string') messages.push({ role: 'user', content: input })
+    else if (Array.isArray(input)) {
+      for (const item of input) {
+        if (typeof item === 'string') { messages.push({ role: 'user', content: item }); continue }
+        const role = item?.role ?? (item?.type === 'message' ? 'user' : undefined)
+        if (role === undefined) {
+          if (item?.type === 'function_call_output') messages.push({ role: 'tool', tool_call_id: item.call_id, content: String(item.output ?? '') })
+          if (item?.type === 'function_call') {
+            // A follow-up round: replay the assistant's earlier tool call so the model sees its own
+            // request next to the tool result.
+            const call = { id: item.call_id ?? item.id ?? ('call_' + randomUUID().replace(/-/g, '').slice(0, 24)), type: 'function', function: { name: item.name ?? '', arguments: typeof item.arguments === 'string' ? item.arguments : JSON.stringify(item.arguments ?? {}) } }
+            const previous = messages[messages.length - 1]
+            if (previous?.role === 'assistant' && Array.isArray(previous.tool_calls)) previous.tool_calls.push(call)
+            else messages.push({ role: 'assistant', content: '', tool_calls: [call] })
+          }
+          continue
+        }
+        messages.push({ role, content: contentToChat(item.content) })
+      }
+    }
+    const chat = { model: body.model, messages }
+    if (typeof body.max_output_tokens === 'number') chat.max_tokens = body.max_output_tokens
+    if (typeof body.temperature === 'number') chat.temperature = body.temperature
+    if (typeof body.top_p === 'number') chat.top_p = body.top_p
+    const tools = toolsToChat(body.tools)
+    /* xdpoolDualTools: same rewrite for the Responses wire. */
+    if (tools !== undefined) chat.tools = tools.map(dualTool)
+    if (typeof body.tool_choice === 'string') chat.tool_choice = body.tool_choice
+    else if (body.tool_choice?.type === 'function' && typeof body.tool_choice.name === 'string') {
+      chat.tool_choice = { type: 'function', function: { name: body.tool_choice.name } }
+    }
+    if (body.parallel_tool_calls === false) chat.parallel_tool_calls = false
+    if (typeof body.user === 'string') chat.user = body.user
+    return chat
+  }
+
+  function usageToResponses(usage) {
+    if (usage == null) return undefined
+    const input = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0)
+    const output = Number(usage.completion_tokens ?? usage.output_tokens ?? 0)
+    return { input_tokens: input, output_tokens: output, total_tokens: Number(usage.total_tokens ?? input + output),
+      input_tokens_details: { cached_tokens: Number(usage.prompt_tokens_details?.cached_tokens ?? 0) },
+      output_tokens_details: { reasoning_tokens: Number(usage.completion_tokens_details?.reasoning_tokens ?? 0) } }
+  }
+
+  function completedResponse(completion, body, id) {
+    const choice = completion?.choices?.[0]
+    const message = choice?.message ?? {}
+    const output = []
+    let text = typeof message.content === 'string' ? message.content : Array.isArray(message.content) ? message.content.map((p) => p?.text ?? '').join('') : ''
+    const hasCalls = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
+    /* Reasoning-only channels leave content empty but put the answer in reasoning_content. */
+    if (text === '' && !hasCalls && typeof message.reasoning_content === 'string') text = message.reasoning_content
+    if (text !== '' || !hasCalls) {
+      output.push({ id: 'msg_' + id.slice(5), type: 'message', role: 'assistant', status: 'completed',
+        content: [{ type: 'output_text', text, annotations: [] }] })
+    }
+    for (const call of message.tool_calls ?? []) {
+      output.push({ id: 'fc_' + randomUUID().replace(/-/g, '').slice(0, 24), type: 'function_call', status: 'completed',
+        call_id: call.id ?? ('call_' + randomUUID().replace(/-/g, '').slice(0, 24)),
+        name: call.function?.name ?? '', arguments: call.function?.arguments ?? '' })
+    }
+    return { id, object: 'response', created_at: Math.floor(Date.now() / 1000), status: 'completed', model: body.model,
+      output, output_text: text, parallel_tool_calls: body.parallel_tool_calls !== false,
+      tool_choice: body.tool_choice ?? 'auto', tools: body.tools ?? [],
+      usage: usageToResponses(completion?.usage) }
+  }
+
+  async function handleResponses(req, res, body) {
+    const input = body?.input ?? body?.messages
+    if (input === undefined || input === null || (Array.isArray(input) && input.length === 0) || (typeof input === 'string' && input.trim() === '')) {
+      state.stats.failed += 1
+      return openaiError(res, 400, 'body.input is required — send a string or an array of input items', 'invalid_request_error')
+    }
+    const previousId = typeof body.previous_response_id === 'string' ? body.previous_response_id.trim() : ''
+    let priorItems = []
+    if (previousId !== '') {
+      const known = storeGet(previousId)
+      if (known === null) {
+        state.stats.failed += 1
+        return openaiError(res, 400, 'previous_response_id ' + previousId + ' is unknown on this router (the store lives in memory and is cleared when XIOM restarts)', 'invalid_request_error')
+      }
+      priorItems = known.items
+    }
+    const items = [...priorItems, ...inputItemsOf(input)]
+    /* xdpoolResponseChain: the stored chain is replayed as ordinary chat history. */
+    const chat = requestToChat({ ...body, input: items })
+    const id = 'resp_' + randomUUID().replace(/-/g, '').slice(0, 32)
+    if (body.stream !== true) {
+      const completion = await chatOnce(chat, res)
+      const result = completedResponse(completion, body, id)
+      result.store = body.store !== false
+      result.previous_response_id = previousId === '' ? null : previousId
+      storeRemember(body, items, result)
+      return json(res, 200, result)
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive' })
+    let sequence = 0
+    const send = (type, payload) => {
+      if (res.destroyed || res.writableEnded) return
+      res.write('event: ' + type + '\n' + 'data: ' + JSON.stringify({ type, sequence_number: sequence++, ...payload }) + '\n\n')
+    }
+    const shell = { id, object: 'response', created_at: Math.floor(Date.now() / 1000), model: body.model, output: [], status: 'in_progress',
+      store: body.store !== false, previous_response_id: previousId === '' ? null : previousId }
+    send('response.created', { response: shell })
+    send('response.in_progress', { response: shell })
+
+    let outputIndex = 0
+    let usage
+    let text = ''
+    let reasoning = ''
+    let messageItem = null
+    const calls = new Map()
+    const collected = []
+
+    const openMessage = () => {
+      if (messageItem !== null) return messageItem
+      messageItem = { id: 'msg_' + randomUUID().replace(/-/g, '').slice(0, 24), outputIndex: outputIndex++ }
+      send('response.output_item.added', { output_index: messageItem.outputIndex, item: { id: messageItem.id, type: 'message', role: 'assistant', status: 'in_progress', content: [] } })
+      send('response.content_part.added', { item_id: messageItem.id, output_index: messageItem.outputIndex, content_index: 0, part: { type: 'output_text', text: '', annotations: [] } })
+      return messageItem
+    }
+    const closeMessage = () => {
+      const target = openMessage()
+      send('response.output_text.done', { item_id: target.id, output_index: target.outputIndex, content_index: 0, text })
+      send('response.content_part.done', { item_id: target.id, output_index: target.outputIndex, content_index: 0, part: { type: 'output_text', text, annotations: [] } })
+      const item = { id: target.id, type: 'message', role: 'assistant', status: 'completed', content: [{ type: 'output_text', text, annotations: [] }] }
+      send('response.output_item.done', { output_index: target.outputIndex, item })
+      collected.push({ index: target.outputIndex, item })
+    }
+    const openCall = (index) => {
+      const known = calls.get(index)
+      if (known !== undefined) return known
+      const created = { id: 'fc_' + randomUUID().replace(/-/g, '').slice(0, 24), callId: '', name: '', arguments: '', outputIndex: outputIndex++, started: false }
+      calls.set(index, created)
+      return created
+    }
+    const startCall = (call) => {
+      if (call.started) return
+      call.started = true
+      send('response.output_item.added', { output_index: call.outputIndex, item: { id: call.id, type: 'function_call', status: 'in_progress', call_id: call.callId, name: call.name, arguments: '' } })
+    }
+
+    await new Promise((resolve) => {
+      chatStream(chat, (event) => {
+        if (event?.usage) usage = event.usage
+        const delta = event?.choices?.[0]?.delta
+        if (delta === undefined) return
+        if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content
+        const piece = typeof delta.content === 'string' ? delta.content : ''
+        if (piece !== '') {
+          const target = openMessage()
+          text += piece
+          send('response.output_text.delta', { item_id: target.id, output_index: target.outputIndex, content_index: 0, delta: piece })
+        }
+        if (Array.isArray(delta.tool_calls)) {
+          for (const incoming of delta.tool_calls) {
+            const call = openCall(incoming?.index ?? 0)
+            if (typeof incoming?.id === 'string' && incoming.id !== '') call.callId = incoming.id
+            if (typeof incoming?.function?.name === 'string' && incoming.function.name !== '') call.name = mergeFragment(call.name, incoming.function.name)
+            startCall(call)
+            const chunk = incoming?.function?.arguments
+            if (typeof chunk === 'string' && chunk !== '') {
+              const merged = mergeFragment(call.arguments, chunk)
+              const fresh = merged.slice(call.arguments.length)
+              call.arguments = merged
+              if (fresh !== '') send('response.function_call_arguments.delta', { item_id: call.id, output_index: call.outputIndex, delta: fresh })
+            }
+          }
+        }
+      }, () => {
+        // A response must always carry at least one output item, even when the model spent its
+        // whole budget on reasoning and never produced text or a tool call.
+        if (messageItem !== null) closeMessage()
+        else if (calls.size === 0) {
+          /* Same fallback as the block above: a reasoning-only answer is still an answer. */
+          if (reasoning !== '') {
+            const target = openMessage()
+            text = reasoning
+            send('response.output_text.delta', { item_id: target.id, output_index: target.outputIndex, content_index: 0, delta: reasoning })
+          }
+          closeMessage()
+        }
+        for (const call of calls.values()) {
+          send('response.function_call_arguments.done', { item_id: call.id, output_index: call.outputIndex, arguments: call.arguments })
+          const item = { id: call.id, type: 'function_call', status: 'completed',
+            call_id: call.callId === '' ? 'call_' + randomUUID().replace(/-/g, '').slice(0, 24) : call.callId,
+            name: call.name, arguments: call.arguments }
+          send('response.output_item.done', { output_index: call.outputIndex, item })
+          collected.push({ index: call.outputIndex, item })
+        }
+        const output = collected.sort((left, right) => left.index - right.index).map((entry) => entry.item)
+        const completed = { ...shell, status: 'completed', output, output_text: text, usage: usageToResponses(usage) }
+        send('response.completed', { response: completed })
+        storeRemember(body, items, completed)
+        res.end()
+        resolve()
+      }, (error) => {
+        send('response.failed', { response: { ...shell, status: 'failed', error: { code: 'upstream_error', message: String(error?.message ?? error) } } })
+        res.end()
+        resolve()
+      }, res)
+    })
+  }
+
+  // ---- Anthropic Messages ⇄ chat conversions ----------------------------------------
+
+  /*
+   * Anthropic's wire differs from OpenAI's in four places that matter here: system is a
+   * top-level field, content is always a block array, tools carry input_schema instead of
+   * parameters, and tool results travel as user-side blocks rather than tool messages. Claude
+   * Code and Cline speak exactly this, so XIOM translates instead of making users install a
+   * proxy shim (claude-code-router / LiteLLM) in between.
+   */
+
+  function anthropicResultText(content) {
+    if (typeof content === 'string') return content
+    if (!Array.isArray(content)) return String(content ?? '')
+    return content.map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '')).join('\n')
+  }
+
+  function anthropicImage(block) {
+    const source = block?.source
+    if (source == null || typeof source !== 'object') return undefined
+    if (source.type === 'base64' && typeof source.data === 'string') {
+      const media = typeof source.media_type === 'string' ? source.media_type : 'image/png'
+      return { type: 'image_url', image_url: { url: 'data:' + media + ';base64,' + source.data } }
+    }
+    if (source.type === 'url' && typeof source.url === 'string') return { type: 'image_url', image_url: { url: source.url } }
+    return undefined
+  }
+
+  function anthropicToolsToChat(tools) {
+    if (!Array.isArray(tools)) return undefined
+    const out = tools.filter((tool) => typeof tool?.name === 'string' && tool.name !== '').map((tool) => dualTool({
+      type: 'function',
+      name: tool.name,
+      description: typeof tool.description === 'string' ? tool.description : '',
+      parameters: tool.input_schema != null && typeof tool.input_schema === 'object' ? tool.input_schema : { type: 'object', properties: {} },
+    }))
+    return out.length === 0 ? undefined : out
+  }
+
+  function anthropicToolChoice(choice) {
+    if (choice == null) return undefined
+    if (typeof choice === 'string') return choice
+    if (choice.type === 'auto') return 'auto'
+    if (choice.type === 'any') return 'required'
+    if (choice.type === 'none') return 'none'
+    if (choice.type === 'tool' && typeof choice.name === 'string') return { type: 'function', function: { name: choice.name } }
+    return undefined
+  }
+
+  function requestFromAnthropic(body) {
+    const messages = []
+    const system = typeof body.system === 'string'
+      ? body.system
+      : Array.isArray(body.system)
+        ? body.system.map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '')).filter((text) => text !== '').join('\n\n')
+        : ''
+    if (system !== '') messages.push({ role: 'system', content: system })
+    for (const message of Array.isArray(body.messages) ? body.messages : []) {
+      const role = message?.role === 'assistant' ? 'assistant' : 'user'
+      const content = message?.content
+      if (typeof content === 'string') { messages.push({ role, content }); continue }
+      if (!Array.isArray(content)) continue
+      const parts = []
+      const calls = []
+      const results = []
+      for (const block of content) {
+        if (typeof block === 'string') { parts.push({ type: 'text', text: block }); continue }
+        if (block?.type === 'text' && typeof block.text === 'string') { parts.push({ type: 'text', text: block.text }); continue }
+        if (block?.type === 'image') { const image = anthropicImage(block); if (image !== undefined) parts.push(image); continue }
+        if (block?.type === 'tool_use') {
+          calls.push({ id: block.id != null ? String(block.id) : 'call_' + randomUUID().replace(/-/g, '').slice(0, 24), type: 'function',
+            function: { name: typeof block.name === 'string' ? block.name : '', arguments: typeof block.input === 'string' ? block.input : JSON.stringify(block.input ?? {}) } })
+          continue
+        }
+        if (block?.type === 'tool_result') { results.push({ role: 'tool', tool_call_id: block.tool_use_id != null ? String(block.tool_use_id) : '', content: anthropicResultText(block.content) }); continue }
+        /* thinking / redacted_thinking / document: nothing the chat wire can carry. */
+      }
+      if (role === 'assistant') {
+        const text = parts.filter((part) => part.type === 'text').map((part) => part.text).join('')
+        if (text === '' && calls.length === 0) continue
+        const composed = { role: 'assistant', content: text }
+        if (calls.length > 0) composed.tool_calls = calls
+        messages.push(composed)
+        continue
+      }
+      /* A user turn mixes tool results with fresh words; chat wants the results first, and the
+         model must see them in that order. */
+      for (const result of results) messages.push(result)
+      if (parts.length > 0) messages.push({ role: 'user', content: parts })
+    }
+    const chat = { model: body.model, messages }
+    if (typeof body.max_tokens === 'number') chat.max_tokens = body.max_tokens
+    if (typeof body.temperature === 'number') chat.temperature = body.temperature
+    if (typeof body.top_p === 'number') chat.top_p = body.top_p
+    /* top_k has no chat/completions equivalent; dropping it is the only lossless-ish option. */
+    if (Array.isArray(body.stop_sequences) && body.stop_sequences.length > 0) chat.stop = body.stop_sequences
+    if (typeof body.metadata?.user_id === 'string') chat.user = body.metadata.user_id
+    const tools = anthropicToolsToChat(body.tools)
+    if (tools !== undefined) chat.tools = tools
+    const choice = anthropicToolChoice(body.tool_choice)
+    if (choice !== undefined) chat.tool_choice = choice
+    if (body.disable_parallel_tool_use === true) chat.parallel_tool_calls = false
+    return chat
+  }
+
+  function anthropicStopReason(finish, sawTool) {
+    if (sawTool === true) return 'tool_use'
+    if (finish === 'length') return 'max_tokens'
+    if (finish === 'stop_sequence') return 'stop_sequence'
+    return 'end_turn'
+  }
+
+  function anthropicCallId(id) {
+    const text = typeof id === 'string' ? id : ''
+    return text.startsWith('toolu_') ? text : 'toolu_' + (text !== '' ? text.replace(/[^A-Za-z0-9]/g, '').slice(0, 24) : randomUUID().replace(/-/g, '').slice(0, 24))
+  }
+
+  function anthropicArguments(raw) {
+    if (raw == null || raw === '') return {}
+    if (typeof raw === 'object') return raw
+    try { const parsed = JSON.parse(String(raw)); return parsed != null && typeof parsed === 'object' ? parsed : {} } catch { return {} }
+  }
+
+  function responseFromChat(completion, body, id) {
+    const choice = completion?.choices?.[0]
+    const message = choice?.message ?? {}
+    let text = typeof message.content === 'string'
+      ? message.content
+      : Array.isArray(message.content) ? message.content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('') : ''
+    const calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
+    /* Reasoning-only channels leave content empty; hand the reasoning back rather than "". */
+    if (text === '' && calls.length === 0 && typeof message.reasoning_content === 'string') text = message.reasoning_content
+    const content = []
+    if (text !== '') content.push({ type: 'text', text })
+    for (const call of calls) {
+      content.push({ type: 'tool_use', id: anthropicCallId(call?.id), name: typeof call?.function?.name === 'string' ? call.function.name : '', input: anthropicArguments(call?.function?.arguments) })
+    }
+    /* Anthropic always returns at least one block; an empty answer becomes empty text. */
+    if (content.length === 0) content.push({ type: 'text', text: '' })
+    return {
+      id, type: 'message', role: 'assistant', model: body.model, content,
+      stop_reason: anthropicStopReason(choice?.finish_reason, calls.length > 0),
+      stop_sequence: null,
+      usage: {
+        input_tokens: Number(completion?.usage?.prompt_tokens ?? completion?.usage?.input_tokens ?? 0),
+        output_tokens: Number(completion?.usage?.completion_tokens ?? completion?.usage?.output_tokens ?? 0),
+      },
+    }
+  }
+
+  /*
+   * Streaming. Anthropic's SSE is event-typed and index-based: every content block is opened,
+   * streamed with deltas and closed by index, then one message_delta carries stop_reason and
+   * usage. Clients (and the official SDKs) refuse a stream that skips the close or the stop.
+   */
+  function streamFromChat(res, chat, body, id) {
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive' })
+    const send = (event, payload) => { try { res.write('event: ' + event + '\ndata: ' + JSON.stringify({ type: event, ...payload }) + '\n\n') } catch { /* client gone */ } }
+    /* A silent slow channel otherwise looks like a dropped connection mid-tool-call. */
+    const beat = setInterval(() => send('ping', {}), 15000)
+    let nextIndex = 0
+    let emitted = 0
+    let textBlock = null
+    const toolBlocks = new Map()
+    let sawTool = false
+    let finishReason
+    let usage = null
+    let reasoning = ''
+    const closeText = () => { if (textBlock !== null) { send('content_block_stop', { index: textBlock.index }); textBlock = null } }
+    const openText = () => {
+      if (textBlock !== null) return textBlock
+      closeText()
+      textBlock = { index: nextIndex++ }
+      emitted += 1
+      send('content_block_start', { index: textBlock.index, content_block: { type: 'text', text: '' } })
+      return textBlock
+    }
+    send('message_start', { message: { id, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })
+    const settle = (error) => {
+      clearInterval(beat)
+      if (error !== undefined) {
+        send('error', { error: { type: 'api_error', message: String(error?.message ?? error) } })
+        res.end()
+        return
+      }
+      closeText()
+      /* A model can burn its whole budget on reasoning and never emit text; Anthropic clients still
+         expect a well-formed message, so give them one empty text block rather than none. */
+      if (emitted === 0) {
+        /* Reasoning-only channels stream nothing but reasoning_content; return it as text
+           instead of handing the client an empty assistant turn. */
+        const index = nextIndex++
+        send('content_block_start', { index, content_block: { type: 'text', text: '' } })
+        if (reasoning !== '') send('content_block_delta', { index, delta: { type: 'text_delta', text: reasoning } })
+        send('content_block_stop', { index })
+      }
+      const open = [...toolBlocks.values()].filter((state) => state.started).sort((left, right) => left.index - right.index)
+      for (const state of open) send('content_block_stop', { index: state.index })
+      send('message_delta', {
+        delta: { stop_reason: anthropicStopReason(finishReason, sawTool), stop_sequence: null },
+        usage: {
+          input_tokens: Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0),
+          output_tokens: Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0),
+        },
+      })
+      send('message_stop', {})
+      res.end()
+    }
+    chatStream(chat, (event) => {
+      if (event?.usage) usage = event.usage
+      const choice = event?.choices?.[0]
+      if (choice?.finish_reason != null) finishReason = choice.finish_reason
+      const delta = choice?.delta
+      if (delta === undefined) return
+      const piece = typeof delta.content === 'string' ? delta.content : ''
+      if (piece !== '') {
+        const target = openText()
+        send('content_block_delta', { index: target.index, delta: { type: 'text_delta', text: piece } })
+      }
+      if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content
+      if (Array.isArray(delta.tool_calls)) {
+        for (const incoming of delta.tool_calls) {
+          const slot = incoming?.index ?? 0
+          let state = toolBlocks.get(slot)
+          if (state === undefined) { state = { index: -1, id: anthropicCallId(incoming?.id), name: '', arguments: '', started: false }; toolBlocks.set(slot, state) }
+          if (incoming?.id != null && incoming.id !== '' && state.started === false) state.id = anthropicCallId(incoming.id)
+          if (typeof incoming?.function?.name === 'string' && incoming.function.name !== '') state.name = mergeFragment(state.name, incoming.function.name)
+          /* content_block_start must carry the name, so the block opens on the first named chunk. */
+          if (state.started === false && state.name !== '') {
+            closeText()
+            state.started = true
+            sawTool = true
+            state.index = nextIndex++
+            emitted += 1
+            send('content_block_start', { index: state.index, content_block: { type: 'tool_use', id: state.id, name: state.name, input: {} } })
+          }
+          const chunk = incoming?.function?.arguments
+          if (typeof chunk === 'string' && chunk !== '') {
+            const merged = mergeFragment(state.arguments, chunk)
+            const fresh = merged.slice(state.arguments.length)
+            state.arguments = merged
+            if (state.started === true && fresh !== '') send('content_block_delta', { index: state.index, delta: { type: 'input_json_delta', partial_json: fresh } })
+          }
+        }
+      }
+    }, () => settle(), (error) => settle(error), res)
+  }
+
+  async function handleMessages(res, body) {
+    if (!Array.isArray(body?.messages) || body.messages.length === 0) {
+      state.stats.failed += 1
+      return anthropicError(res, 400, 'body.messages must be a non-empty array of { role, content }')
+    }
+    if (typeof body.model !== 'string' || body.model === '') {
+      state.stats.failed += 1
+      return anthropicError(res, 400, 'body.model is required')
+    }
+    const chat = requestFromAnthropic(body)
+    const id = 'msg_' + randomUUID().replace(/-/g, '').slice(0, 24)
+    if (body.stream !== true) {
+      let completion
+      try { completion = await chatOnce(chat, res) } catch (error) {
+        state.stats.failed += 1
+        state.error = String(error?.message ?? error)
+        return anthropicError(res, 502, state.error, 'api_error')
+      }
+      return json(res, 200, responseFromChat(completion, body, id))
+    }
+    streamFromChat(res, chat, body, id)
+    return undefined
+  }
+
+  /* count_tokens is advisory in the SDKs, but returning an estimate beats a 404. */
+  function estimateTokens(body) {
+    const text = JSON.stringify({ system: body?.system ?? '', messages: body?.messages ?? [], tools: body?.tools ?? [] })
+    return Math.max(1, Math.ceil(text.length / 4))
+  }
+  /**
+   * /v1/models, annotated with what this gateway has actually observed.
+   *
+   * The pool lists every model every channel knows about — including models whose channel is
+   * logged out and models the account lost access to — so the raw list is a poor menu. Each
+   * entry gains a xiom block (ok / failing / cooling / unknown) and ?healthy=1 drops the ones
+   * that are parked, which is what a client that wants to run unattended should ask for.
+   */
+  async function handleModels(req, res) {
+    if (req.method !== 'GET') return openaiError(res, 405, 'method not allowed', 'invalid_request_error')
+    const asked = new URL(req.url ?? '/v1/models', 'http://127.0.0.1')
+    const healthyOnly = ['1', 'true', 'yes'].includes(String(asked.searchParams.get('healthy') ?? '').toLowerCase())
+    const target = new URL(upstreamBase)
+    const headers = { host: target.host, accept: 'application/json' }
+    const upstreamKey = options.upstreamKey?.() ?? ''
+    if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
+    const answer = await new Promise((resolve) => {
+      const call = httpRequest({ hostname: target.hostname, port: target.port, path: '/v1/models', method: 'GET', headers }, (up) => {
+        const chunks = []
+        up.on('data', (c) => chunks.push(c))
+        up.on('end', () => resolve({ code: up.statusCode ?? 502, payload: Buffer.concat(chunks) }))
+        up.on('error', (e) => resolve({ code: 502, payload: Buffer.from(JSON.stringify({ error: { message: String(e?.message ?? e) } })) }))
+      })
+      call.on('error', (e) => resolve({ code: 502, payload: Buffer.from(JSON.stringify({ error: { message: String(e?.message ?? e) } })) }))
+      call.setTimeout(TOTAL_TIMEOUT_MS, () => call.destroy(new Error('upstream idle timeout')))
+      call.end()
+    })
+    if (answer.code >= 400) {
+      state.stats.failed += 1
+      res.writeHead(answer.code, { 'content-type': 'application/json' })
+      return res.end(answer.payload)
+    }
+    let parsed = null
+    try { parsed = JSON.parse(answer.payload.toString('utf8')) } catch {
+      res.writeHead(answer.code, { 'content-type': 'application/json' })
+      return res.end(answer.payload)
+    }
+    const list = Array.isArray(parsed?.data) ? parsed.data : []
+    const annotated = list.map((entry) => {
+      const id = typeof entry?.id === 'string' ? entry.id : ''
+      const h = id === '' ? undefined : modelHealth.get(id)
+      const left = coolingLeft(id)
+      const state = left > 0 ? 'cooling' : (h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok'))
+      return { ...entry, xiom: { state, coolingForMs: left, lastTtfbMs: h?.ttfb ?? null, failures: h?.fails ?? 0 } }
+    })
+    const data = healthyOnly ? annotated.filter((e) => e.xiom.state !== 'cooling' && e.xiom.state !== 'failing') : annotated
+    return json(res, 200, { ...parsed, data, xiom: {
+      total: annotated.length,
+      shown: data.length,
+      cooling: annotated.filter((e) => e.xiom.state === 'cooling').length,
+      failing: annotated.filter((e) => e.xiom.state === 'failing').length,
+      filter: healthyOnly ? 'healthy' : 'all',
+    } })
+  }
+  const handler = async (req, res) => {
+    state.stats.requests += 1
+    const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
+    /* The caller can disappear at any moment (Esc in a client, app killed); a write to the
+       closed socket must not turn into an uncaught exception. */
+    res.on('error', () => {})
+    if (applyCors(req, res)) return
+    if (path === '/health') return json(res, 200, { ok: true, models: '/v1/models', responses: '/v1/responses', messages: '/v1/messages', store: '/v1/responses/{id}', embeddings: '/v1/embeddings', modelHealth: '/v1/models?healthy=1', timeouts: { firstByteMs: FIRST_BYTE_TIMEOUT_MS, streamIdleMs: STREAM_IDLE_TIMEOUT_MS, totalMs: TOTAL_TIMEOUT_MS },
+      listen: { host: state.host, port: state.port }, lan: state.host === '0.0.0.0' ? (options.lanAddresses?.() ?? []) : [], limits: { keys: keyring().filter((k) => k?.enabled !== false).length + (state.key === '' ? 0 : 1), maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } })
+    if (!state.enabled) { state.stats.failed += 1; return openaiError(res, 503, 'the XIOM gateway is switched off', 'service_unavailable') }
+    const identity = identify(req)
+    if (identity === null) { state.stats.failed += 1; return openaiError(res, 401, 'a valid XIOM gateway key is required', 'invalid_api_key') }
+    const limited = limitProblem(identity)
+    if (limited !== null) {
+      state.stats.failed += 1
+      /* Deliberately not counted as a failure of that key: being throttled is our own
+         decision, and counting it would make an honest client look broken in the panel. */
+      res.setHeader('retry-after', String(limited.retryAfter))
+      return openaiError(res, limited.status, limited.message, limited.type)
+    }
+    enterFlight(identity, res)
+    try {
+      if (path === '/v1/chat/completions' && req.method === 'POST') {
+        const raw = await readBody(req)
+        let body
+        try { body = JSON.parse(raw === '' ? '{}' : raw) } catch { state.stats.failed += 1; return openaiError(res, 400, 'body is not JSON', 'invalid_request_error') }
+        const problem = chatBodyProblem(body)
+        if (problem !== '') { state.stats.failed += 1; return openaiError(res, 400, problem, 'invalid_request_error') }
+        const chatCooling = cooldownReply(typeof body.model === 'string' ? body.model : '')
+        if (chatCooling !== '') { state.stats.failed += 1; return openaiError(res, 503, chatCooling, 'model_cooling_down') }
+        /* xdpoolDualTools: rewrite tools[] so every channel adapter can read the function name. */
+        const withTools = dualTools(body)
+        /* The pool relay streams unless it is told otherwise, so a request that simply leaves
+           "stream" out — which OpenAI defines as false — would come back as text/event-stream
+           and break every plain JSON client. Say it explicitly. */
+        const withStream = withTools.stream === undefined ? { ...withTools, stream: false } : withTools
+        return proxy(req, res, withStream === body ? raw : JSON.stringify(withStream))
+      }
+      if (EMBEDDINGS_PATHS.has(path)) return handleEmbeddings(req, res)
+      /* Anthropic Messages: translated, never proxied — the relay speaks chat/completions only. */
+      if (MESSAGES_PATHS.has(path) || COUNT_TOKENS_PATHS.has(path)) {
+        if (req.method !== 'POST') return anthropicError(res, 405, 'method not allowed')
+        const raw = await readBody(req)
+        let body = {}
+        try { body = JSON.parse(raw === '' ? '{}' : raw) } catch {
+          state.stats.failed += 1
+          return anthropicError(res, 400, 'body is not JSON')
+        }
+        if (COUNT_TOKENS_PATHS.has(path)) return json(res, 200, { input_tokens: estimateTokens(body) })
+        const msgCooling = cooldownReply(typeof body.model === 'string' ? body.model : '')
+        if (msgCooling !== '') { state.stats.failed += 1; return anthropicError(res, 503, msgCooling, 'api_error') }
+        return await handleMessages(res, body)
+      }
+      if (path === '/v1/models' || path === '/v1/models/') return await handleModels(req, res)
+      if (PROXIED.has(path)) return proxy(req, res)
+      if (RESPONSES_PATHS.has(path)) {
+        if (req.method !== 'POST') return openaiError(res, 405, 'method not allowed')
+        const chunks = []
+        for await (const chunk of req) chunks.push(chunk)
+        let body
+        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return openaiError(res, 400, 'body is not JSON') }
+        const respCooling = cooldownReply(typeof body.model === 'string' ? body.model : '')
+        if (respCooling !== '') { state.stats.failed += 1; return openaiError(res, 503, respCooling, 'model_cooling_down') }
+        return await handleResponses(req, res, body)
+      }
+      /* Read back or drop a stored response, so a previous_response_id chain is inspectable. */
+      if (path.startsWith('/v1/responses/')) {
+        const rest = decodeURIComponent(path.slice('/v1/responses/'.length)).replace(/\/+$/, '')
+        const wantsItems = rest.endsWith('/input_items')
+        const storeId = wantsItems ? rest.slice(0, -'/input_items'.length) : rest
+        if (req.method === 'GET') {
+          const known = storeGet(storeId)
+          if (known === null) return openaiError(res, 404, 'no stored response with id ' + storeId, 'not_found')
+          if (wantsItems) return json(res, 200, { object: 'list', data: known.items, has_more: false,
+            first_id: known.items[0]?.id ?? null, last_id: known.items[known.items.length - 1]?.id ?? null })
+          return json(res, 200, known.response)
+        }
+        if (req.method === 'DELETE') {
+          if (!responseStore.delete(storeId)) return openaiError(res, 404, 'no stored response with id ' + storeId, 'not_found')
+          return json(res, 200, { id: storeId, object: 'response.deleted', deleted: true })
+        }
+        return openaiError(res, 405, 'method not allowed')
+      }
+      return openaiError(res, 404, 'no such route: ' + req.method + ' ' + path, 'not_found')
+    } catch (error) {
+      state.stats.failed += 1
+      state.error = String(error?.message ?? error)
+      if (!res.headersSent) {
+        /* An upstream refusal is the pool's problem, not a bug in the router: say so. */
+        const upstreamStatus = error?.upstreamStatus
+        const code = upstreamStatus === 429 ? 429 : (upstreamStatus !== undefined ? 502 : 500)
+        openaiError(res, code, state.error, upstreamStatus !== undefined ? 'upstream_error' : 'internal_error')
+      } else res.end()
+    }
+  }
+
+  return {
+    state,
+    async start({ host = state.host, port = state.port } = {}) {
+      state.host = host
+      state.port = port
+      if (server !== null) await this.stop()
+      server = createServer((req, res) => { void handler(req, res) })
+      await new Promise((resolve, reject) => {
+        server.once('error', (error) => { state.error = String(error?.message ?? error); reject(error) })
+        server.listen(port, host, () => { state.port = server.address().port; state.error = ''; resolve() })
+      })
+      log('gateway listening on ' + host + ':' + state.port)
+      return state
+    },
+    async stop() {
+      if (server === null) return
+      const closing = server
+      server = null
+      await new Promise((resolve) => closing.close(() => resolve()))
+    },
+    setEnabled(enabled) { state.enabled = enabled },
+    setKey(key) { state.key = key },
+    /** Live counters per key, for the 密钥 panel: the host stores no plain text to compare. */
+    keysReport() {
+      const rows = []
+      for (const [id, entry] of keyStats) rows.push({ id, ...entry, inFlight: inFlight.get(id) ?? 0 })
+      return rows
+    },
+    setLimits(patch = {}) {
+      if (Number.isFinite(Number(patch.maxConcurrent)) && Number(patch.maxConcurrent) >= 0) limits.maxConcurrent = Number(patch.maxConcurrent)
+      return { maxConcurrent: limits.maxConcurrent }
+    },
+    limits() { return { maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } },
+    endpoint() { return 'http://' + state.host + ':' + state.port + '/v1' },
+  }
+}

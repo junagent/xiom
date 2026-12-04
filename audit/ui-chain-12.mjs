@@ -1,0 +1,12 @@
+import { connect, sleep } from './lib.mjs';
+const c = await connect(9339);
+const ev = c.evaluate;
+const info = await ev(`(() => { const rows=[...document.querySelectorAll('.tr')].map((r)=>(r.textContent||'').trim().slice(0,40)); return JSON.stringify(rows); })()`);
+console.log('rows:', info);
+const del = await ev(`(() => { const row=[...document.querySelectorAll('.tr')].find((r)=>(r.textContent||'').indexOf('审测试链')>=0); if(!row) return 'NO_ROW'; const b=[...row.querySelectorAll('button')].find((x)=>(x.textContent||'').trim()==='删除'); if(!b) return 'NO_DEL'; b.click(); return 'clicked'; })()`);
+console.log('delete:', del);
+await sleep(1500);
+const after = await ev(`(() => { const d=[...document.querySelectorAll('dialog,[role=dialog],.pop,.modal')].filter((x)=>x.offsetParent!==null); const rows=[...document.querySelectorAll('.tr')].map((r)=>(r.textContent||'').trim().slice(0,20)); return JSON.stringify({rows, dialog: d.length ? d[d.length-1].innerText.replace(/\\n/g,' | ').slice(0,300) : 'NO_DIALOG'}); })()`);
+console.log('after:', after);
+await c.shot('C:/Users/16400/xiom/ui-audit-chain-delete.png');
+c.close();

@@ -1,0 +1,137 @@
+{
+  "name": "xiom",
+  "productName": "XIOM",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "XIOM — 多模型智能路由桌面端：聚合账号池、路由链与本地 OpenAI 兼容网关",
+  "main": "main.mjs",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.mjs",
+    "build:renderer": "node build-renderer.mjs",
+    "dist": "electron-builder --win",
+    "dist:dir": "electron-builder --win --dir",
+    "strip": "node scripts/strip-community.mjs && node scripts/patch-usage-strategy.mjs && node scripts/patch-combo-platforms.mjs && node scripts/patch-split-platforms.mjs && node scripts/patch-chain-catalog.mjs && node scripts/patch-catalog-refresh.mjs && node scripts/patch-host-roster.mjs && node scripts/patch-lane-cache.mjs && node scripts/patch-test-model.mjs && node scripts/patch-failure-reason.mjs && node scripts/patch-channel-prefix.mjs && node scripts/patch-minimax-tool-name.mjs && node scripts/patch-backup-crypto.mjs && node scripts/patch-pool-display.mjs && node scripts/patch-app-icon.mjs && node scripts/patch-brand-icon-only.mjs && node scripts/patch-remove-rail-links.mjs",
+    "predist": "node scripts/strip-community.mjs && node scripts/patch-usage-strategy.mjs && node scripts/patch-combo-platforms.mjs && node scripts/patch-split-platforms.mjs && node scripts/patch-chain-catalog.mjs && node scripts/patch-catalog-refresh.mjs && node scripts/patch-host-roster.mjs && node scripts/patch-lane-cache.mjs && node scripts/patch-test-model.mjs && node scripts/patch-failure-reason.mjs && node scripts/patch-channel-prefix.mjs && node scripts/patch-minimax-tool-name.mjs && node scripts/patch-backup-crypto.mjs && node scripts/patch-pool-display.mjs && node scripts/patch-app-icon.mjs && node scripts/patch-brand-icon-only.mjs && node scripts/patch-remove-rail-links.mjs",
+    "patch:usage": "node scripts/patch-usage-strategy.mjs",
+    "patch:combo": "node scripts/patch-combo-platforms.mjs",
+    "patch:chain": "node scripts/patch-chain-catalog.mjs",
+    "patch:refresh": "node scripts/patch-catalog-refresh.mjs",
+    "patch:test": "node scripts/patch-test-model.mjs",
+    "patch:roster": "node scripts/patch-host-roster.mjs",
+    "patch:split": "node scripts/patch-split-platforms.mjs",
+    "patch:lane": "node scripts/patch-lane-cache.mjs",
+    "patch:failure": "node scripts/patch-failure-reason.mjs",
+    "patch:prefix": "node scripts/patch-channel-prefix.mjs",
+    "patch:minimax-tools": "node scripts/patch-minimax-tool-name.mjs",
+    "patch:backup-crypto": "node scripts/patch-backup-crypto.mjs",
+    "patch:pool-display": "node scripts/patch-pool-display.mjs",
+    "patch:app-icon": "node scripts/patch-app-icon.mjs",
+    "patch:brand-icon": "node scripts/patch-brand-icon-only.mjs",
+    "notices": "node scripts/make-notices.mjs"
+  },
+  "dependencies": {
+    "@deepseek-ai/cordis": "4.0.2",
+    "@deepseek-ai/dsh-atomic-write": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-attachment": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-authorization": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-brand": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-client-connection": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-commands": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-credentials": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-credentials-local": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-fs": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-home-paths": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-host-webserver": "0.1.5-rc.2",
+    "@deepseek-ai/dsh-launch-environment": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-llm": "0.1.5-rc.2",
+    "@deepseek-ai/dsh-llm-pi-ai": "0.1.5-rc.2",
+    "@deepseek-ai/dsh-settings": "0.1.5-rc.2",
+    "@deepseek-ai/dsh-timeout": "^0.1.5-rc.2",
+    "@deepseek-ai/dsh-util-values": "^0.1.5-rc.2",
+    "@deepseek-ai/schemastery": "^3.19.0",
+    "@earendil-works/pi-ai": "0.85.1",
+    "dsh-xdpool": "3.0.7",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "electron": "45.6.0",
+    "electron-builder": "26.18.0",
+    "esbuild": "^0.25.5"
+  },
+  "build": {
+    "appId": "com.xiom.app",
+    "productName": "XIOM",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.mjs",
+      "backend.mjs",
+      "repair-accounts.mjs",
+      "gateway.mjs",
+      "snapshot.mjs",
+      "renderer/**/*",
+      "package.json",
+      "node_modules/**/*",
+      "!node_modules/electron/**",
+      "!node_modules/electron-builder/**",
+      "!node_modules/esbuild/**",
+      "!node_modules/ws/**",
+      "!node_modules/{app-builder-lib,builder-util,builder-util-runtime,dmg-builder,7zip-bin}/**",
+      "!node_modules/dsh-xdpool/README.md",
+      "!node_modules/dsh-xdpool/README.en.md",
+      "!node_modules/dsh-xdpool/CHANGELOG.md",
+      "!node_modules/dsh-xdpool/screenshots.json",
+      "!node_modules/dsh-xdpool/assets/**",
+      "!node_modules/dsh-xdpool/scripts/**",
+      "!node_modules/**/*.orig-*",
+      "!**/*.orig-*"
+    ],
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "executableName": "XIOM",
+      "icon": "build/icon.ico"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": false,
+      "shortcutName": "XIOM",
+      "uninstallDisplayName": "XIOM",
+      "installerIcon": "build/icon.ico",
+      "uninstallerIcon": "build/icon.ico"
+    },
+    "electronDist": "node_modules/electron/dist",
+    "extraResources": [
+      {
+        "from": "build",
+        "to": "assets",
+        "filter": [
+          "icon.png",
+          "icon.ico"
+        ]
+      },
+      {
+        "from": "build/licenses",
+        "to": "licenses"
+      },
+      {
+        "from": "THIRD-PARTY-NOTICES.txt",
+        "to": "THIRD-PARTY-NOTICES.txt"
+      },
+      {
+        "from": "XIOM-功能与边界.md",
+        "to": "XIOM-功能与边界.md"
+      }
+    ]
+  },
+  "author": {
+    "name": "XIOM"
+  },
+  "license": "UNLICENSED"
+}

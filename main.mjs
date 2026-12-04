@@ -1,0 +1,624 @@
+/** XIOM Desktop — Electron main process. */
+import { app, BrowserWindow, shell, dialog, Tray, Menu, nativeImage, clipboard, safeStorage, nativeTheme } from 'electron'
+import { readFileSync, existsSync, mkdirSync, writeFileSync, appendFileSync, readdirSync, unlinkSync } from 'node:fs'
+import { join, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { randomBytes, createHash } from 'node:crypto'
+import { networkInterfaces } from 'node:os'
+import { createServer } from 'node:net'
+import { startBackend, enableRelay } from './backend.mjs'
+import { createGateway } from './gateway.mjs'
+import { createSnapshots, defaultFiles } from './snapshot.mjs'
+
+const HERE = dirname(fileURLToPath(import.meta.url))
+const RENDERER = join(HERE, 'renderer')
+
+// The app draws its own caption: Windows paints the top CAPTION_H pixels with SURFACE and the
+// three system buttons (snap layouts included) in SYMBOL, so the title bar is the same colour as
+// the page instead of the system's light grey. Both values are also exported to the renderer,
+// which reserves exactly CAPTION_H pixels for that strip.
+const CAPTION_H = 32
+const SURFACE = '#040706'
+const SYMBOL = '#9aa3af'
+// …and the same strip in the client's light ("护眼绿") theme. The client owns the choice; it
+// tells us over POST /xiom/caption so the native buttons stay readable instead of light grey
+// glyphs on a pale band.
+const SURFACE_LIGHT = '#F9FBF7'
+const SYMBOL_LIGHT = '#2D3A25'
+let captionLight = false
+const captionOverlay = () => captionLight
+  ? { color: SURFACE_LIGHT, symbolColor: SYMBOL_LIGHT, height: CAPTION_H }
+  : { color: SURFACE, symbolColor: SYMBOL, height: CAPTION_H }
+const ASSETS = app.isPackaged ? join(process.resourcesPath, 'assets') : join(HERE, 'build')
+const ICON = join(ASSETS, 'icon.png')
+const ICON_ICO = join(ASSETS, 'icon.ico')
+const CLIENT_JS = join(HERE, 'node_modules', 'dsh-xdpool', 'lib', 'client.js')
+// The public port belongs to XIOM's own gateway; the pool relay moves behind it.
+const GATEWAY_PORT = Number(process.env.XIOM_GATEWAY_PORT ?? 8326)
+const RELAY_PORT = Number(process.env.XIOM_RELAY_PORT ?? 8331)
+// The UI port must be STABLE across launches: the renderer's localStorage and IndexedDB
+// (备份历史, 上次停留的页签, UI 偏好) are scoped to scheme+host+port, so an ephemeral port
+// made every restart look like a first run — the 备份 page reported 历史备份 0 even right
+// after a successful backup. Probe the stable port first and only fall back when taken.
+const UI_PORT = Number(process.env.XIOM_UI_PORT ?? 8325)
+// uiPortProbe
+/* ---- extra gateway keys ------------------------------------------------------------
+   Only sha256 digests live on disk: the plain text exists once, at the moment it is minted,
+   and is shown to the user exactly then. A stolen keys.json therefore hands out nothing.
+   Same sidecar idea as the theme file — settings.json gets rewritten by the pool. */
+const keysFile = () => join(app.getPath('userData'), 'xiom', 'keys.json')
+const hashKey = (text) => createHash('sha256').update(String(text), 'utf8').digest('hex')
+const mintKey = () => 'xiom-' + randomBytes(24).toString('base64url')
+const hintOf = (text) => String(text).slice(0, 7) + '…' + String(text).slice(-4)
+const clampInt = (value, low, high, fallback) => {
+  const n = Math.trunc(Number(value))
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(high, Math.max(low, n))
+}
+let keysDoc = { version: 1, maxConcurrent: 32, keys: [] }
+const loadKeys = () => {
+  try {
+    const parsed = JSON.parse(readFileSync(keysFile(), 'utf8'))
+    keysDoc = {
+      version: 1,
+      maxConcurrent: clampInt(parsed?.maxConcurrent, 1, 256, 32),
+      keys: Array.isArray(parsed?.keys) ? parsed.keys.filter((e) => e && typeof e.hash === 'string' && typeof e.id === 'string') : [],
+    }
+  } catch { keysDoc = { version: 1, maxConcurrent: 32, keys: [] } }
+  return keysDoc
+}
+const saveKeys = () => {
+  try {
+    mkdirSync(join(app.getPath('userData'), 'xiom'), { recursive: true })
+    writeFileSync(keysFile(), JSON.stringify(keysDoc, null, 2))
+  } catch (e) { console.warn('[xiom] could not save keys.json', e?.message) }
+}
+/** Every reachable IPv4 address, so the UI can show what to put in a phone or a laptop. */
+const lanUrls = (port) => {
+  const out = []
+  try {
+    for (const list of Object.values(networkInterfaces())) {
+      for (const nic of list ?? []) {
+        if (nic.family !== 'IPv4' || nic.internal) continue
+        out.push('http://' + nic.address + ':' + port + '/v1')
+      }
+    }
+  } catch { /* an interface list we cannot read simply yields no extra URLs */ }
+  return out
+}
+
+/* ---- persistent log -------------------------------------------------------------
+   Everything the console says used to die with the window: after a restart there was no
+   evidence of what went wrong. One file per day, seven days kept, secrets redacted. */
+const LOG_KEEP_DAYS = 7
+const secrets = new Set()
+const logDir = () => join(app.getPath('userData'), 'xiom', 'logs')
+let logDay = ''
+const safeJson = (value) => { try { return JSON.stringify(value) } catch { return String(value) } }
+const redact = (text) => {
+  let out = String(text)
+  for (const secret of secrets) {
+    if (typeof secret === 'string' && secret.length >= 8) out = out.split(secret).join(secret.slice(0, 4) + '••••' + secret.slice(-4))
+  }
+  return out
+}
+const stamp = () => new Date().toISOString().replace('T', ' ').slice(0, 19)
+function pruneLogs(dir) {
+  try {
+    const files = readdirSync(dir).filter((name) => /^xiom-\d{4}-\d{2}-\d{2}\.log$/.test(name)).sort()
+    for (const name of files.slice(0, Math.max(0, files.length - LOG_KEEP_DAYS))) unlinkSync(join(dir, name))
+  } catch { /* pruning is best effort */ }
+}
+function appendLog(level, args) {
+  try {
+    const day = new Date().toISOString().slice(0, 10)
+    const dir = logDir()
+    if (day !== logDay) { mkdirSync(dir, { recursive: true }); logDay = day; pruneLogs(dir) }
+    const text = args.map((a) => (typeof a === 'string' ? a : a instanceof Error ? (a.stack ?? a.message) : safeJson(a))).join(' ')
+    appendFileSync(join(dir, 'xiom-' + day + '.log'), redact(stamp() + ' ' + level + ' ' + text) + '\n')
+  } catch { /* a broken log must never break the app */ }
+}
+function installLogging() {
+  for (const level of ['log', 'warn', 'error']) {
+    const original = console[level].bind(console)
+    console[level] = (...args) => {
+      appendLog(level === 'log' ? 'INFO ' : level === 'warn' ? 'WARN ' : 'ERROR', args)
+      original(...args)
+    }
+  }
+  /* A crash used to leave nothing behind but a vanished window. */
+  process.on('uncaughtException', (error) => {
+    appendLog('FATAL', [error])
+    try { dialog.showErrorBox('XIOM 内部错误', String(error?.stack ?? error) + '\n\n日志：' + logDir()) } catch {}
+    try { app.quit() } catch {}
+  })
+  process.on('unhandledRejection', (reason) => { appendLog('ERROR', ['unhandled rejection', reason]) })
+}
+
+/** The gateway card masks keys as first4 + 8 dots + last4; staying compatible keeps a
+    redacted answer readable instead of turning into a second round of masking. */
+const maskKey = (key) => {
+  const text = typeof key === 'string' ? key : ''
+  if (text.length <= 8) return '•'.repeat(Math.max(4, text.length))
+  return text.slice(0, 4) + '••••••••' + text.slice(-4)
+}
+
+function portIsFree(port) {
+  return new Promise((resolve) => {
+    const probe = createServer()
+    probe.once('error', () => resolve(false))
+    probe.once('listening', () => probe.close(() => resolve(true)))
+    probe.listen(port, '127.0.0.1')
+  })
+}
+
+const randomKey = () => randomBytes(24).toString('base64url')
+/* A fresh token on every launch, handed only to the page we serve. It is what separates "our
+   own renderer asking for the gateway key" from any other local process asking on 8325. */
+const UI_TOKEN = randomBytes(16).toString('hex')
+const uiTokenOk = (req) => {
+  const given = String(req.headers['x-xiom-ui'] ?? '')
+  return given !== '' && given === UI_TOKEN
+}
+
+// ---- gateway key at rest ------------------------------------------------------------------
+// The key every client of XIOM's gateway must present used to sit in settings.json in plain
+// text, readable by any process running as this user. It is now sealed with Electron's
+// safeStorage (DPAPI on Windows, bound to the OS user account) and only ever unsealed into
+// this process's memory: the gateway, the tray menu and the 网关 card all read the unsealed
+// copy. The plain-text field is migrated on the first launch after the upgrade.
+const KEY_ENC_PREFIX = 'dpapi:v1:'
+function sealAvailable() { try { return safeStorage.isEncryptionAvailable() } catch { return false } }
+function unsealGatewayKey(store) {
+  const enc = store?.gatewayKeyEnc
+  if (typeof enc === 'string' && enc.startsWith(KEY_ENC_PREFIX)) {
+    try { return safeStorage.decryptString(Buffer.from(enc.slice(KEY_ENC_PREFIX.length), 'base64')) }
+    catch (e) { console.warn('[xiom] gateway key could not be unsealed:', e?.message) }
+  }
+  return typeof store?.gatewayKey === 'string' ? store.gatewayKey : ''
+}
+async function storeGatewayKey(settings, key) {
+  if (!key) { await settings.update('xiom', { gatewayKey: undefined, gatewayKeyEnc: undefined }); return }
+  if (sealAvailable()) {
+    let enc
+    try { enc = KEY_ENC_PREFIX + safeStorage.encryptString(key).toString('base64') }
+    catch (e) { console.warn('[xiom] gateway key seal failed:', e?.message) }
+    if (enc !== undefined) { await settings.update('xiom', { gatewayKeyEnc: enc, gatewayKey: undefined }); return }
+  } else console.warn('[xiom] safeStorage unavailable — the gateway key stays in plain text')
+  await settings.update('xiom', { gatewayKey: key, gatewayKeyEnc: undefined })
+}
+
+if (!app.requestSingleInstanceLock()) app.quit()
+
+let win = null
+let tray = null
+let backend = null
+let gateway = null
+// Rolling config snapshots (see snapshot.mjs): the aggregate, the channel-pack account index and
+// the per-channel usage table cannot be rebuilt once a plugin write replaces them.
+let snapshots = null
+let snapshotTimer = null
+// Closing the window must NOT kill the gateway: XIOM is a router, and every client that points at
+// 127.0.0.1:8326 would drop the moment the last window went away. '×' hides to the tray instead;
+// the tray menu carries the real 退出. Users who want the old behaviour uncheck the tray item.
+let quitting = false
+let closeToTray = true
+let hideHinted = false
+let settingsRef = null
+
+const stateFile = () => join(app.getPath('userData'), 'window-state.json')
+function readWindowState() {
+  try { return JSON.parse(readFileSync(stateFile(), 'utf8')) } catch { return {} }
+}
+// The caption colour has to be known before the window exists, i.e. before the renderer can tell us
+// anything, so the shell remembers the client's last choice itself. It is deliberately NOT kept in
+// the shared settings document: the pool rewrites that document from its own snapshot, which would
+// silently undo the choice on the next start.
+// A real vector service may be plugged in without touching the pool: /v1/embeddings is forwarded
+// there when this file exists, and answered with an honest 501 when it does not. Same sidecar
+// reasoning as the theme: the pool rewrites the shared settings document from its own snapshot.
+const embeddingsFile = () => join(app.getPath('userData'), 'xiom', 'embeddings.json')
+function readEmbeddingsUpstream() {
+  try {
+    const raw = JSON.parse(readFileSync(embeddingsFile(), 'utf8'))
+    if (typeof raw?.base !== 'string' || raw.base.trim() === '') return null
+    return { base: raw.base.trim(), key: typeof raw.key === 'string' ? raw.key : '' }
+  } catch { return null }
+}
+const themeFile = () => join(app.getPath('userData'), 'xiom', 'ui-theme.json')
+function readCaptionTheme() {
+  try { return JSON.parse(readFileSync(themeFile(), 'utf8')).theme === 'light' ? 'light' : 'dark' } catch { return 'dark' }
+}
+function writeCaptionTheme(theme) {
+  try {
+    mkdirSync(join(app.getPath('userData'), 'xiom'), { recursive: true })
+    writeFileSync(themeFile(), JSON.stringify({ theme }))
+  } catch (e) { console.warn('[xiom] theme not saved', e?.message) }
+}
+function saveWindowState() {
+  if (win === null || win.isDestroyed()) return
+  try {
+    const b = win.getNormalBounds()
+    writeFileSync(stateFile(), JSON.stringify({ ...b, maximized: win.isMaximized() }))
+  } catch {}
+}
+
+async function boot() {
+  const dataDir = join(app.getPath('userData'), 'xiom')
+  mkdirSync(dataDir, { recursive: true })
+  const uiPort = (await portIsFree(UI_PORT)) ? UI_PORT : 0
+  if (uiPort === 0) console.warn('[xiom] ui port ' + UI_PORT + ' is taken; falling back to an ephemeral port (renderer storage will not persist)')
+  backend = await startBackend({ dataDir, port: uiPort })
+  const ws = backend.webServer
+  const origin = 'http://127.0.0.1:' + ws.port
+
+  const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml' }
+  const serveFile = (path, res) => {
+    if (!existsSync(path)) { res.statusCode = 404; res.end('not found'); return }
+    res.setHeader('content-type', mime[path.slice(path.lastIndexOf('.'))] ?? 'application/octet-stream')
+    res.setHeader('cache-control', 'no-store')
+    res.end(readFileSync(path))
+  }
+  ws.register({ kind: 'exact', path: '/', handler: (req, res) => {
+    // The renderer reserves the custom caption strip; its height lives here, next to the window
+    // options, so the two can never drift apart.
+    if (!existsSync(join(RENDERER, 'index.html'))) { res.statusCode = 404; res.end('not found'); return }
+    res.setHeader('content-type', 'text/html; charset=utf-8')
+    res.setHeader('cache-control', 'no-store')
+    res.end(readFileSync(join(RENDERER, 'index.html'), 'utf8')
+      .split('__XIOM_TITLEBAR__').join(CAPTION_H + 'px')
+      .split('__XIOM_SURFACE__').join(SURFACE)
+      .split('__XIOM_CAPTHEME__').join(captionLight ? 'light' : 'dark')
+      .split('__XIOM_UITOKEN__').join(UI_TOKEN))
+  } })
+  ws.register({ kind: 'exact', path: '/app.js', handler: (req, res) => {
+    // The renderer prints the product version in the rail chip and the update popup. package.json
+    // (app.getVersion()) is the single source of truth; the file carries a placeholder.
+    if (!existsSync(join(RENDERER, 'app.js'))) { res.statusCode = 404; res.end('not found'); return }
+    res.setHeader('content-type', 'text/javascript; charset=utf-8')
+    res.setHeader('cache-control', 'no-store')
+    res.end(readFileSync(join(RENDERER, 'app.js'), 'utf8').split('__XIOM_VERSION__').join(app.getVersion()))
+  } })
+  ws.register({ kind: 'exact', path: '/vendor.js', handler: (req, res) => serveFile(join(RENDERER, 'vendor.js'), res) })
+  ws.register({ kind: 'exact', path: '/loader.js', handler: (req, res) => serveFile(join(RENDERER, 'loader.js'), res) })
+  ws.register({ kind: 'exact', path: '/client.js', handler: (req, res) => serveFile(CLIENT_JS, res) })
+  ws.register({ kind: 'exact', path: '/icon.png', handler: (req, res) => serveFile(ICON, res) })
+
+  const json = (res, code, body) => { res.setHeader('content-type', 'application/json'); res.statusCode = code; res.end(JSON.stringify(body)) }
+
+  // ---- configuration snapshots (C) ----------------------------------------------------------
+  // A rolling timeline of the three documents XIOM cannot regenerate, with one-click restore.
+  // 'boot' + 'quit' bracket every session, a 2-minute ticker catches writes made while we run,
+  // and 'pre-restore' makes every restore itself undoable. Snapshots live in the XIOM data dir,
+  // never next to the originals, so the pool can never look at one and adopt it as its own.
+  const dshHome = process.env.DSH_HOME ?? join(app.getPath('home'), '.dsh')
+  snapshots = createSnapshots({ files: defaultFiles(dshHome, app.getPath('home')), dir: join(dataDir, 'snapshots') })
+  try { snapshots.create('boot') } catch (e) { console.warn('[xiom] boot snapshot failed', e?.message) }
+  snapshotTimer = setInterval(() => { try { snapshots.auto() } catch {} }, 120000)
+  if (typeof snapshotTimer.unref === 'function') snapshotTimer.unref()
+  const snapshotPayload = () => ({ dir: snapshots.dir, keep: snapshots.keep, files: snapshots.status(), snapshots: snapshots.list().slice(0, 240) })
+  ws.register({ kind: 'exact', path: '/xiom/snapshots', handler: async (req, res) => {
+    if (snapshots === null) return json(res, 503, { error: 'snapshots not ready' })
+    try { json(res, 200, snapshotPayload()) } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+  ws.register({ kind: 'exact', path: '/xiom/snapshots/create', handler: async (req, res) => {
+    if (snapshots === null) return json(res, 503, { error: 'snapshots not ready' })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    try { json(res, 200, { ok: true, created: snapshots.create('manual'), ...snapshotPayload() }) } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+  ws.register({ kind: 'exact', path: '/xiom/snapshots/restore', handler: async (req, res) => {
+    if (snapshots === null) return json(res, 503, { error: 'snapshots not ready' })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = []; for await (const c of req) chunks.push(c)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    try {
+      const done = snapshots.restore(patch.id)
+      // The pool keeps these documents in memory as well, so the file is only half the story:
+      // the restore is complete once the app restarts and re-reads them.
+      json(res, 200, { ok: true, ...done, needsRestart: true, ...snapshotPayload() })
+    } catch (e) { json(res, 400, { error: String(e?.message ?? e) }) }
+  }})
+  ws.register({ kind: 'exact', path: '/xiom/relaunch', handler: async (req, res) => {
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    json(res, 200, { ok: true, relaunching: true })
+    setTimeout(() => {
+      try { snapshots?.create('quit') } catch {}
+      quitting = true
+      saveWindowState()
+      app.relaunch()
+      app.quit()
+    }, 300)
+  }})
+  ws.register({ kind: 'exact', path: '/xiom/settings', handler: async (req, res) => {
+    if (req.method === 'GET') return json(res, 200, backend.root.settings.store.xdpool ?? {})
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = []; for await (const c of req) chunks.push(c)
+    try {
+      const patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+      await backend.root.settings.update('xdpool', patch)
+      json(res, 200, backend.root.settings.store.xdpool ?? {})
+    } catch (e) { json(res, 400, { error: String(e?.message ?? e) }) }
+  }})
+  ws.register({ kind: 'exact', path: '/xiom/info', handler: async (req, res) => {
+    /* Readable by any local process, so the key never leaves in the clear here; the logs
+       directory is advertised because that is where the evidence of a failure lives. */
+    json(res, 200, {
+      version: app.getVersion(), gateway: gatewayStatus({ reveal: false }),
+      shim: backend.status?.shim ?? null, dataDir, logDir: logDir(), warnings: backend.warnings ?? [],
+    })
+  }})
+
+  // The client's theme toggle (护眼绿) recolours the page; the caption strip and the three native
+  // window buttons live outside the web content, so they have to be told separately.
+  ws.register({ kind: 'exact', path: '/xiom/caption', handler: async (req, res) => {
+    if (req.method === 'GET') return json(res, 200, { theme: captionLight ? 'light' : 'dark', overlay: captionOverlay(), window: !!(win && !win.isDestroyed()) })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = []; for await (const c of req) chunks.push(c)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    const theme = patch.theme === 'light' ? 'light' : 'dark'
+    captionLight = theme === 'light'
+    try { nativeTheme.themeSource = captionLight ? 'light' : 'dark' } catch {}
+    const overlay = captionOverlay()
+    const surface = captionLight ? SURFACE_LIGHT : SURFACE
+    try {
+      if (win && !win.isDestroyed()) {
+        win.setBackgroundColor(surface)
+        win.setTitleBarOverlay(overlay)
+      }
+    } catch (e) { console.warn('[xiom] caption repaint failed', e?.message) }
+    if (readCaptionTheme() !== theme) writeCaptionTheme(theme)
+    json(res, 200, { theme, overlay: captionOverlay(), surface: captionLight ? SURFACE_LIGHT : SURFACE, window: !!(win && !win.isDestroyed()) })
+  }})
+
+  // 1) The pool's own OpenAI shim, behind XIOM, on a private port.
+  let relay = null
+  try {
+    relay = await enableRelay(backend.root, { port: RELAY_PORT, host: '127.0.0.1' })
+    console.log('[xiom] pool relay on ' + relay.endpoint)
+  } catch (e) { console.warn('[xiom] pool relay not started', e?.message) }
+
+  // 2) XIOM's public gateway on the stable port, with its own key.
+  const settings = backend.root.settings
+  const saved = settings.store.xiom ??= {}
+  settingsRef = settings
+  closeToTray = saved.closeToTray !== false
+  captionLight = readCaptionTheme() === 'light'
+  nativeTheme.themeSource = captionLight ? 'light' : 'dark'
+  let gatewayKey = unsealGatewayKey(saved)
+  if (gatewayKey === '') {
+    gatewayKey = (relay && relay.key) ? relay.key : randomKey()
+    await storeGatewayKey(settings, gatewayKey)
+  } else if (typeof saved.gatewayKey === 'string' && saved.gatewayKey !== '') {
+    await storeGatewayKey(settings, gatewayKey)
+    console.log('[xiom] gateway key migrated from plain text to safeStorage')
+  }
+  loadKeys()
+  gateway = createGateway({
+    upstreamBase: 'http://127.0.0.1:' + (relay?.port ?? RELAY_PORT) + '/v1',
+    upstreamKey: () => (relay && relay.key) || '',
+    embeddingsUpstream: readEmbeddingsUpstream(),
+    getKey: () => gatewayKey,
+    // Extra keys are checked by digest against this live list, so creating or disabling one
+    // takes effect on the very next request — no restart, nothing to reload.
+    keys: () => keysDoc.keys,
+    maxConcurrent: keysDoc.maxConcurrent ?? 32,
+    lanAddresses: () => lanUrls(gateway.state.port),
+    log: (line) => console.log('[xiom] ' + line),
+  })
+  secrets.add(gatewayKey)
+  gateway.setKey(gatewayKey)
+  gateway.setEnabled(saved.gatewayEnabled !== false)
+  try { await gateway.start({ host: saved.gatewayHost ?? '127.0.0.1', port: saved.gatewayPort ?? GATEWAY_PORT }) }
+  catch (e) { console.warn('[xiom] gateway failed to bind', e?.message) }
+  console.log('[xiom] gateway ' + gateway.endpoint() + ' key ' + gatewayKey.slice(0, 6) + '…' + (relay ? '' : ' (no upstream relay)'))
+
+  // Control surface for the card's 网关 page (same origin as the UI).
+  /* The plain key used to be handed to anyone who asked on 127.0.0.1:8325, so any local
+     process could walk off with it. Now the card has to present the per-launch token that
+     only the served HTML carries; everything else gets the masked form. */
+  const gatewayStatus = (options = {}) => ({
+    enabled: gateway.state.enabled, listening: gateway.state.error === '',
+    host: gateway.state.host, port: gateway.state.port, endpoint: gateway.endpoint(),
+    key: gateway.state.enabled ? (options.reveal === true ? gatewayKey : maskKey(gatewayKey)) : '',
+    keyMasked: gateway.state.enabled ? maskKey(gatewayKey) : '', keyRevealed: options.reveal === true && gateway.state.enabled,
+    error: gateway.state.error,
+    stats: gateway.state.stats,
+  })
+  ws.register({ kind: 'exact', path: '/xiom/gateway', handler: async (req, res) => {
+    if (req.method === 'GET') return json(res, 200, gatewayStatus({ reveal: uiTokenOk(req) }))
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = []; for await (const c of req) chunks.push(c)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    try {
+      if (patch.key === '') gatewayKey = randomKey()
+      else if (typeof patch.key === 'string' && patch.key !== '') gatewayKey = patch.key
+      if (typeof patch.enabled === 'boolean') saved.gatewayEnabled = patch.enabled
+      if (typeof patch.host === 'string') saved.gatewayHost = patch.host
+      if (typeof patch.port === 'number') saved.gatewayPort = patch.port
+      await storeGatewayKey(settings, gatewayKey)
+      await settings.update('xiom', { gatewayEnabled: saved.gatewayEnabled !== false, gatewayHost: saved.gatewayHost, gatewayPort: saved.gatewayPort })
+      gateway.setKey(gatewayKey)
+      gateway.setEnabled(saved.gatewayEnabled !== false)
+      const wantPort = saved.gatewayPort ?? GATEWAY_PORT
+      const wantHost = saved.gatewayHost ?? '127.0.0.1'
+      if (wantPort !== gateway.state.port || wantHost !== gateway.state.host) await gateway.start({ host: wantHost, port: wantPort })
+      json(res, 200, gatewayStatus({ reveal: uiTokenOk(req) }))
+    } catch (e) { json(res, 500, { error: String(e?.message ?? e), ...gatewayStatus({ reveal: uiTokenOk(req) }) }) }
+  }})
+
+  // Same-origin model list for the card's 网关 page (the gateway itself is cross-origin).
+  ws.register({ kind: 'exact', path: '/xiom/gateway/models', handler: async (req, res) => {
+    try {
+      const base = 'http://' + gateway.state.host + ':' + gateway.state.port + '/v1/models'
+      const upstream = await fetch(base, { headers: { authorization: 'Bearer ' + gatewayKey } })
+      const text = await upstream.text()
+      res.writeHead(upstream.status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) })
+      res.end(text)
+    } catch (e) { json(res, 502, { error: String(e?.message ?? e) }) }
+  }})
+
+  // Keys panel: mint, disable, delete extra keys and cap concurrency. Everything here is
+  // gated on the per-launch UI token — a plain local process cannot mint a key for itself.
+  const keysPublic = () => {
+    const live = new Map((gateway?.keysReport?.() ?? []).map((row) => [row.id, row]))
+    const master = live.get('master') ?? null
+    return {
+      host: gateway.state.host, port: gateway.state.port, endpoint: gateway.endpoint(),
+      lan: gateway.state.host === '0.0.0.0' ? lanUrls(gateway.state.port) : [],
+      maxConcurrent: keysDoc.maxConcurrent ?? 32,
+      inFlight: gateway.limits?.().inFlight ?? 0,
+      masterHint: gatewayKey === '' ? '' : maskKey(gatewayKey),
+      masterLive: master,
+      keys: keysDoc.keys.map((entry) => ({
+        id: entry.id, label: entry.label, hint: entry.hint, enabled: entry.enabled !== false,
+        rpm: Number(entry.rpm ?? 0), concurrent: Number(entry.concurrent ?? 0), createdAt: entry.createdAt,
+        live: live.get(entry.id) ?? null,
+      })),
+    }
+  }
+  ws.register({ kind: 'exact', path: '/xiom/keys', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method === 'GET') return json(res, 200, keysPublic())
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = []; for await (const c of req) chunks.push(c)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    const action = String(patch.action ?? '')
+    try {
+      if (action === 'create') {
+        const secret = mintKey()
+        const entry = {
+          id: 'k_' + randomBytes(6).toString('hex'),
+          label: (String(patch.label ?? '').trim() || '新密钥').slice(0, 40),
+          hash: hashKey(secret), hint: hintOf(secret), enabled: true,
+          rpm: clampInt(patch.rpm, 0, 10000, 60), concurrent: clampInt(patch.concurrent, 0, 64, 4),
+          createdAt: Date.now(),
+        }
+        keysDoc.keys.push(entry)
+        saveKeys()
+        // The only moment the plain text exists: after this the disk holds a digest only.
+        return json(res, 200, { ok: true, secret: secret, id: entry.id, keys: keysPublic() })
+      }
+      if (action === 'update') {
+        const entry = keysDoc.keys.find((k) => k.id === String(patch.id ?? ''))
+        if (!entry) return json(res, 404, { error: 'no such key' })
+        if (typeof patch.enabled === 'boolean') entry.enabled = patch.enabled
+        if (typeof patch.label === 'string' && patch.label.trim() !== '') entry.label = patch.label.trim().slice(0, 40)
+        if (patch.rpm !== undefined) entry.rpm = clampInt(patch.rpm, 0, 10000, entry.rpm ?? 60)
+        if (patch.concurrent !== undefined) entry.concurrent = clampInt(patch.concurrent, 0, 64, entry.concurrent ?? 4)
+        saveKeys()
+        return json(res, 200, { ok: true, keys: keysPublic() })
+      }
+      if (action === 'delete') {
+        const before = keysDoc.keys.length
+        keysDoc.keys = keysDoc.keys.filter((k) => k.id !== String(patch.id ?? ''))
+        if (keysDoc.keys.length === before) return json(res, 404, { error: 'no such key' })
+        saveKeys()
+        return json(res, 200, { ok: true, keys: keysPublic() })
+      }
+      if (action === 'limits') {
+        keysDoc.maxConcurrent = clampInt(patch.maxConcurrent, 1, 256, keysDoc.maxConcurrent ?? 32)
+        saveKeys()
+        gateway.setLimits?.({ maxConcurrent: keysDoc.maxConcurrent })
+        return json(res, 200, { ok: true, keys: keysPublic() })
+      }
+      return json(res, 400, { error: 'unknown action ' + (action === '' ? '(missing)' : action) })
+    } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+
+  createWindow(origin)
+  createTray(origin)
+}
+
+function createWindow(origin) {
+  const saved = readWindowState()
+  win = new BrowserWindow({
+    width: saved.width ?? 1380, height: saved.height ?? 900,
+    x: saved.x, y: saved.y,
+    minWidth: 1024, minHeight: 680,
+    title: 'XIOM', backgroundColor: captionLight ? SURFACE_LIGHT : SURFACE, autoHideMenuBar: true,
+    titleBarStyle: 'hidden', titleBarOverlay: captionOverlay(),
+    icon: existsSync(ICON_ICO) ? ICON_ICO : ICON,
+    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true },
+  })
+  if (saved.maximized) win.maximize()
+  win.setMenuBarVisibility(false)
+  win.loadURL(origin + '/')
+  win.webContents.setWindowOpenHandler(({ url }) => { if (/^https?:/i.test(url)) shell.openExternal(url); return { action: 'deny' } })
+  for (const ev of ['resize', 'move', 'maximize', 'unmaximize']) win.on(ev, saveWindowState)
+  win.on('close', (ev) => {
+    saveWindowState()
+    if (quitting || !closeToTray || tray === null) return
+    ev.preventDefault()
+    win.hide()
+    if (!hideHinted) {
+      hideHinted = true
+      try { tray.displayBalloon({ title: 'XIOM 还在后台运行', content: '网关继续工作。要彻底退出请用托盘菜单的「退出」。' }) } catch {}
+      console.log('[xiom] window hidden to tray; the gateway keeps running')
+    }
+  })
+  win.on('closed', () => { win = null })
+}
+
+function createTray(origin) {
+  if (!existsSync(ICON)) return
+  tray = new Tray(nativeImage.createFromPath(ICON).resize({ width: 16, height: 16 }))
+  tray.setToolTip('XIOM — 大模型路由')
+  tray.setContextMenu(Menu.buildFromTemplate([
+    { label: '打开 XIOM', click: () => { if (win === null) createWindow(origin); else { win.show(); win.focus() } } },
+    { label: '网关：' + gateway.endpoint() + (gateway.state.enabled ? '' : '（已关闭）'), enabled: false },
+    { label: '复制网关地址', click: () => clipboard.writeText(gateway.endpoint()) },
+    { label: '复制 API Key', click: () => clipboard.writeText(gateway.state.key) },
+    { label: '复制 /v1/responses 示例', click: () => clipboard.writeText('curl ' + gateway.endpoint() + '/responses -H "Authorization: Bearer ' + gateway.state.key + '" -H "Content-Type: application/json" -d "{\\"model\\":\\"buddy:hy4flash-free\\",\\"input\\":\\"你好\\"}"') },
+    /* Anthropic clients (Claude Code, Cline) want x-api-key + anthropic-version, not Bearer. */
+    { label: '复制 /v1/messages 示例（Claude Code）', click: () => clipboard.writeText('curl ' + gateway.endpoint() + '/messages -H "x-api-key: ' + gateway.state.key + '" -H "anthropic-version: 2023-06-01" -H "content-type: application/json" -d "{\\"model\\":\\"buddy:hy4flash-free\\",\\"max_tokens\\":256,\\"messages\\":[{\\"role\\":\\"user\\",\\"content\\":\\"你好\\"}]}"') },
+    /* Embeddings only work with a real vector service; the pool channels have none. */
+    { label: '向量接口：如何接入', click: () => {
+      void dialog.showMessageBox({ type: 'info', title: '向量接口 /v1/embeddings', message: '当前没有可用的向量渠道，网关会明确返回 501。',
+        detail: '要启用，请新建配置文件（UTF-8 JSON）：\n' + embeddingsFile() + '\n\n内容示例（把 base 换成你的向量服务地址）：\n{ "base": "http://127.0.0.1:11434/v1", "key": "" }\n\n保存后重启 XIOM，/v1/embeddings 就会转发到该服务（model 名称原样透传，例如 bge-m3）。' })
+    } },
+    { label: '打开日志目录', click: () => { try { mkdirSync(logDir(), { recursive: true }) } catch {} void shell.openPath(logDir()) } },
+    { label: '功能与边界说明', click: () => { const p = app.isPackaged ? join(process.resourcesPath, 'XIOM-功能与边界.md') : join(HERE, 'XIOM-功能与边界.md'); void shell.openPath(p) } },
+    /* Compliance: ship the attribution file next to the exe and make it one click away. */
+    { label: '第三方许可与组件声明', click: () => { const p = app.isPackaged ? join(process.resourcesPath, 'THIRD-PARTY-NOTICES.txt') : join(HERE, 'THIRD-PARTY-NOTICES.txt'); shell.openPath(p) } },
+    { type: 'separator' },
+    /* Only meaningful once the gateway binds 0.0.0.0; on loopback it says so instead. */
+    { label: '复制局域网地址', click: () => {
+      const urls = gateway.state.host === '0.0.0.0' ? lanUrls(gateway.state.port) : []
+      if (urls.length === 0) {
+        dialog.showMessageBox({ type: 'info', message: '网关当前只监听本机', detail: '把「网关」页的监听地址改成 0.0.0.0 后，这里会给出手机 / 其他电脑可用的地址。', buttons: ['好'] })
+        return
+      }
+      clipboard.writeText(urls.join('\n'))
+      console.log('[xiom] copied ' + urls.length + ' LAN endpoint(s)')
+    } },
+    { label: '开机自启', type: 'checkbox', checked: app.getLoginItemSettings().openAtLogin,
+      click: (item) => app.setLoginItemSettings({ openAtLogin: item.checked }) },
+    { type: 'separator' },
+    { label: '关闭窗口时缩到托盘', type: 'checkbox', checked: closeToTray,
+      click: async (item) => {
+        closeToTray = item.checked
+        try { if (settingsRef) await settingsRef.update('xiom', { closeToTray: item.checked }) } catch (e) { console.warn('[xiom] closeToTray not saved', e?.message) }
+      } },
+    { type: 'separator' },
+    { label: '退出 XIOM（关闭网关）', click: () => { quitting = true; app.quit() } },
+  ]))
+  tray.on('click', () => { if (win === null) createWindow(origin); else { win.show(); win.focus() } })
+}
+
+// Native chrome (context menus, tooltips, message boxes) follows this, so light system
+// menus cannot appear over the dark surface.
+nativeTheme.themeSource = 'dark'
+
+app.setAppUserModelId('com.xiom.app')
+/* Before anything else: from now on every console line also lands in today's log file, and a
+   crash leaves a stack behind instead of a window that simply disappears. */
+installLogging()
+app.whenReady().then(() => { boot().catch((e) => { console.error('[xiom] boot failed', e); dialog.showErrorBox('XIOM 启动失败', String(e?.stack ?? e)) }) })
+app.on('second-instance', () => { if (win !== null) { if (win.isMinimized()) win.restore(); win.show(); win.focus() } })
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
+app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0 && backend) createWindow('http://127.0.0.1:' + backend.webServer.port) })
+app.on('before-quit', () => { quitting = true; saveWindowState(); try { snapshots?.create('quit') } catch {} })

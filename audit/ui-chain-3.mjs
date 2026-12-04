@@ -1,0 +1,11 @@
+import { connect, sleep } from './lib.mjs';
+const c = await connect(9339);
+const ev = c.evaluate;
+const out = await ev(`(() => { const card=[...document.querySelectorAll('div.card.stack')].find((d)=>(d.textContent||'').indexOf('链的名字')>=0); if(!card) return 'NO_CARD';
+const NL=String.fromCharCode(10);
+const selects=[...card.querySelectorAll('select')].map((s)=>({ aria:s.getAttribute('aria-label'), opts:[...s.options].map(o=>o.value+'|'+o.text.trim()).slice(0,12), value:s.value }));
+const inputs=[...card.querySelectorAll('input')].map((i)=>({ aria:i.getAttribute('aria-label'), type:i.type, ph:i.placeholder }));
+const checks=[...card.querySelectorAll('input[type=checkbox]')].length;
+return JSON.stringify({ text: card.innerText.split(NL).join(' | ').slice(0,1500), selects, inputs, checks }); })()`);
+console.log(out);
+c.close();
