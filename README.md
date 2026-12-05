@@ -1,48 +1,106 @@
 # XIOM Desktop
 
-XIOM 是基于开源项目 [dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)（MIT）构建的**独立大模型路由桌面应用**。
-上游插件原样运行，宿主、界面、网关和运维设施是我们自己的。
+**把你在各家平台上能用的模型，变成一个本机的 OpenAI / Anthropic 兼容端点。**
+
+XIOM 是一个 Windows 桌面应用：它把本机已登录的账号和你怎么配的 API Key 汇成一张模型表，
+然后在 `http://127.0.0.1:8326/v1` 上对外提供 Chat Completions、Responses、Anthropic Messages 三种协议 —— 
+任何支持自定义 baseURL 的客户端（Cherry Studio、Cline、Claude Code、Open WebUI、自写脚本）都能直接接进来，
+限流自动换号、死渠道自动熔断、用量逐次记账。
+
+![主界面](docs/shots/main-dark.png)
+
+## 三分钟跑起来
+
+1. **装**：下 `XIOM Setup <版本>.exe`（安装版）或 `XIOM-Portable-<版本>.exe`（免安装，数据跟着 exe 走，放 U 盘也能用）。
+2. **给模型来源**，两条路随便走一条，也可以都走：
+   - **自带账号**：左侧「登录通道」→ 选一家厂商扫码/网页登录 → 回「账号池」点「刷新」，模型就出来了。
+   - **自带 API Key**：顶栏「上游」→「添加」→ 填别名 + baseURL + Key（例如别名 `openai`、地址 `https://api.openai.com/v1`）→ 模型形如 `openai/gpt-4o-mini`。
+3. **拿密钥**：顶栏「网关」页生成/查看主密钥。
+4. **自我确认**：顶栏「自检」六项全绿即通。哪项红，那行右边就有按钮带你去修。
+5. **接客户端**：把下面三段里的任意一段填进你的客户端（密钥换成本机主密钥）。
+
+```bash
+# OpenAI Chat Completions / Responses
+export OPENAI_BASE_URL=http://127.0.0.1:8326/v1
+export OPENAI_API_KEY=<XIOM 主密钥>
+
+# Anthropic Messages（Claude Code、Cline 的 anthropic 模式）
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8326
+export ANTHROPIC_API_KEY=<XIOM 主密钥>
+```
+
+```bash
+# 30 秒验证
+curl http://127.0.0.1:8326/v1/models -H "Authorization: Bearer <密钥>"
+curl http://127.0.0.1:8326/v1/chat/completions \
+  -H "Authorization: Bearer <密钥>" -H "content-type: application/json" \
+  -d '{"model":"<模型名>","messages":[{"role":"user","content":"说句话"}]}'
+```
+
+**模型名怎么写**：账号池的模型带渠道前缀（`trae:deepseek-v4`），直连上游的模型是 `别名/模型`（`openai/gpt-4o-mini`）。
+不知道有哪些？`GET /v1/models` 会把两边一起列出来。
+
+## 出问题怎么办
+
+1. 顶栏「自检」—— 六项直接告诉你卡在哪（账号、上游、网关、密钥、模型目录）。
+2. 还不行就点「自检」面板里的**诊断包**：桌面上得到一个脱敏 zip（配置、日志、自检结果；密钥只留前 4 后 4 位，
+   路径里的用户名换成 `<home>`）。发到 issue 里，维护者不用再问你十个问题。
+
+![自检与诊断包](docs/shots/selfcheck.png)
 
 ## 它做什么
 
-- **账号池**：自动发现本机已登录的 WorkBuddy / CodeArts 等账号，多账号自动容错（429 冷却换号）
-- **登录通道**：24 家厂商扫码 / 网页登录，登一次即可用其免费模型
-- **聚合渠道**：77 家外部厂商填 API Key 即接入
-- **路由**：把多个模型串成一条链（兜底 / 轮转），被限流自动切下一个
-- **网关**：本机 OpenAI / Anthropic 兼容端点 `http://127.0.0.1:8326/v1`，固定密钥，可对局域网开放
-- **不会白等**：非流式也有 120 秒看门狗（死渠道立刻 504，而不是等五分钟），同一个渠道连续硬失败会整体熔断 10 分钟并立即 503
-- **用量 / 渠道明细**：落盘 30 天的调用账本（按模型、密钥、渠道、协议归因，含推理与缓存 token、解码 tok/s、导出 CSV），外加上游自己的内存渠道明细（最近 2000 次、重启清零）
-- **凭据哨兵**：按 `expiresAt` 盯住每个账号（顶栏红色「凭据 N 过期」胶囊 + 「试刷新」核验上游是不是假成功），过期的渠道其模型会从 `/v1/models` 摘掉；账本里也按账号归因
-- **思考挡位 + 回写监测**：把可用模型（含上下文、最大输出、思考挡位）写进 DeepSeek Harness 的 profile；DSH 保存设置时若把旧副本整份换回来，5 秒内发现并自动补回（一次启动最多补 3 次），面板上直接显示磁盘现状
-- **不糊你一脸报错**：上游说「超上下文」会被翻成一句人话（原文保留）；配了 `context.json` 还能提前拦下明显超长的请求、把 `max_tokens` 夹到剩余窗口，并在响应头 `x-xiom-max-tokens-clamped` 说明改过
-- **一个慢渠道不会拖垮整条线**：并发按渠道分槽（默认每渠道 8，可 1..64，`0` 关），超出的最多等 1 秒，再不行回可读的 `429 channel_busy`
-- **出问题有包可发**：「自检」面板一键生成脱敏诊断包（配置/日志/自检结果，密钥只留前 4 后 4 位、用户名替换成 `<home>`），扔给维护者就能定位
-- **备份**：加密导出/导入整份配置
+| 能力 | 说明 |
+| --- | --- |
+| 账号池 | 自动发现本机已登录的 WorkBuddy / CodeArts 等账号，多账号容错（429 冷却换号） |
+| 登录通道 | 24 家厂商扫码 / 网页登录，登一次即可用其免费模型 |
+| 聚合渠道 | 77 家外部厂商填 API Key 即接入 |
+| 通用上游 | 任意 OpenAI 兼容端点（自建 vLLM / OpenRouter / 官方 API），按 `别名/模型` 寻址，不依赖账号池 |
+| 路由 | 把多个模型串成一条链（兜底 / 轮转 / 加权），被限流自动切下一个 |
+| 网关 | 本机三种协议的端点，多密钥（各自 rpm 与并发）、可对局域网开放 |
+| 不会白等 | 非流式 120 秒看门狗（死渠道立刻 504）；同一渠道连续硬失败整体熔断 10 分钟 |
+| 并发分槽 | 按渠道限流（默认每渠道 8），一个慢渠道吃不满全局 |
+| 报错说人话 | 上游「超上下文 / 没额度 / 没凭据」翻成可读文案并保留原话；配 `context.json` 可提前拦截、夹 `max_tokens` |
+| 用量账本 | 落盘 30 天，按模型 / 密钥 / 渠道 / 协议归因，含推理与缓存 token、解码 tok/s、导出 CSV |
+| 凭据哨兵 | 按 `expiresAt` 盯每个账号（顶栏红色胶囊 + 「试刷新」核验假成功），过期渠道的模型会从 `/v1/models` 摘掉 |
+| 配置快照 | 三份不可重建的配置（聚合渠道 / 账号索引 / 渠道策略）滚动快照 + 一键回滚，回滚前会自动再存一份 |
+| 思考挡位同步 | 把模型表（含上下文、最大输出、思考挡位）写进 DeepSeek Harness，并在它覆盖回来时自动补回 |
+| 备份 | 加密导出/导入整份配置 |
 
 ## 网关协议
 
 | 路径 | 说明 |
 | --- | --- |
-| `GET /v1/models` | 模型列表，每条带健康标记；`?healthy=1` 只看当前可用 |
+| `GET /v1/models` | 模型列表（账号池 + 通用上游），每条带健康标记；`?healthy=1` 只看当前可用 |
 | `POST /v1/chat/completions` | OpenAI Chat Completions，流式/非流式，工具调用透传 |
 | `POST /v1/responses` | OpenAI Responses；支持 `store`、`previous_response_id` 续接、`GET /v1/responses/{id}`、`…/input_items`、`DELETE` |
 | `POST /v1/messages` | Anthropic Messages（Claude Code / Cline 直连），含 `count_tokens` |
 | `POST /v1/embeddings` | 仅在配置了向量上游时转发；没有就**明确 501**，不编造向量 |
-| `GET /health` | 六条协议的路径、超时档位、渠道熔断状态、并发与密钥限额 |
+| `GET /health` | 协议路径、超时档位、渠道熔断与并发、密钥限额、上下文窗口表来源、通用上游摘要 |
 
-鉴权：`Authorization: Bearer <key>` 或 `x-api-key: <key>`。主密钥之外可以在顶栏「密钥」面板新建若干把，
-每把可单独设置 rpm 与并发，明文只在创建时显示一次（磁盘上只有 sha256）。
+鉴权：`Authorization: Bearer <key>` 或 `x-api-key: <key>`。明文只在创建时显示一次（磁盘上只有 sha256）。
+
+## 安装方式与数据在哪
+
+| 方式 | 程序 | 数据 |
+| --- | --- | --- |
+| 安装版 | `%LOCALAPPDATA%\Programs\XIOM\XIOM.exe` | `%APPDATA%\XIOM\xiom\` |
+| 便携版 | 你放 exe 的地方 | **exe 旁边的 `XIOM-data\xiom\`**（`PORTABLE_EXECUTABLE_DIR` 自动识别；解包的副本放一个空的 `portable.flag` 也一样） |
+
+便携版不写 `%APPDATA%`，拔掉 U 盘就把账号、配置、账本一起带走（凭据仍是 DPAPI 加密，换机器要重新登录 —— 这是故意的）。
 
 ## 架构
 
 ```
 Electron 主进程 (main.mjs)
- ├─ backend.mjs  cordis 容器 + DSH 宿主服务(llm/webServer/settings/credentials/connection)
- │               └─ 原版 dsh-xdpool 插件 apply()  → 全部 lane + OpenAI shim + LAN relay
- ├─ accounts.mjs 只读凭据健康哨兵（顶栏徽章、试刷新核验、/v1/models 的 credential 标记）
- ├─ dsh-models.mjs / capabilities.mjs  DSH 模型表的读写与漂移判定、模型能力目录
- ├─ gateway.mjs  对外 8326：四个协议、多密钥、限额、熔断、快照不在这里（见 snapshot.mjs）
- ├─ snapshot.mjs 三份不可重建配置的滚动快照与一键回滚
+ ├─ backend.mjs   cordis 容器 + DSH 宿主服务(llm/webServer/settings/credentials/connection)
+ │                └─ 原版 dsh-xdpool 插件 apply() → 全部 lane + OpenAI shim + LAN relay
+ ├─ gateway.mjs   对外 8326：路由、代理、多密钥、限额、熔断、账本接线
+ ├─ gateway-anthropic.mjs  Anthropic Messages 的请求/响应/流式翻译（含工具调用与 reasoning 兜底）
+ ├─ upstreams.mjs 通用上游（OpenAI 兼容端点 + `别名/模型` 路由）
+ ├─ accounts.mjs  只读凭据健康哨兵    catalog.mjs  模型目录与冷却
+ ├─ usage.mjs  账本  snapshot.mjs  快照与回滚  diagnostics.mjs  脱敏诊断包  logging.mjs  按天日志与脱敏
+ ├─ dsh-models.mjs / capabilities.mjs  DSH 模型表读写、漂移判定
  └─ BrowserWindow → http://127.0.0.1:<port>/  渲染原版 React 卡片 (renderer/)
 ```
 
@@ -54,8 +112,9 @@ Electron 主进程 (main.mjs)
 npm install --legacy-peer-deps
 npm run build:renderer   # 打包 react 到 renderer/vendor.js
 npm start                # 开发运行
-npm test                 # 45 条契约测试（约 2 秒，不联网、不碰账号池）
-npm run dist             # 生成安装包到 release/
+npm test                 # 72 条测试（约 10 秒，不联网、不碰账号池）
+npm run dist             # 安装版 → release/XIOM Setup <版本>.exe
+npm run dist:portable    # 便携版（免安装，单 exe）
 ```
 
 `npm run strip` 会在打包前对 `node_modules/dsh-xdpool` 打一串补丁（去社区入口、改文案、修显示等），

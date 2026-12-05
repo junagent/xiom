@@ -1,0 +1,285 @@
+/** Anthropic Messages ⇄ OpenAI Chat Completions.
+ *
+ *  Split out of gateway.mjs: this translation layer changes on its own schedule (Claude Code and
+ *  Cline ship new fields far more often than the proxy core does), and the gateway file is already
+ *  long enough that nobody reads it end to end.
+ */
+import { randomUUID } from 'node:crypto'
+
+/* Everything this layer touches in the host gateway is passed in, explicitly: no hidden closure
+   state, so a change here can only break the protocol it owns. */
+export function createAnthropicTranslator(deps) {
+  const { anthropicError, json, chatOnce, chatStream, dualTool, mergeFragment, anthropicThinkingEffort, state } = deps
+  /*
+   * Anthropic's wire differs from OpenAI's in four places that matter here: system is a
+   * top-level field, content is always a block array, tools carry input_schema instead of
+   * parameters, and tool results travel as user-side blocks rather than tool messages. Claude
+   * Code and Cline speak exactly this, so XIOM translates instead of making users install a
+   * proxy shim (claude-code-router / LiteLLM) in between.
+   */
+
+  function anthropicResultText(content) {
+    if (typeof content === 'string') return content
+    if (!Array.isArray(content)) return String(content ?? '')
+    return content.map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '')).join('\n')
+  }
+
+  function anthropicImage(block) {
+    const source = block?.source
+    if (source == null || typeof source !== 'object') return undefined
+    if (source.type === 'base64' && typeof source.data === 'string') {
+      const media = typeof source.media_type === 'string' ? source.media_type : 'image/png'
+      return { type: 'image_url', image_url: { url: 'data:' + media + ';base64,' + source.data } }
+    }
+    if (source.type === 'url' && typeof source.url === 'string') return { type: 'image_url', image_url: { url: source.url } }
+    return undefined
+  }
+
+  function anthropicToolsToChat(tools) {
+    if (!Array.isArray(tools)) return undefined
+    const out = tools.filter((tool) => typeof tool?.name === 'string' && tool.name !== '').map((tool) => dualTool({
+      type: 'function',
+      name: tool.name,
+      description: typeof tool.description === 'string' ? tool.description : '',
+      parameters: tool.input_schema != null && typeof tool.input_schema === 'object' ? tool.input_schema : { type: 'object', properties: {} },
+    }))
+    return out.length === 0 ? undefined : out
+  }
+
+  function anthropicToolChoice(choice) {
+    if (choice == null) return undefined
+    if (typeof choice === 'string') return choice
+    if (choice.type === 'auto') return 'auto'
+    if (choice.type === 'any') return 'required'
+    if (choice.type === 'none') return 'none'
+    if (choice.type === 'tool' && typeof choice.name === 'string') return { type: 'function', function: { name: choice.name } }
+    return undefined
+  }
+
+  function requestFromAnthropic(body) {
+    const messages = []
+    const system = typeof body.system === 'string'
+      ? body.system
+      : Array.isArray(body.system)
+        ? body.system.map((part) => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '')).filter((text) => text !== '').join('\n\n')
+        : ''
+    if (system !== '') messages.push({ role: 'system', content: system })
+    for (const message of Array.isArray(body.messages) ? body.messages : []) {
+      const role = message?.role === 'assistant' ? 'assistant' : 'user'
+      const content = message?.content
+      if (typeof content === 'string') { messages.push({ role, content }); continue }
+      if (!Array.isArray(content)) continue
+      const parts = []
+      const calls = []
+      const results = []
+      for (const block of content) {
+        if (typeof block === 'string') { parts.push({ type: 'text', text: block }); continue }
+        if (block?.type === 'text' && typeof block.text === 'string') { parts.push({ type: 'text', text: block.text }); continue }
+        if (block?.type === 'image') { const image = anthropicImage(block); if (image !== undefined) parts.push(image); continue }
+        if (block?.type === 'tool_use') {
+          calls.push({ id: block.id != null ? String(block.id) : 'call_' + randomUUID().replace(/-/g, '').slice(0, 24), type: 'function',
+            function: { name: typeof block.name === 'string' ? block.name : '', arguments: typeof block.input === 'string' ? block.input : JSON.stringify(block.input ?? {}) } })
+          continue
+        }
+        if (block?.type === 'tool_result') { results.push({ role: 'tool', tool_call_id: block.tool_use_id != null ? String(block.tool_use_id) : '', content: anthropicResultText(block.content) }); continue }
+        /* thinking / redacted_thinking / document: nothing the chat wire can carry. */
+      }
+      if (role === 'assistant') {
+        const text = parts.filter((part) => part.type === 'text').map((part) => part.text).join('')
+        if (text === '' && calls.length === 0) continue
+        const composed = { role: 'assistant', content: text }
+        if (calls.length > 0) composed.tool_calls = calls
+        messages.push(composed)
+        continue
+      }
+      /* A user turn mixes tool results with fresh words; chat wants the results first, and the
+         model must see them in that order. */
+      for (const result of results) messages.push(result)
+      if (parts.length > 0) messages.push({ role: 'user', content: parts })
+    }
+    const chat = { model: body.model, messages }
+    if (typeof body.max_tokens === 'number') chat.max_tokens = body.max_tokens
+    if (typeof body.temperature === 'number') chat.temperature = body.temperature
+    if (typeof body.top_p === 'number') chat.top_p = body.top_p
+    /* top_k has no chat/completions equivalent; dropping it is the only lossless-ish option. */
+    if (Array.isArray(body.stop_sequences) && body.stop_sequences.length > 0) chat.stop = body.stop_sequences
+    if (typeof body.metadata?.user_id === 'string') chat.user = body.metadata.user_id
+    const tools = anthropicToolsToChat(body.tools)
+    if (tools !== undefined) chat.tools = tools
+    const choice = anthropicToolChoice(body.tool_choice)
+    if (choice !== undefined) chat.tool_choice = choice
+    if (body.disable_parallel_tool_use === true) chat.parallel_tool_calls = false
+    /* Claude Code asks for thinking with budget_tokens; the pool speaks reasoning_effort. */
+    const effort = anthropicThinkingEffort(body.thinking)
+    if (effort !== undefined) chat.reasoning_effort = effort
+    return chat
+  }
+
+  function anthropicStopReason(finish, sawTool) {
+    if (sawTool === true) return 'tool_use'
+    if (finish === 'length') return 'max_tokens'
+    if (finish === 'stop_sequence') return 'stop_sequence'
+    return 'end_turn'
+  }
+
+  function anthropicCallId(id) {
+    const text = typeof id === 'string' ? id : ''
+    return text.startsWith('toolu_') ? text : 'toolu_' + (text !== '' ? text.replace(/[^A-Za-z0-9]/g, '').slice(0, 24) : randomUUID().replace(/-/g, '').slice(0, 24))
+  }
+
+  function anthropicArguments(raw) {
+    if (raw == null || raw === '') return {}
+    if (typeof raw === 'object') return raw
+    try { const parsed = JSON.parse(String(raw)); return parsed != null && typeof parsed === 'object' ? parsed : {} } catch { return {} }
+  }
+
+  function responseFromChat(completion, body, id) {
+    const choice = completion?.choices?.[0]
+    const message = choice?.message ?? {}
+    let text = typeof message.content === 'string'
+      ? message.content
+      : Array.isArray(message.content) ? message.content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('') : ''
+    const calls = Array.isArray(message.tool_calls) ? message.tool_calls : []
+    /* Reasoning-only channels leave content empty; hand the reasoning back rather than "". */
+    if (text === '' && calls.length === 0 && typeof message.reasoning_content === 'string') text = message.reasoning_content
+    const content = []
+    if (text !== '') content.push({ type: 'text', text })
+    for (const call of calls) {
+      content.push({ type: 'tool_use', id: anthropicCallId(call?.id), name: typeof call?.function?.name === 'string' ? call.function.name : '', input: anthropicArguments(call?.function?.arguments) })
+    }
+    /* Anthropic always returns at least one block; an empty answer becomes empty text. */
+    if (content.length === 0) content.push({ type: 'text', text: '' })
+    return {
+      id, type: 'message', role: 'assistant', model: body.model, content,
+      stop_reason: anthropicStopReason(choice?.finish_reason, calls.length > 0),
+      stop_sequence: null,
+      usage: {
+        input_tokens: Number(completion?.usage?.prompt_tokens ?? completion?.usage?.input_tokens ?? 0),
+        output_tokens: Number(completion?.usage?.completion_tokens ?? completion?.usage?.output_tokens ?? 0),
+      },
+    }
+  }
+
+  /*
+   * Streaming. Anthropic's SSE is event-typed and index-based: every content block is opened,
+   * streamed with deltas and closed by index, then one message_delta carries stop_reason and
+   * usage. Clients (and the official SDKs) refuse a stream that skips the close or the stop.
+   */
+  function streamFromChat(res, chat, body, id) {
+    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive' })
+    const send = (event, payload) => { try { res.write('event: ' + event + '\ndata: ' + JSON.stringify({ type: event, ...payload }) + '\n\n') } catch { /* client gone */ } }
+    /* A silent slow channel otherwise looks like a dropped connection mid-tool-call. */
+    const beat = setInterval(() => send('ping', {}), 15000)
+    let nextIndex = 0
+    let emitted = 0
+    let textBlock = null
+    const toolBlocks = new Map()
+    let sawTool = false
+    let finishReason
+    let usage = null
+    let reasoning = ''
+    const closeText = () => { if (textBlock !== null) { send('content_block_stop', { index: textBlock.index }); textBlock = null } }
+    const openText = () => {
+      if (textBlock !== null) return textBlock
+      closeText()
+      textBlock = { index: nextIndex++ }
+      emitted += 1
+      send('content_block_start', { index: textBlock.index, content_block: { type: 'text', text: '' } })
+      return textBlock
+    }
+    send('message_start', { message: { id, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })
+    const settle = (error) => {
+      clearInterval(beat)
+      if (error !== undefined) {
+        send('error', { error: { type: 'api_error', message: String(error?.message ?? error) } })
+        res.end()
+        return
+      }
+      closeText()
+      /* A model can burn its whole budget on reasoning and never emit text; Anthropic clients still
+         expect a well-formed message, so give them one empty text block rather than none. */
+      if (emitted === 0) {
+        /* Reasoning-only channels stream nothing but reasoning_content; return it as text
+           instead of handing the client an empty assistant turn. */
+        const index = nextIndex++
+        send('content_block_start', { index, content_block: { type: 'text', text: '' } })
+        if (reasoning !== '') send('content_block_delta', { index, delta: { type: 'text_delta', text: reasoning } })
+        send('content_block_stop', { index })
+      }
+      const open = [...toolBlocks.values()].filter((state) => state.started).sort((left, right) => left.index - right.index)
+      for (const state of open) send('content_block_stop', { index: state.index })
+      send('message_delta', {
+        delta: { stop_reason: anthropicStopReason(finishReason, sawTool), stop_sequence: null },
+        usage: {
+          input_tokens: Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0),
+          output_tokens: Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0),
+        },
+      })
+      send('message_stop', {})
+      res.end()
+    }
+    chatStream(chat, (event) => {
+      if (event?.usage) usage = event.usage
+      const choice = event?.choices?.[0]
+      if (choice?.finish_reason != null) finishReason = choice.finish_reason
+      const delta = choice?.delta
+      if (delta === undefined) return
+      const piece = typeof delta.content === 'string' ? delta.content : ''
+      if (piece !== '') {
+        const target = openText()
+        send('content_block_delta', { index: target.index, delta: { type: 'text_delta', text: piece } })
+      }
+      if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content
+      if (Array.isArray(delta.tool_calls)) {
+        for (const incoming of delta.tool_calls) {
+          const slot = incoming?.index ?? 0
+          let state = toolBlocks.get(slot)
+          if (state === undefined) { state = { index: -1, id: anthropicCallId(incoming?.id), name: '', arguments: '', started: false }; toolBlocks.set(slot, state) }
+          if (incoming?.id != null && incoming.id !== '' && state.started === false) state.id = anthropicCallId(incoming.id)
+          if (typeof incoming?.function?.name === 'string' && incoming.function.name !== '') state.name = mergeFragment(state.name, incoming.function.name)
+          /* content_block_start must carry the name, so the block opens on the first named chunk. */
+          if (state.started === false && state.name !== '') {
+            closeText()
+            state.started = true
+            sawTool = true
+            state.index = nextIndex++
+            emitted += 1
+            send('content_block_start', { index: state.index, content_block: { type: 'tool_use', id: state.id, name: state.name, input: {} } })
+          }
+          const chunk = incoming?.function?.arguments
+          if (typeof chunk === 'string' && chunk !== '') {
+            const merged = mergeFragment(state.arguments, chunk)
+            const fresh = merged.slice(state.arguments.length)
+            state.arguments = merged
+            if (state.started === true && fresh !== '') send('content_block_delta', { index: state.index, delta: { type: 'input_json_delta', partial_json: fresh } })
+          }
+        }
+      }
+    }, () => settle(), (error) => settle(error), res)
+  }
+
+  async function handleMessages(res, body) {
+    if (!Array.isArray(body?.messages) || body.messages.length === 0) {
+      state.stats.failed += 1
+      return anthropicError(res, 400, 'body.messages must be a non-empty array of { role, content }')
+    }
+    if (typeof body.model !== 'string' || body.model === '') {
+      state.stats.failed += 1
+      return anthropicError(res, 400, 'body.model is required')
+    }
+    const chat = requestFromAnthropic(body)
+    const id = 'msg_' + randomUUID().replace(/-/g, '').slice(0, 24)
+    if (body.stream !== true) {
+      let completion
+      try { completion = await chatOnce(chat, res) } catch (error) {
+        state.stats.failed += 1
+        state.error = String(error?.message ?? error)
+        return anthropicError(res, 502, state.error, 'api_error')
+      }
+      return json(res, 200, responseFromChat(completion, body, id))
+    }
+    streamFromChat(res, chat, body, id)
+    return undefined
+  }
+  return { handleMessages, requestFromAnthropic, responseFromChat, streamFromChat }
+}

@@ -31,7 +31,8 @@
     "notices": "node scripts/make-notices.mjs",
     "patch:dashboard": "node scripts/patch-rename-dashboard.mjs",
     "scan": "node scripts/scan-secrets.mjs",
-    "verify": "npm test && npm run scan"
+    "verify": "npm test && npm run scan",
+    "dist:portable": "electron-builder --win portable"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.0.2",
@@ -75,9 +76,11 @@
       "backend.mjs",
       "repair-accounts.mjs",
       "gateway.mjs",
+      "logging.mjs",
+      "gateway-anthropic.mjs",
       "snapshot.mjs",
       "diagnostics.mjs",
-    "upstreams.mjs",
+      "upstreams.mjs",
       "usage.mjs",
       "catalog.mjs",
       "accounts.mjs",
@@ -142,7 +145,10 @@
         "from": "LICENSE",
         "to": "LICENSE"
       }
-    ]
+    ],
+    "portable": {
+      "artifactName": "XIOM-Portable-${version}.exe"
+    }
   },
   "author": {
     "name": "XIOM"

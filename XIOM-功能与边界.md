@@ -166,6 +166,8 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 3. **token 数是估算的。** 按 4 字符 ≈ 1 token 粗估，中文与代码会偏；它的用途是「别把明显超长的请求送去浪费一次调用」，不是精确计费。
 ## 5. 配置文件地图
 
+下表的 `%APPDATA%\XIOM\` 在**便携版**里整体换成 `<exe 所在目录>\XIOM-data\`（见 6.14）。
+
 | 文件 | 内容 | 谁写 |
 | --- | --- | --- |
 | `%APPDATA%\XIOM\xiom\settings.json` | 网关开关/端口/key 密文/关窗行为（`gatewayKeyEnc`、`closeToTray`…） | 宿主 + 池子（池子会用自身快照整体重写，**勿存自定义键**） |
@@ -292,6 +294,29 @@ XIOM 只拥有 profile 里 `xiom:` 那一段的 `models:`，整份文件归 DSH 
 - 没超窗、或者没配 `context.json` → 一个字节都不动（升级上来的老装机行为不变）。
 
 `/health` 的 `contextWindows` 字段会说清来源：`unknown`（没配）、`context.json`（读了文件）。
+### 6.14 便携模式（免安装，数据跟着走）
+
+产物 `release\XIOM-Portable-<版本>.exe`（`npm run dist:portable`）是一个**单文件免安装 exe**：双击即用，不写 `%APPDATA%`、不建开始菜单项。
+
+- 判据（`main.mjs` 顶部，`app.setPath('userData', …)` 之前）：`process.env.PORTABLE_EXECUTABLE_DIR`（electron-builder 的 portable target 会设，指向用户放 exe 的真实目录，因为运行时其实解压到 `%TEMP%`）→ 数据放 `<exe 目录>\XIOM-data\xiom\`；
+- 解包运行（比如装了 `--dir` 版本）另可用标记文件：exe 旁放空文件 `portable.flag` 或 `xiom-portable.json`；
+- `GET /xiom/info` 现在多一个 `portable: true/false`，诊断包的 manifest 也照实记录；
+- 端口与设置照旧：UI 8325 / 网关 8326 / relay 8331。**同时跑便携版和安装版会抢 8326**，先关一个；
+- 便携版启动比安装版慢约 30 秒（117 MB 单文件要先解压到临时目录，这是 portable 格式的固有代价）；
+- 数据带走 ≠ 凭据解密：DPAPI 与机器/用户绑定，换机器后要在「登录通道」重新登录（这是设计，不是缺陷）。
+
+### 6.15 代码拆分（为什么 2026-12 之后文件变了）
+
+`gateway.mjs` 曾 2,239 行。现在：
+
+| 文件 | 职责 |
+| --- | --- |
+| `gateway.mjs`（约 1,974 行） | 监听、鉴权、限额与渠道并发、代理、`/v1/responses` 的会话存储与流式、模型列表与探测 |
+| `gateway-anthropic.mjs`（约 286 行） | Anthropic Messages 的全部翻译（请求体、工具、stop_reason、流式事件、reasoning 兜底），通过 `createAnthropicTranslator(deps)` 显式注入依赖 |
+| `logging.mjs`（约 100 行） | 按天日志、7 天保留、`registerSecret` + 脱敏 |
+
+拆分原则：**只拆能显式注入依赖的层**。`/v1/responses` 与 `responseStore`、`chatStream`、`trace` 互相咬合，硬拆会把共享状态复制成两份 bug，所以留在原处。`npm test` 的 76 条用例（含四协议形状/流式/工具/错误面）是拆分的验收标准。
+
 ## 7. 对上游的改造（全部在构建期脚本里，源码可回滚）
 
 `npm run strip`（= `predist`，17 个脚本按序执行，全部幂等、支持 `--dry`、写前备份 `*.orig-*`）：
@@ -320,9 +345,9 @@ XIOM 只拥有 profile 里 `xiom:` 那一段的 `models:`，整份文件归 DSH 
 
 构建（必须显式 env，`timeoutMs` 至少 300s）：
 ```
-node C:\Users\16400\xiom\node_modules\electron-builder\cli.js --win
+node C:\Users\16400\xiom\node_modules\electron-builder\cli.js --win nsis portable
 ```
-env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec`、`windir`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`TEMP`、`ELECTRON_MIRROR`、`ELECTRON_BUILDER_BINARIES_MIRROR`、`npm_config_cache`。实测 160–175 秒。
+env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec`、`windir`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`TEMP`、`ELECTRON_MIRROR`、`ELECTRON_BUILDER_BINARIES_MIRROR`、`npm_config_cache`。实测：只做安装包约 190 秒；同时做 `nsis` + `portable` 约 415 秒（产物 `release\XIOM Setup <版本>.exe` 约 130 MB、`release\XIOM-Portable-<版本>.exe` 约 117 MB）。
 
 静默安装并核对包内容（asar 路径**不带**前导反斜杠）：
 ```

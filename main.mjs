@@ -17,10 +17,36 @@ import { createAccounts } from './accounts.mjs'
 import { createUpstreams } from './upstreams.mjs'
 import { renderModels, syncProfile, readTable, driftOf } from './dsh-models.mjs'
 import { collectLogs, jsonEntry, readmeText, writeBundle } from './diagnostics.mjs'
+import { createLogging } from './logging.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const RENDERER = join(HERE, 'renderer')
 
+/* ---- portable mode ----------------------------------------------------------------
+   A copy that lives on a USB stick should not write to C:\Users\<name>\AppData. Two ways in:
+   the single-exe portable build (electron-builder unpacks it to %TEMP% but tells us where the
+   exe really sits, via PORTABLE_EXECUTABLE_DIR), or a marker file next to the exe —
+   `xiom-portable.json` or an empty `portable.flag` — for unpacked copies.
+   Data then lives in `<exe folder>\XIOM-data\xiom`, next to the program, and unplugging the
+   stick takes everything with it. */
+const portableData = (() => {
+  const bases = [process.env.PORTABLE_EXECUTABLE_DIR, dirname(process.execPath)].filter((p) => typeof p === 'string' && p !== '')
+  for (const base of bases) {
+    const marked = ['xiom-portable.json', 'portable.flag'].some((name) => {
+      try { return existsSync(join(base, name)) } catch { return false }
+    })
+    /* The portable target always counts as portable, marker or not: that build's whole point
+       is that the folder is self-contained. */
+    if (marked || (process.env.PORTABLE_EXECUTABLE_DIR === base && base !== '')) return join(base, 'XIOM-data')
+  }
+  return ''
+})()
+if (portableData !== '') {
+  try {
+    mkdirSync(portableData, { recursive: true })
+    app.setPath('userData', portableData)
+  } catch (e) { console.error('[xiom] portable data dir unusable, falling back to AppData', e) }
+}
 // The app draws its own caption: Windows paints the top CAPTION_H pixels with SURFACE and the
 // three system buttons (snap layouts included) in SYMBOL, so the title bar is the same colour as
 // the page instead of the system's light grey. Both values are also exported to the renderer,
@@ -98,52 +124,13 @@ const lanUrls = (port) => {
 }
 
 /* ---- persistent log -------------------------------------------------------------
-   Everything the console says used to die with the window: after a restart there was no
-   evidence of what went wrong. One file per day, seven days kept, secrets redacted. */
-const LOG_KEEP_DAYS = 7
-const secrets = new Set()
-const logDir = () => join(app.getPath('userData'), 'xiom', 'logs')
-let logDay = ''
-const safeJson = (value) => { try { return JSON.stringify(value) } catch { return String(value) } }
-const redact = (text) => {
-  let out = String(text)
-  for (const secret of secrets) {
-    if (typeof secret === 'string' && secret.length >= 8) out = out.split(secret).join(secret.slice(0, 4) + '••••' + secret.slice(-4))
-  }
-  return out
-}
-const stamp = () => new Date().toISOString().replace('T', ' ').slice(0, 19)
-function pruneLogs(dir) {
-  try {
-    const files = readdirSync(dir).filter((name) => /^xiom-\d{4}-\d{2}-\d{2}\.log$/.test(name)).sort()
-    for (const name of files.slice(0, Math.max(0, files.length - LOG_KEEP_DAYS))) unlinkSync(join(dir, name))
-  } catch { /* pruning is best effort */ }
-}
-function appendLog(level, args) {
-  try {
-    const day = new Date().toISOString().slice(0, 10)
-    const dir = logDir()
-    if (day !== logDay) { mkdirSync(dir, { recursive: true }); logDay = day; pruneLogs(dir) }
-    const text = args.map((a) => (typeof a === 'string' ? a : a instanceof Error ? (a.stack ?? a.message) : safeJson(a))).join(' ')
-    appendFileSync(join(dir, 'xiom-' + day + '.log'), redact(stamp() + ' ' + level + ' ' + text) + '\n')
-  } catch { /* a broken log must never break the app */ }
-}
-function installLogging() {
-  for (const level of ['log', 'warn', 'error']) {
-    const original = console[level].bind(console)
-    console[level] = (...args) => {
-      appendLog(level === 'log' ? 'INFO ' : level === 'warn' ? 'WARN ' : 'ERROR', args)
-      original(...args)
-    }
-  }
-  /* A crash used to leave nothing behind but a vanished window. */
-  process.on('uncaughtException', (error) => {
-    appendLog('FATAL', [error])
-    try { dialog.showErrorBox('XIOM 内部错误', String(error?.stack ?? error) + '\n\n日志：' + logDir()) } catch {}
-    try { app.quit() } catch {}
-  })
-  process.on('unhandledRejection', (reason) => { appendLog('ERROR', ['unhandled rejection', reason]) })
-}
+   Kept in logging.mjs: one file per day, seven days kept, secrets redacted. Fatal errors are
+   reported through onFatal so this file stays about windows, trays and routes. */
+const logging = createLogging({
+  dir: () => join(app.getPath('userData'), 'xiom', 'logs'),
+  onFatal: (text) => { try { dialog.showErrorBox('XIOM 内部错误', text) } catch {} try { app.quit() } catch {} },
+})
+const logDir = logging.dir
 
 /** The gateway card masks keys as first4 + 8 dots + last4; staying compatible keeps a
     redacted answer readable instead of turning into a second round of masking. */
@@ -442,6 +429,7 @@ async function boot() {
     json(res, 200, {
       version: app.getVersion(), gateway: gatewayStatus({ reveal: false }),
       shim: backend.status?.shim ?? null, dataDir, logDir: logDir(), warnings: backend.warnings ?? [],
+      portable: portableData !== '',
     })
   }})
 
@@ -643,7 +631,7 @@ async function boot() {
     directSummary: () => (upstreams === null ? null : upstreams.summary()),
     log: (line) => console.log('[xiom] ' + line),
   })
-  secrets.add(gatewayKey)
+  logging.registerSecret(gatewayKey)
   gateway.setKey(gatewayKey)
   gateway.setEnabled(saved.gatewayEnabled !== false)
   try { await gateway.start({ host: saved.gatewayHost ?? '127.0.0.1', port: saved.gatewayPort ?? GATEWAY_PORT }) }
@@ -1317,7 +1305,7 @@ nativeTheme.themeSource = 'dark'
 app.setAppUserModelId('com.xiom.app')
 /* Before anything else: from now on every console line also lands in today's log file, and a
    crash leaves a stack behind instead of a window that simply disappears. */
-installLogging()
+logging.install()
 app.whenReady().then(() => { boot().catch((e) => { console.error('[xiom] boot failed', e); dialog.showErrorBox('XIOM 启动失败', String(e?.stack ?? e)) }) })
 app.on('second-instance', () => { if (win !== null) { if (win.isMinimized()) win.restore(); win.show(); win.focus() } })
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
