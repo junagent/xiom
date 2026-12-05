@@ -1,7 +1,7 @@
 {
   "name": "xiom",
   "productName": "XIOM",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "type": "module",
   "description": "XIOM — 多模型智能路由桌面端：聚合账号池、路由链与本地 OpenAI 兼容网关",
   "main": "main.mjs",
@@ -32,7 +32,9 @@
     "patch:dashboard": "node scripts/patch-rename-dashboard.mjs",
     "scan": "node scripts/scan-secrets.mjs",
     "verify": "npm test && npm run scan",
-    "dist:portable": "electron-builder --win portable"
+    "dist:portable": "electron-builder --win portable",
+    "build:src": "node scripts/build-from-source.mjs",
+    "checksums": "node scripts/checksums.mjs"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.0.2",
@@ -101,7 +103,9 @@
       "!node_modules/dsh-xdpool/assets/**",
       "!node_modules/dsh-xdpool/scripts/**",
       "!node_modules/**/*.orig-*",
-      "!**/*.orig-*"
+      "!**/*.orig-*",
+      "!**/*.bak-*",
+      "!**/*.bak"
     ],
     "win": {
       "target": [

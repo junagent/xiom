@@ -2,6 +2,15 @@
 
 XIOM 的版本号为三段式：**主版本.次版本.修订**。任何能改变外部行为的东西（新增协议、新增面板、配置格式变化）都会升次版本；只修 bug 的升修订。
 
+## 1.1.2 — 2026-12-05
+
+**让别人能验、也能自己构建**
+
+- 新增 `scripts/build-from-source.mjs`：一条命令从源码产出两个安装包 —— 预检、`npm ci`、打补丁、重生成第三方声明、跑测试、凭据扫描、打包、算校验和，每步失败即停并报原因。开关见 [`BUILDING.md`](BUILDING.md)。
+- 新增 `scripts/checksums.mjs`：产出 `SHA256SUMS.txt`（安装包的 SHA256，`shasum -c` 可用）与 `ASAR-MANIFEST.txt`（`app.asar` 内每个文件的 SHA256 + 总摘要 `asar-tree-sha256`）。前者验证下载到的文件是不是发布的那一个；后者让「自己构建的人」能逐文件比对内容，不必逐字节相同。
+- 新增 [`BUILDING.md`](BUILDING.md)：环境要求、脚本每一步在做什么、国内镜像配置、校验方法、以及「为什么同一个 tag 构建两次 exe 哈希不同」。
+- 修：打包把 `renderer/*.bak-*` 这类开发期备份文件也塞进了 `app.asar`。`build.files` 增加 `!**/*.bak-*` / `!**/*.bak` 排除，包内少 28 个无用文件。
+- 发布页现在附带 `SHA256SUMS.txt` 与 `ASAR-MANIFEST.txt` 两个资产。
 ## 1.1.1 — 2026-12-05
 
 **DSH 里的模型名不再是一串路由 id**

@@ -1,6 +1,6 @@
 # XIOM 功能与边界说明书
 
-版本 1.1.0 · 生成于 2026-12-05 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
+版本 1.1.2 · 生成于 2026-12-05 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
 
 ## 1. 这是什么
 
@@ -9,7 +9,8 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 项 | 值 |
 | --- | --- |
 | 安装目录 | `C:\Users\16400\AppData\Local\Programs\XIOM\XIOM.exe` |
-| 安装包 | `release\XIOM Setup 1.1.0.exe`（130,115,868 字节，NSIS，可选安装目录） |
+| 安装包 | `release\XIOM Setup 1.1.2.exe`（130,115,428 字节，NSIS，可选安装目录） |
+| 便携包 | `release\XIOM-Portable-1.1.2.exe`（116,833,147 字节，单文件免安装） |
 | 界面端口 | `http://127.0.0.1:8325`（固定） |
 | 网关端口 | `127.0.0.1:8326`（OpenAI 兼容） |
 | 池子内部 relay | `127.0.0.1:8331`（仅本进程内部使用，不要对外暴露） |
@@ -35,7 +36,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 网关 | 开关、端口、鉴权、监听范围（仅本机 / 局域网）、模型列表口径、Client 配置说明 |
 | 备份 | 导出/导入整份配置（**含凭据，后端加密**） |
 
-侧栏底部只有两项：`护眼绿`（浅色主题开关）与 `v1.1.0`（检查更新弹窗入口）。上游的「点 Star」「交流群」「侧栏入口」「品牌字标」都已移除（见 7）。
+侧栏底部只有两项：`护眼绿`（浅色主题开关）与 `v1.1.2`（检查更新弹窗入口）。上游的「点 Star」「交流群」「侧栏入口」「品牌字标」都已移除（见 7）。
 
 ### 2.3 主题
 「护眼绿」切的是客户端自己的浅色调色板（`localStorage['xdpool.theme']`，`.app[data-theme=light]`）。XIOM 的壳会跟随：顶栏背景 `#F9FBF7`、文字 `#4C5A43`、边框 `#DDE7D3`、窗口三键字形改用深色 `#2D3A25`；用户的选择由壳自己记在 `%APPDATA%\XIOM\xiom\ui-theme.json`（**不能**放 `settings.json`，见 6.4），重启保持。
@@ -140,7 +141,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 登记时会去问一次 `/v1/models`；端点不允许列模型（如部分中转）时，保存仍成功但模型列表为空，需要手动填模型名（`models` 字段可逗号分隔）。
 
 ### 4.7 其他
-- 「检查更新」是**假的**：固定显示「已是最新版本 v1.1.0」（版本号跟着 package.json 的 version 走），没有自更新通道（按用户指示保持现状）。
+- 「检查更新」是**假的**：固定显示「已是最新版本 v1.1.2」（版本号跟着 package.json 的 version 走），没有自更新通道（按用户指示保持现状）。
 - 快照**不含凭据**（`.credentials.yaml` 与密钥）；换机迁移请用「备份」页导出。
 - 快照回滚需重启 XIOM 生效（池子把配置缓存在内存）。
 - 网关 key 用 Windows DPAPI（safeStorage）加密存在 `settings.json` 的 `gatewayKeyEnc`；绑定当前 Windows 账号，换用户/换机需重置。
@@ -344,15 +345,27 @@ XIOM 只拥有 profile 里 `xiom:` 那一段的 `models:`，整份文件归 DSH 
 
 ## 8. 构建与验收
 
-构建（必须显式 env，`timeoutMs` 至少 300s）：
+完整构建（推荐，一条命令走完 依赖 → 补丁 → 测试 → 声明 → 打包 → 校验和，已开源给外部用户，见 `BUILDING.md`）：
 ```
-node C:\Users\16400\xiom\node_modules\electron-builder\cli.js --win nsis portable
+npm run build:src                 # = node scripts/build-from-source.mjs
+```
+它内部按顺序执行：`npm ci --legacy-peer-deps` → 检查/补拉 Electron 二进制 → `npm run strip` → `node --test test/*.test.mjs`（80 例）→ `scripts/scan-secrets.mjs` → `electron-builder --win --dir` → `scripts/make-notices.mjs`（必须吃预打包的 asar）→ `electron-builder --win nsis portable` → `scripts/checksums.mjs`。实测干净树约 10 分钟。
+
+只重打包（跳过依赖安装，node_modules 已就绪时）：
+```
+node scripts\build-from-source.mjs --skip-install
+```
+env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec`、`windir`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`TEMP`、`ELECTRON_MIRROR`、`ELECTRON_BUILDER_BINARIES_MIRROR`、`npm_config_cache`。实测：只做安装包约 190 秒；同时做 `nsis` + `portable` 约 415 秒（产物 `release\XIOM Setup <版本>.exe` 约 130 MB、`release\XIOM-Portable-<版本>.exe` 约 117 MB）。
+
+校验和（`release\SHA256SUMS.txt` + `release\ASAR-MANIFEST.txt`，后者含 `asar-tree-sha256`，自建者可用它逐项比对包内容）：
+```
+node scripts\checksums.mjs
 ```
 env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec`、`windir`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`TEMP`、`ELECTRON_MIRROR`、`ELECTRON_BUILDER_BINARIES_MIRROR`、`npm_config_cache`。实测：只做安装包约 190 秒；同时做 `nsis` + `portable` 约 415 秒（产物 `release\XIOM Setup <版本>.exe` 约 130 MB、`release\XIOM-Portable-<版本>.exe` 约 117 MB）。
 
 静默安装并核对包内容（asar 路径**不带**前导反斜杠）：
 ```
-spawnSync('release\\XIOM Setup 1.1.0.exe', ['/S'])                 // 约 36–44 秒
+spawnSync('release\\XIOM Setup 1.1.2.exe', ['/S'])                 // 约 36–44 秒
 asar.extractFile(arch, 'gateway.mjs')                            // 核对代码版本
 asar.extractFile(arch, 'renderer\\app.js')
 ```

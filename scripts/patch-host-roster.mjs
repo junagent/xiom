@@ -135,11 +135,30 @@ const ORIGINAL = [
   '\t\treturn hostRosterCache;',
   '\t};'
 ].join('\n');
-if (!source.includes(ORIGINAL)) {
-  console.error('[patch-host-roster] upstream hostRoster block not found');
+// dsh-xdpool 3.0.7 ships the same block written slightly differently (wholesale assignment
+// instead of a local const), so both shapes are accepted.
+const ORIGINAL_307 = [
+  '\tlet hostRosterCache = [];',
+  '\tconst hostRoster = async () => {',
+  '\t\ttry {',
+  '\t\t\thostRosterCache = (await channelLane.rows()).map((row) => ({',
+  '\t\t\t\tid: row.id,',
+  '\t\t\t\tchannel: row.channel,',
+  '\t\t\t\tmodelId: row.modelId,',
+  '\t\t\t\tname: row.name',
+  '\t\t\t}));',
+  '\t\t} catch (error) {',
+  '\t\t\tctx.logger?.warn?.("dsh-xdpool: could not list login-channel models:", error);',
+  '\t\t}',
+  '\t\treturn hostRosterCache;',
+  '\t};'
+].join('\n');
+const original = [ORIGINAL, ORIGINAL_307].find((o) => source.includes(o));
+if (original === undefined) {
+  console.error('[patch-host-roster] upstream hostRoster block not found (neither shape)');
   process.exit(1);
 }
-source = source.replace(ORIGINAL, V2);
+source = source.split(original).join(V2);
 if (!existsSync(target + '.orig-host-roster')) copyFileSync(target, target + '.orig-host-roster');
 writeFileSync(target, source);
 console.log('[patch-host-roster] roster now accumulates per channel (v2)');
