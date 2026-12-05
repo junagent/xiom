@@ -11,6 +11,19 @@ import { join } from 'node:path'
 
 const KEEP_DAYS = 7
 
+const two = (n) => String(n).padStart(2, '0')
+
+/** YYYY-MM-DD in the machine's own time zone — the day the user would name. */
+export function localDay(at = new Date()) {
+  return at.getFullYear() + '-' + two(at.getMonth() + 1) + '-' + two(at.getDate())
+}
+
+/** 'YYYY-MM-DD HH:MM:SS', local. People compare a log line against what they were doing, not
+    against UTC: a 01:00 crash used to be filed as 17:00 the previous day, in yesterday's file. */
+export function localStamp(at = new Date()) {
+  return localDay(at) + ' ' + two(at.getHours()) + ':' + two(at.getMinutes()) + ':' + two(at.getSeconds())
+}
+
 export function createLogging(options) {
   const dir = options.dir // () => absolute folder
   const onFatal = options.onFatal // (text) => void, host shows the dialog and quits
@@ -30,7 +43,7 @@ export function createLogging(options) {
     return out
   }
 
-  const stamp = () => new Date().toISOString().replace('T', ' ').slice(0, 19)
+  const stamp = () => localStamp()
 
   /* KEEP_DAYS files in total, today's included: counting only the ones already on disk left one
      extra file behind every day, so a "7 days" promise slowly became eight. */
@@ -48,7 +61,7 @@ export function createLogging(options) {
 
   function write(level, args) {
     try {
-      const day = new Date().toISOString().slice(0, 10)
+      const day = localDay()
       const folder = dir()
       if (day !== logDay) { mkdirSync(folder, { recursive: true }); logDay = day; prune(folder, day) }
       const text = args.map((a) => (typeof a === 'string' ? a : a instanceof Error ? (a.stack ?? a.message) : safeJson(a))).join(' ')

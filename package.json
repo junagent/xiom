@@ -1,7 +1,7 @@
 {
   "name": "xiom",
   "productName": "XIOM",
-  "version": "1.1.4",
+  "version": "1.1.5",
   "type": "module",
   "description": "XIOM — 多模型智能路由桌面端：聚合账号池、路由链与本地 OpenAI 兼容网关",
   "main": "main.mjs",
@@ -81,6 +81,7 @@
       "logging.mjs",
       "gateway-anthropic.mjs",
       "tool-calls.mjs",
+      "ports.mjs",
       "snapshot.mjs",
       "diagnostics.mjs",
       "upstreams.mjs",

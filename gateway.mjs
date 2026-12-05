@@ -238,7 +238,7 @@ export function createGateway(options) {
     return { base: upstreamBase, key: options.upstreamKey?.() ?? '', model, alias: '' }
   }
   const state = {
-    enabled: true, host: '127.0.0.1', port: 8326, key: '', error: '',
+    enabled: true, host: '127.0.0.1', port: 8326, key: '', error: '', errorCode: '',
     stats: { requests: 0, failed: 0, aborted: 0, inputTokens: 0, outputTokens: 0 },
   }
   let server = null
@@ -2039,15 +2039,41 @@ export function createGateway(options) {
     state,
     probe,
     listModels,
+    /* Nothing is claimed until the kernel agrees. The old order recorded the requested host and
+       port *before* listening, so a refused port left the host believing it owned 8326: the card
+       printed a dead endpoint, a retry on "the same port" was skipped as a no-op, and the reason
+       was one console.warn away from invisible. The old listener is also kept until the new one
+       binds, so a failed move (busy port) no longer kills a gateway that was working. */
     async start({ host = state.host, port = state.port } = {}) {
-      state.host = host
-      state.port = port
-      if (server !== null) await this.stop()
-      server = createServer((req, res) => { void handler(req, res) })
-      await new Promise((resolve, reject) => {
-        server.once('error', (error) => { state.error = String(error?.message ?? error); reject(error) })
-        server.listen(port, host, () => { state.port = server.address().port; state.error = ''; resolve() })
+      const bind = (bindHost, bindPort) => new Promise((resolve) => {
+        const next = createServer((req, res) => { void handler(req, res) })
+        const failed = (error) => {
+          try { next.close(() => {}) } catch { /* never listened */ }
+          resolve({ opened: null, error })
+        }
+        next.once('error', failed)
+        next.listen(bindPort, bindHost, () => { next.removeListener('error', failed); resolve({ opened: next, error: null }) })
       })
+      let attempt = await bind(host, port)
+      /* Same port as the one we already hold: the first bind cannot succeed, so let go and retry. */
+      if (attempt.opened === null && server !== null) {
+        await this.stop()
+        attempt = await bind(host, port)
+      }
+      if (attempt.opened === null) {
+        state.error = String(attempt.error?.message ?? attempt.error)
+        state.errorCode = String(attempt.error?.code ?? '')
+        const error = new Error(state.error)
+        error.code = state.errorCode
+        throw error
+      }
+      const previous = server
+      server = attempt.opened
+      state.host = host
+      state.port = server.address().port
+      state.error = ''
+      state.errorCode = ''
+      if (previous !== null) await new Promise((resolve) => previous.close(() => resolve()))
       log('gateway listening on ' + host + ':' + state.port)
       return state
     },

@@ -5,9 +5,9 @@ import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomBytes, createHash } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
-import { createServer } from 'node:net'
 import { request as httpRequest } from 'node:http'
 import { startBackend, enableRelay } from './backend.mjs'
+import { portIsFree, findFreePort, portOwner, describeOwner } from './ports.mjs'
 import { createGateway } from './gateway.mjs'
 import { createSnapshots, defaultFiles } from './snapshot.mjs'
 import { createUsage } from './usage.mjs'
@@ -140,14 +140,8 @@ const maskKey = (key) => {
   return text.slice(0, 4) + '••••••••' + text.slice(-4)
 }
 
-function portIsFree(port) {
-  return new Promise((resolve) => {
-    const probe = createServer()
-    probe.once('error', () => resolve(false))
-    probe.once('listening', () => probe.close(() => resolve(true)))
-    probe.listen(port, '127.0.0.1')
-  })
-}
+/* Port questions ("is it free", "who holds it") moved to ports.mjs: three listeners ask them
+   now, and the answer has to survive being written into a self-check row. */
 
 const randomKey = () => randomBytes(24).toString('base64url')
 /* A fresh token on every launch, handed only to the page we serve. It is what separates "our
@@ -217,6 +211,12 @@ let quitting = false
 let closeToTray = true
 let hideHinted = false
 let settingsRef = null
+/* Set when a listener could not have its port and XIOM moved: the card and the self-check both
+   repeat it, because a port that moved without anyone being told is a broken client. */
+let gatewayNote = ''
+/* Whoever was sitting on the wanted port, kept as text so the card can still name them after
+   the gateway has moved somewhere else and its own port is, by definition, no longer evidence. */
+let gatewayOwner = ''
 
 const stateFile = () => join(app.getPath('userData'), 'window-state.json')
 function readWindowState() {
@@ -268,14 +268,76 @@ function saveWindowState() {
   } catch {}
 }
 
+/* ---- where the three listeners go ----------------------------------------------------------
+   The UI port is the origin the renderer's localStorage lives under, so sliding to an ephemeral
+   port is not a graceful fallback: it is a different app — no saved tab, no backup history, a
+   "first run" that never happened. The gateway port is a promise to clients already pointed at
+   it. The relay port must avoid the gateway's, because the pool's own default is that number.
+   So every port is decided here, remembered on disk, and anything that had to move is said out
+   loud instead of being quietly patched over. */
+const uiPortFile = () => join(app.getPath('userData'), 'xiom', 'ui-port.json')
+function readUiPort() {
+  try {
+    const port = Number(JSON.parse(readFileSync(uiPortFile(), 'utf8'))?.port)
+    return Number.isInteger(port) && port > 0 && port < 65536 ? port : null
+  } catch { return null }
+}
+function writeUiPort(port) {
+  try { writeFileSync(uiPortFile(), JSON.stringify({ port })) } catch (e) { console.warn('[xiom] ui port not saved', e?.message) }
+}
+
+/** The packaged default first, then whichever port this install last served on, then the next
+    free one nearby. Default-first matters because renderer storage is per origin: going back to
+    8325 the moment it is free puts the user's own sidebar state back in front of them, while
+    remembering-only would strand a machine on 8350 forever after one busy morning. */
+async function pickUiPort() {
+  const remembered = readUiPort()
+  const order = remembered !== null && remembered !== UI_PORT ? [UI_PORT, remembered] : [UI_PORT]
+  for (const port of order) if (await portIsFree(port)) return port
+  const busy = order[order.length - 1]
+  const who = describeOwner(portOwner(busy))
+  const next = await findFreePort(UI_PORT + 25, { span: 25, skip: order })
+  console.warn('[xiom] ui port ' + order.join(' and ') + ' are taken' + (who === '' ? '' : ' (last checked: ' + who + ')') +
+    '; serving on ' + (next === null ? 'an ephemeral port (renderer storage will not persist)' : next))
+  return next ?? 0
+}
+
+/** A private port for the pool relay that is neither the gateway's nor somebody else's. The
+    packaged default comes first, and the port this run gets is not written back as the next run's
+    wish: a relaunch seconds after a quit can still find the old listener's port unavailable, and
+    remembering that accident makes the relay walk one port per restart. Trying the default again
+    each time is what keeps it at 8331 instead. */
+async function pickRelayPort({ avoid, hint }) {
+  const order = [RELAY_PORT]
+  if (Number.isInteger(hint) && hint > 0 && hint !== RELAY_PORT) order.push(hint)
+  const usable = (port) => port !== avoid && portIsFree(port)
+  for (const port of order) if (await usable(port)) return port
+  /* One quick second chance: the usual reason the default just failed is our own previous process
+     still letting go of it. */
+  await new Promise((resolve) => setTimeout(resolve, 1200))
+  for (const port of order) if (await usable(port)) return port
+  const next = await findFreePort(RELAY_PORT + 1, { span: 20, skip: [avoid, ...order] })
+  const trouble = order.includes(avoid) ? ' clashes with the gateway' : (order.length === 1 ? ' is taken' : ' are taken')
+  console.warn('[xiom] relay port ' + order.join('/') + trouble + '; using ' + (next ?? order[0]))
+  return next ?? (order.find((port) => port !== avoid) ?? RELAY_PORT)
+}
+
+/** The xiom settings section as one object: every writer goes through here, so a field is never
+    dropped from disk by a call site that forgot it. */
+const xiomFields = (saved) => ({
+  gatewayEnabled: saved.gatewayEnabled !== false,
+  gatewayHost: saved.gatewayHost,
+  gatewayPort: saved.gatewayPort,
+})
+
 async function boot() {
   const dataDir = join(app.getPath('userData'), 'xiom')
   mkdirSync(dataDir, { recursive: true })
-  const uiPort = (await portIsFree(UI_PORT)) ? UI_PORT : 0
-  if (uiPort === 0) console.warn('[xiom] ui port ' + UI_PORT + ' is taken; falling back to an ephemeral port (renderer storage will not persist)')
+  const uiPort = await pickUiPort()
   backend = await startBackend({ dataDir, port: uiPort })
   const ws = backend.webServer
   const origin = 'http://127.0.0.1:' + ws.port
+  writeUiPort(ws.port)
 
   const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml' }
   const serveFile = (path, res) => {
@@ -546,6 +608,11 @@ async function boot() {
     push({ id: 'gateway', title: '网关监听', ok: gwOn,
       detail: gateway === null ? '网关还没起来' : (gwOn ? ('http://' + gateway.state.host + ':' + gateway.state.port) : (gateway.state.enabled ? ('已开启但没在监听：' + (gateway.state.error || '原因未知')) : '网关是关闭状态，客户端会全部拿到 503')),
       fix: gwOn ? null : { kind: 'tab', tab: '网关', label: '去网关页' } })
+    /* One row for "where is everything listening": the UI, the gateway and the private relay are
+       three ports, and the failure users actually hit is two of them wanting the same number. */
+    push({ id: 'ports', title: '监听端口', ok: gateway !== null && gateway.state.error === '',
+      detail: '界面 ' + ws.port + ' · 网关 ' + (gateway === null ? '未启动' : gateway.state.port) +
+        ' · 中继 ' + ((relay && relay.port) || RELAY_PORT) + (gatewayNote === '' ? '' : '；' + gatewayNote) })
     push({ id: 'key', title: '调用密钥', ok: hasKey,
       detail: hasKey ? ('主密钥已设置' + (extraKeys > 0 ? '，另有 ' + extraKeys + ' 个附加密钥' : '')) : '没有任何可用的网关密钥，客户端会全部拿到 401',
       fix: hasKey ? null : { kind: 'tab', tab: '网关', label: '去网关页生成密钥' } })
@@ -569,17 +636,30 @@ async function boot() {
       summary: { accounts: total, accountsLive: live, upstreams: up, gateway: gwOn, keys: extraKeys + (gateway !== null && gateway.state.key !== '' ? 1 : 0) } })
   }})
 
-  // 1) The pool's own OpenAI shim, behind XIOM, on a private port.
-  let relay = null
-  try {
-    relay = await enableRelay(backend.root, { port: RELAY_PORT, host: '127.0.0.1' })
-    console.log('[xiom] pool relay on ' + relay.endpoint)
-  } catch (e) { console.warn('[xiom] pool relay not started', e?.message) }
-
-  // 2) XIOM's public gateway on the stable port, with its own key.
+  // ---- two listeners, one saved document ---------------------------------------------------
+  /* Read before either listener starts: the relay's port has to avoid the gateway's, so the
+     gateway's port has to be known first. */
   const settings = backend.root.settings
   const saved = settings.store.xiom ??= {}
   settingsRef = settings
+  const gatewayHostWanted = saved.gatewayHost ?? '127.0.0.1'
+  const gatewayPortWanted = Number(saved.gatewayPort ?? GATEWAY_PORT)
+
+  // 1) The pool's own OpenAI shim, behind XIOM, on a private port.
+  /* Chosen here, not by the pool: its own default relay port is 8326 — the very number XIOM's
+     gateway publishes — so letting it choose is how the gateway ends up dead on a warn line while
+     the relay answers every client request with 401. */
+  let relay = null
+  try {
+    const port = await pickRelayPort({ avoid: gatewayPortWanted, hint: Number(saved.relayPort) })
+    relay = await enableRelay(backend.root, { port, host: '127.0.0.1' })
+    console.log('[xiom] pool relay on ' + relay.endpoint)
+  } catch (e) {
+    relay = null
+    console.warn('[xiom] pool relay not started: ' + (e?.message ?? e))
+  }
+
+  // 2) XIOM's public gateway on the stable port, with its own key.
   closeToTray = saved.closeToTray !== false
   captionLight = readCaptionTheme() === 'light'
   nativeTheme.themeSource = captionLight ? 'light' : 'dark'
@@ -634,8 +714,38 @@ async function boot() {
   logging.registerSecret(gatewayKey)
   gateway.setKey(gatewayKey)
   gateway.setEnabled(saved.gatewayEnabled !== false)
-  try { await gateway.start({ host: saved.gatewayHost ?? '127.0.0.1', port: saved.gatewayPort ?? GATEWAY_PORT }) }
-  catch (e) { console.warn('[xiom] gateway failed to bind', e?.message) }
+  /* The public port is a promise to clients already pointed at it, so a busy port is not
+     "warn and move on": name whoever holds it, take the next free port, remember it, and leave
+     the whole story where the card and the self-check can both repeat it. Silence here is what
+     let the pool relay sit on 8326 and answer for XIOM. */
+  gatewayNote = ''
+  gatewayOwner = ''
+  try { await gateway.start({ host: gatewayHostWanted, port: gatewayPortWanted }) }
+  catch (e) {
+    const who = describeOwner(portOwner(gatewayPortWanted))
+    gatewayOwner = who
+    const blocker = who === '' ? '另一个程序' : who
+    console.warn('[xiom] gateway cannot listen on ' + gatewayHostWanted + ':' + gatewayPortWanted +
+      (who === '' ? '' : ' — held by ' + who) + ': ' + (e?.message ?? e))
+    const alt = e?.code === 'EADDRINUSE' ? await findFreePort(gatewayPortWanted + 1, { span: 20, skip: [relay?.port ?? 0] }) : null
+    if (alt !== null) {
+      try {
+        await gateway.start({ host: gatewayHostWanted, port: alt })
+        /* The saved port is intent, not circumstance: it is what the user asked for and what their
+           clients were told. Overwriting it here would make a one-off squatter permanent, so the
+           fallback lives in gateway.state for this run only and the next launch tries the wanted
+           port again. */
+        gatewayNote = gatewayPortWanted + ' 被' + blocker + '占用，网关这次改用 ' + alt +
+          ' —— 客户端要把地址改成 http://' + gatewayHostWanted + ':' + alt + '/v1（密钥不变）；占用解除后重启会回到 ' + gatewayPortWanted
+        console.warn('[xiom] gateway moved to ' + gateway.endpoint() + ' because ' + gatewayPortWanted + ' is busy')
+      } catch (e2) {
+        gatewayNote = gatewayPortWanted + ' 被' + blocker + '占用，换到 ' + alt + ' 也没起来：' + (e2?.message ?? e2)
+        console.error('[xiom] gateway could not start on any port: ' + (e2?.message ?? e2))
+      }
+    } else {
+      gatewayNote = gatewayPortWanted + ' 被' + blocker + '占用，网关没起来：' + (e?.message ?? e)
+    }
+  }
   /* No key characters in here: this line goes to a log file, and log files end up in support bundles. */
   console.log('[xiom] gateway ' + gateway.endpoint() + ' key configured' + (relay ? '' : ' (no upstream relay)'))
 
@@ -708,6 +818,11 @@ async function boot() {
     key: gateway.state.enabled ? (options.reveal === true ? gatewayKey : maskKey(gatewayKey)) : '',
     keyMasked: gateway.state.enabled ? maskKey(gatewayKey) : '', keyRevealed: options.reveal === true && gateway.state.enabled,
     error: gateway.state.error,
+    /* errorText is the sentence the card shows: a bare "listen EADDRINUSE: …" tells a user nothing
+       about what to do, and a port that moved in silence is worse than one that failed. */
+    errorText: gatewayNote !== '' ? gatewayNote : (gateway.state.error === '' ? '' : '端口监听失败：' + gateway.state.error),
+    portOwner: gatewayOwner,
+    note: gatewayNote,
     stats: gateway.state.stats,
   })
   ws.register({ kind: 'exact', path: '/xiom/gateway', handler: async (req, res) => {
@@ -723,12 +838,25 @@ async function boot() {
       if (typeof patch.host === 'string') saved.gatewayHost = patch.host
       if (typeof patch.port === 'number') saved.gatewayPort = patch.port
       await storeGatewayKey(settings, gatewayKey)
-      await settings.update('xiom', { gatewayEnabled: saved.gatewayEnabled !== false, gatewayHost: saved.gatewayHost, gatewayPort: saved.gatewayPort })
+      await settings.update('xiom', xiomFields(saved))
       gateway.setKey(gatewayKey)
       gateway.setEnabled(saved.gatewayEnabled !== false)
-      const wantPort = saved.gatewayPort ?? GATEWAY_PORT
+      const wantPort = Number(saved.gatewayPort ?? GATEWAY_PORT)
       const wantHost = saved.gatewayHost ?? '127.0.0.1'
-      if (wantPort !== gateway.state.port || wantHost !== gateway.state.host) await gateway.start({ host: wantHost, port: wantPort })
+      /* A dead gateway has to be restartable: with only "port or host changed" as the test, asking
+         the card to retry the port it failed on was a no-op and the stale error stayed on screen. */
+      if (wantPort !== gateway.state.port || wantHost !== gateway.state.host || gateway.state.error !== '') {
+        try {
+          await gateway.start({ host: wantHost, port: wantPort })
+          gatewayNote = ''
+          gatewayOwner = ''
+        } catch (e) {
+          const who = describeOwner(portOwner(wantPort))
+          gatewayOwner = who
+          gatewayNote = wantPort + ' 被' + (who === '' ? '另一个程序' : who) + '占用，网关没起来：' + (e?.message ?? e)
+          return json(res, 409, { error: gatewayNote, ...gatewayStatus({ reveal: uiTokenOk(req) }) })
+        }
+      }
       json(res, 200, gatewayStatus({ reveal: uiTokenOk(req) }))
     } catch (e) { json(res, 500, { error: String(e?.message ?? e), ...gatewayStatus({ reveal: uiTokenOk(req) }) }) }
   }})

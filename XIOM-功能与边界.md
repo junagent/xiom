@@ -11,9 +11,9 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 安装目录 | `C:\Users\16400\AppData\Local\Programs\XIOM\XIOM.exe` |
 | 安装包 | `release\XIOM Setup 1.1.4.exe`（130,119,085 字节，NSIS，可选安装目录） |
 | 便携包 | `release\XIOM-Portable-1.1.4.exe`（116,863,053 字节，单文件免安装） |
-| 界面端口 | `http://127.0.0.1:8325`（固定） |
-| 网关端口 | `127.0.0.1:8326`（OpenAI 兼容） |
-| 池子内部 relay | `127.0.0.1:8331`（仅本进程内部使用，不要对外暴露） |
+| 界面端口 | `http://127.0.0.1:8325`（默认；被占则顺延，见 §6.15） |
+| 网关端口 | `127.0.0.1:8326`（OpenAI 兼容；被占则自动换端口并在面板与自检里说明，见 §6.15） |
+| 池子内部 relay | `127.0.0.1:8331`（由宿主分配，仅本进程内部使用，不要对外暴露） |
 | 应用数据 | `%APPDATA%\XIOM\xiom\` |
 | 账号/凭据数据 | `C:\Users\16400\.dsh\`、`C:\Users\16400\.xdpool\` |
 
@@ -310,11 +310,21 @@ XIOM 只拥有 profile 里 `xiom:` 那一段的 `models:`，整份文件归 DSH 
 - 判据（`main.mjs` 顶部，`app.setPath('userData', …)` 之前）：`process.env.PORTABLE_EXECUTABLE_DIR`（electron-builder 的 portable target 会设，指向用户放 exe 的真实目录，因为运行时其实解压到 `%TEMP%`）→ 数据放 `<exe 目录>\XIOM-data\xiom\`；
 - 解包运行（比如装了 `--dir` 版本）另可用标记文件：exe 旁放空文件 `portable.flag` 或 `xiom-portable.json`；
 - `GET /xiom/info` 现在多一个 `portable: true/false`，诊断包的 manifest 也照实记录；
-- 端口与设置照旧：UI 8325 / 网关 8326 / relay 8331。**同时跑便携版和安装版会抢 8326**，先关一个；
+- 端口与设置照旧：UI 8325 / 网关 8326 / relay 8331。**同时跑便携版和安装版会抢 8326**，先关一个——1.1.5 起即使抢了也不会哑掉：网关会换端口并把新地址写在卡片和自检里（见 §6.15）；
 - 便携版启动比安装版慢约 30 秒（117 MB 单文件要先解压到临时目录，这是 portable 格式的固有代价）；
 - 数据带走 ≠ 凭据解密：DPAPI 与机器/用户绑定，换机器后要在「登录通道」重新登录（这是设计，不是缺陷）。
 
-### 6.15 代码拆分（为什么 2026-12 之后文件变了）
+### 6.15 端口被占用时（1.1.5 起）
+
+XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内部）。池子自己的**默认 relay 端口也是 8326** —— 和网关公布出去的号码一样，谁先起来谁占住它，所以「端口被占用」在默认配置下是常事，不是意外。
+
+- **网关（8326）**：绑定失败先找出占用者（`netstat -ano` + `tasklist`/`wmic`，显示成 `XIOM.exe（PID 56556）`），再换到 8326 之后第一个空闲端口，并把一句中文说明放进网关卡片与自检：`8326 被 … 占用，网关这次改用 8340 —— 客户端要把地址改成 http://127.0.0.1:8340/v1（密钥不变）；占用解除后重启会回到 8326`。`settings.json` 里存的是**意图**（你填的端口），一次性的占用不会把它改掉。**地址变了要自己去改客户端**：DSH profile 的 `baseUrl` 不会被自动改写（`dsh-models.mjs` 只同步模型表）。在网关页把端口填回 8326 并保存即可重试，仍被占则返回 409 并带原因。
+- **界面（8325）**：取端口的顺序是 **8325 → 上次用过的（记在 `%APPDATA%\XIOM\xiom\ui-port.json`）→ 8350 起第一个空闲端口**，用哪个就记哪个。渲染层存储跟着 origin 走，**换端口等于换一个应用**（页签、备份历史会像是第一次运行）——所以只在被占时才挪，占用一解除就回到 8325，原来的页签与备份历史也跟着回来。仍然一个都拿不到才退回临时端口（此时界面能用，但存储不落地）。
+- **relay（8331）**：由宿主分配，避开网关端口。每次先试 8331，被占（常见原因：上一轮自己刚退出、端口还没放手）会等 1.2 秒复探一次，再顺延到 8332 起第一个空闲端口。**顺延结果不写进设置**，所以下次启动还是先试 8331 —— 这样不会每重启一次就把内部端口往前挪一格。实际端口看自检面板的「监听端口」一行，或 `GET /plugins/dsh-xdpool/relay`。
+- 常见占用者：同一台机器上同时开着**安装版和便携版**；上一次退得不干净的 `XIOM.exe`（托盘里还有图标就是它）。任务管理器里结束残留的 `XIOM.exe`，网关就会回到 8326。
+- 日志里查这件事：`[xiom] ui port … is taken by …`、`[xiom] gateway cannot listen on … — held by …`、`[xiom] gateway moved to …`、`[xiom] relay port … is taken; using …`。日志现在按本地时间写（1.1.5 起），文件在 `%APPDATA%\XIOM\xiom\logs\`。
+
+### 6.16 代码拆分（为什么 2026-12 之后文件变了）
 
 `gateway.mjs` 曾 2,239 行。现在：
 
@@ -356,7 +366,7 @@ XIOM 只拥有 profile 里 `xiom:` 那一段的 `models:`，整份文件归 DSH 
 ```
 npm run build:src                 # = node scripts/build-from-source.mjs
 ```
-它内部按顺序执行：`npm ci --legacy-peer-deps` → 检查/补拉 Electron 二进制 → `npm run strip` → `node --test test/*.test.mjs`（88 例）→ `scripts/scan-secrets.mjs` → `electron-builder --win --dir` → `scripts/make-notices.mjs`（必须吃预打包的 asar）→ `electron-builder --win nsis portable` → `scripts/checksums.mjs`。实测干净树约 10 分钟。
+它内部按顺序执行：`npm ci --legacy-peer-deps` → 检查/补拉 Electron 二进制 → `npm run strip` → `node --test test/*.test.mjs`（96 例）→ `scripts/scan-secrets.mjs` → `electron-builder --win --dir` → `scripts/make-notices.mjs`（必须吃预打包的 asar）→ `electron-builder --win nsis portable` → `scripts/checksums.mjs`。实测干净树约 10 分钟。
 
 只重打包（跳过依赖安装，node_modules 已就绪时）：
 ```

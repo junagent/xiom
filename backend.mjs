@@ -315,15 +315,26 @@ async function warmModelCatalog(root) {
   warn('chain roster still incomplete — some 路由 members may read as 不在册')
 }
 
-/** Turn the LAN relay on with a stable key (desktop default). */
-export async function enableRelay(root, { port = 8326, lan = false } = {}) {
+/** Turn the pool relay on with a stable key (desktop default).
+ *
+ *  The port is a parameter, never a guess: the pool's own default is 8326, the port XIOM's public
+ *  gateway publishes, so a relay that picks its own number evicts the gateway. And the answer is
+ *  read, not assumed — the pool returns 200 even when its listener refused the port, and trusting
+ *  the status code made XIOM print "pool relay on …" for a relay that was not there. */
+export async function enableRelay(root, { port = 8331, host = '127.0.0.1', lan = false } = {}) {
   const base = `http://127.0.0.1:${root.webServer.port}/plugins/dsh-xdpool/relay`
   const cur = await (await fetch(base)).json()
-  if (cur.enabled && cur.port === port) return cur
+  if (cur.enabled && cur.port === port && cur.listening !== false) return cur
   const key = cur.key || randomBytes(24).toString('base64url')
   const r = await fetch(base, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ enabled: true, port, host: lan ? '0.0.0.0' : '127.0.0.1', key }),
+    body: JSON.stringify({ enabled: true, port, host: lan ? '0.0.0.0' : host, key }),
   })
-  return await r.json()
+  const next = await r.json()
+  if (next?.listening === false || (typeof next?.error === 'string' && next.error !== '')) {
+    const error = new Error('中继没能在 ' + host + ':' + port + ' 监听：' + (next?.error || '未知原因'))
+    error.relay = next
+    throw error
+  }
+  return next
 }

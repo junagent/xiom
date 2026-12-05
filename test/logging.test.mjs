@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { createLogging } from '../logging.mjs'
+import { createLogging, localDay, localStamp } from '../logging.mjs'
 
 const withDir = (fn) => {
   const dir = mkdtempSync(join(tmpdir(), 'xiom-log-'))
@@ -16,7 +16,7 @@ test('密钥写进日志时只剩前 4 后 4', () => withDir((dir) => {
   const log = createLogging({ dir: () => dir })
   log.registerSecret('xiom-AbCdEfGhIjKlMnOpQrStUvWx')
   log.write('INFO ', ['gateway key configured as xiom-AbCdEfGhIjKlMnOpQrStUvWx'])
-  const text = readFileSync(join(dir, 'xiom-' + new Date().toISOString().slice(0, 10) + '.log'), 'utf8')
+  const text = readFileSync(join(dir, 'xiom-' + localDay() + '.log'), 'utf8')
   assert.ok(text.includes('INFO '), '日志行带着级别')
   assert.ok(!text.includes('xiom-AbCdEfGhIjKlMnOpQrStUvWx'), '明文密钥不许出现')
   assert.ok(text.includes('xiom••••UvWx'), '只留首尾各四位')
@@ -42,8 +42,17 @@ test('日志按天分文件，只留最近 7 天', () => withDir((dir) => {
 test('对象与 Error 都能变成一行，写不进去也不抛', () => withDir((dir) => {
   const log = createLogging({ dir: () => dir })
   log.write('ERROR', ['boom', new Error('kaput'), { a: 1 }])
-  const text = readFileSync(join(dir, 'xiom-' + new Date().toISOString().slice(0, 10) + '.log'), 'utf8')
+  const text = readFileSync(join(dir, 'xiom-' + localDay() + '.log'), 'utf8')
   assert.ok(text.includes('boom') && text.includes('kaput') && text.includes('"a":1'))
   const broken = createLogging({ dir: () => join(dir, 'nope', 'deeper', '\u0000bad') })
   assert.doesNotThrow(() => broken.write('INFO ', ['x']))
 }))
+
+test('日志时间用本地时间，凌晨的条目不会落到昨天', () => {
+  /* 2020-01-02 03:04:05 local. Built from local parts on purpose: the bug was that the file name
+     came from toISOString(), so a 01:00 crash in Shanghai was filed as 17:00 of the previous day. */
+  const at = new Date(2020, 0, 2, 3, 4, 5)
+  assert.equal(localDay(at), '2020-01-02')
+  assert.equal(localStamp(at), '2020-01-02 03:04:05')
+  assert.equal(localDay(new Date(2020, 11, 31, 23, 59, 59)), '2020-12-31', '跨年也是本地日期')
+})

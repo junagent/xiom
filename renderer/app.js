@@ -68,7 +68,9 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     const shared = Array.isArray(real.shared) ? real.shared : candidates.map((c) => c.id)
     return { ...real,
       enabled: st.enabled, listening: st.listening, host: st.host, port: st.port,
-      endpoint: origin, key: st.key, error: st.error ?? real.error ?? '',
+      // errorText is XIOM's own sentence ("8326 被 XIOM.exe（PID …）占用，网关改用 8340 —— …") and
+      // is preferred: it says what happened and what to change, which the raw errno never does.
+      endpoint: origin, key: st.key, error: st.errorText ?? st.error ?? real.error ?? '',
       stats: st.stats ?? real.stats ?? { requests: 0, failed: 0, inputTokens: 0, outputTokens: 0 },
       candidates, shared, modelsMode: real.modelsMode === 'pool' ? 'pool' : 'custom' }
   }
