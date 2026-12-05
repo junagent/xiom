@@ -507,6 +507,49 @@ export function createGateway(options) {
   const rateHits = new Map()
   const inFlight = new Map()
   const limits = { maxConcurrent: Number(options.maxConcurrent ?? 32) }
+  /* Per-channel concurrency. maxConcurrent above bounds what we hand the pool as a whole, but one
+     slow channel can spend all of it: a single logged-in account that answers in 90s holds every
+     slot while the rest of the pool idles. Counting per channel (the text before the first colon,
+     or the alias of a generic upstream) keeps one bad source from starving the others. */
+  const channelInFlight = new Map()
+  const channelLimits = { perChannel: Math.max(0, Math.trunc(Number(options.perChannelConcurrent ?? 8)) || 0) }
+  const channelWaitMs = Math.max(0, Math.trunc(Number(options.channelWaitMs ?? 2500)) || 0)
+  const channelNameOf = (model) => {
+    const colon = channelOf(model)
+    if (colon !== '') return colon
+    /* Generic upstreams are addressed alias/model, and the alias names exactly one endpoint. */
+    const slash = typeof model === 'string' ? model.indexOf('/') : -1
+    return slash > 0 ? model.slice(0, slash) : ''
+  }
+  const channelLoad = () => {
+    const out = {}
+    for (const [name, n] of channelInFlight) if (n > 0) out[name] = n
+    return out
+  }
+  /* Waiting beats refusing for the ordinary case (five requests on a channel capped at four): the
+     caller sees latency, not an error. Past that, say exactly what is full and why. */
+  const enterChannel = async (model, res) => {
+    const channel = channelNameOf(model)
+    if (channel === '' || channelLimits.perChannel <= 0) return null
+    const deadline = Date.now() + channelWaitMs
+    while ((channelInFlight.get(channel) ?? 0) >= channelLimits.perChannel) {
+      if (Date.now() >= deadline) {
+        return { status: 429, type: 'channel_busy', retryAfter: 2,
+          message: 'channel “' + channel + '” is already running ' + (channelInFlight.get(channel) ?? 0) + ' request(s) (cap ' + channelLimits.perChannel + '); retry shortly, or pick another model' }
+      }
+      await new Promise((resolve) => { setTimeout(resolve, 100) })
+    }
+    channelInFlight.set(channel, (channelInFlight.get(channel) ?? 0) + 1)
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      channelInFlight.set(channel, Math.max(0, (channelInFlight.get(channel) ?? 1) - 1))
+    }
+    res.once('finish', release)
+    res.once('close', release)
+    return null
+  }
   const inflightTotal = () => { let n = 0; for (const v of inFlight.values()) n += v; return n }
   const limitProblem = (identity) => {
     const id = identity.id
@@ -577,6 +620,17 @@ export function createGateway(options) {
     /* 400, not 160: the pool puts the blamed account tag inside this message and it must survive
        into the ledger — the tag is the only account-level attribution an upstream failure gives. */
     try { return String(JSON.parse(raw)?.error?.message ?? '').slice(0, 400) } catch { return '' }
+  }
+
+  /* The one upstream failure every client shows as a bare "400 Bad Request": the prompt did not
+     fit. Channels word it a dozen ways and none of it survives into a client's error toast, so it
+     is rewritten here once, with the upstream's own sentence kept at the end. */
+  const CONTEXT_WORDS = /(context length|context window|maximum context|too many tokens|input is too long|prompt is too long|tokens exceed|reduce the length|max_tokens is too large|上下文|超出.{0,8}(长度|上限))/i
+  const readableUpstream = (message, model) => {
+    const original = String(message ?? '')
+    if (original === '' || !CONTEXT_WORDS.test(original)) return original
+    const who = model === '' ? 'this model' : '“' + model + '”'
+    return 'the request is too long for ' + who + ': it does not fit the context window. Shorten the prompt or lower max_tokens. Upstream said: ' + original
   }
 
   /** Forward one request to the pool relay, streaming the answer back untouched. */
@@ -683,6 +737,19 @@ export function createGateway(options) {
         let reason = ''
         if (failed) {
           try { reason = String(JSON.parse(payload.toString('utf8'))?.error?.message ?? '').slice(0, 160) } catch { /* keep empty */ }
+          /* Rewrite the one 400 a caller can act on, in the body it will actually read. */
+          const readable = readableUpstream(reason, model)
+          if (readable !== reason && readable !== '') {
+            try {
+              const parsedUp = JSON.parse(payload.toString('utf8'))
+              if (parsedUp !== null && typeof parsedUp === 'object' && parsedUp.error !== null && parsedUp.error !== undefined) {
+                parsedUp.error.message = readable
+                payload = Buffer.from(JSON.stringify(parsedUp), 'utf8')
+                delete outHeaders['content-encoding']
+                reason = readable.slice(0, 160)
+              }
+            } catch { /* a body we cannot parse is forwarded untouched */ }
+          }
         } else if (model !== '') {
           const folded = foldChatBody(payload.toString('utf8'))
           if (folded !== null) { payload = Buffer.from(folded, 'utf8'); delete outHeaders['content-encoding'] }
@@ -1000,7 +1067,7 @@ export function createGateway(options) {
         up.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8')
           if ((up.statusCode ?? 500) >= 400) {
-            const failure = new Error(upstreamErrorText(text))
+            const failure = new Error(readableUpstream(upstreamErrorText(text), onceModel))
             failure.upstreamStatus = up.statusCode ?? 500
             return finish(false, failure)
           }
@@ -1098,11 +1165,12 @@ export function createGateway(options) {
         up.on('data', (c) => chunks.push(c))
         up.on('end', () => {
           const detail = Buffer.concat(chunks).toString('utf8')
-          const reason = upstreamErrorText(detail)
+          const rawReason = upstreamErrorText(detail)
+          const reason = readableUpstream(rawReason, streamModel)
           streamSettled = true
           if (trace !== null) trace.error = reason
           markModelFail(streamModel, reason, false, up.statusCode ?? 500)
-          onError(new Error(detail.slice(0, 400)))
+          onError(new Error((reason === rawReason ? detail.slice(0, 400) : reason).slice(0, 600)))
         })
         return
       }
@@ -1687,6 +1755,29 @@ export function createGateway(options) {
     const text = JSON.stringify({ system: body?.system ?? '', messages: body?.messages ?? [], tools: body?.tools ?? [] })
     return Math.max(1, Math.ceil(text.length / 4))
   }
+  /* Advisory until the host knows the real window (context.json). When it does, refuse what cannot
+     fit and trim what only nearly fits — locally, in a sentence, instead of paying for the whole
+     prompt and then reading a bare 400 back from whichever channel happened to pick the request. */
+  const windowFor = (model) => {
+    try {
+      const n = Number(options.contextWindow?.(model) ?? 0)
+      return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0
+    } catch { return 0 }
+  }
+  const contextFit = (body, model, maxField, inputTokens) => {
+    const window = windowFor(model)
+    if (window <= 0 || model === '') return null
+    const input = Number.isFinite(inputTokens) && inputTokens > 0 ? Math.trunc(inputTokens) : estimateTokens(body)
+    if (input >= window) {
+      return { problem: 'the request is about ' + input + ' tokens, which does not fit the ' + window + '-token context window of “' + model + '”. Shorten the prompt, then retry.' }
+    }
+    const asked = Number(body?.[maxField] ?? 0)
+    if (Number.isFinite(asked) && asked > 0 && input + asked > window) {
+      const room = Math.max(256, window - input)
+      return { clamp: room, note: 'input ' + input + ' tokens + ' + maxField + ' ' + asked + ' exceeds the ' + window + '-token window of “' + model + '”; ' + maxField + ' lowered to ' + room }
+    }
+    return null
+  }
   /**
    * /v1/models, annotated with what this gateway has actually observed.
    *
@@ -1964,7 +2055,8 @@ export function createGateway(options) {
     }
     if (applyCors(req, res)) return
     if (path === '/health') return json(res, 200, { ok: true, models: '/v1/models', responses: '/v1/responses', messages: '/v1/messages', store: '/v1/responses/{id}', embeddings: '/v1/embeddings', modelHealth: '/v1/models?healthy=1', timeouts: { firstByteMs: FIRST_BYTE_TIMEOUT_MS, streamIdleMs: STREAM_IDLE_TIMEOUT_MS, nonStreamMs: NONSTREAM_TIMEOUT_MS, totalMs: TOTAL_TIMEOUT_MS },
-      channels: channelReport(), channelLimits: { failLimit: CHANNEL_FAIL_LIMIT, cooldownMs: CHANNEL_COOLDOWN_MS },
+      channels: channelReport(), channelLimits: { failLimit: CHANNEL_FAIL_LIMIT, cooldownMs: CHANNEL_COOLDOWN_MS, perChannel: channelLimits.perChannel, inFlight: channelLoad() },
+      contextWindows: typeof options.contextSource === 'function' ? (options.contextSource() === 'none' ? 'unknown' : 'context.json') : (typeof options.contextWindow === 'function' ? 'configured (context.json)' : 'unknown'),
       direct: options.directSummary?.() ?? null,
       listen: { host: state.host, port: state.port }, lan: state.host === '0.0.0.0' ? (options.lanAddresses?.() ?? []) : [], limits: { keys: keyring().filter((k) => k?.enabled !== false).length + (state.key === '' ? 0 : 1), maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } })
     if (!state.enabled) { state.stats.failed += 1; return openaiError(res, 503, 'the XIOM gateway is switched off', 'service_unavailable') }
@@ -1987,12 +2079,26 @@ export function createGateway(options) {
         try { body = JSON.parse(raw === '' ? '{}' : raw) } catch { state.stats.failed += 1; return openaiError(res, 400, 'body is not JSON', 'invalid_request_error') }
         const problem = chatBodyProblem(body)
         if (problem !== '') { state.stats.failed += 1; return openaiError(res, 400, problem, 'invalid_request_error') }
+        /* Too big for the model: refuse or trim here, while the answer is still a sentence. */
+        const chatFit = contextFit(body, typeof body.model === 'string' ? body.model : '', 'max_tokens')
+        if (chatFit !== null && chatFit.problem !== undefined) { state.stats.failed += 1; return openaiError(res, 400, chatFit.problem, 'invalid_request_error') }
+        if (chatFit !== null && chatFit.clamp !== undefined) {
+          body = { ...body, max_tokens: chatFit.clamp }
+          res.setHeader('x-xiom-max-tokens-clamped', String(chatFit.clamp))
+          log(chatFit.note)
+        }
         /* A closed channel is the bigger fact: everything it serves is unreachable, so say that
            before blaming the one model the caller happened to pick. */
         const chatChannel = channelReply(typeof body.model === 'string' ? body.model : '')
         if (chatChannel !== '') { state.stats.failed += 1; return openaiError(res, 503, chatChannel, 'channel_cooling_down') }
         const chatCooling = cooldownReply(typeof body.model === 'string' ? body.model : '')
         if (chatCooling !== '') { state.stats.failed += 1; return openaiError(res, 503, chatCooling, 'model_cooling_down') }
+        const chatBusy = await enterChannel(typeof body.model === 'string' ? body.model : '', res)
+        if (chatBusy !== null) {
+          state.stats.failed += 1
+          res.setHeader('retry-after', String(chatBusy.retryAfter))
+          return openaiError(res, chatBusy.status, chatBusy.message, chatBusy.type)
+        }
         /* xdpoolDualTools: rewrite tools[] so every channel adapter can read the function name. */
         const withTools = dualTools(body)
         /* The pool relay streams unless it is told otherwise, so a request that simply leaves
@@ -2012,10 +2118,23 @@ export function createGateway(options) {
           return anthropicError(res, 400, 'body is not JSON')
         }
         if (COUNT_TOKENS_PATHS.has(path)) return json(res, 200, { input_tokens: estimateTokens(body) })
+        const msgFit = contextFit(body, typeof body.model === 'string' ? body.model : '', 'max_tokens')
+        if (msgFit !== null && msgFit.problem !== undefined) { state.stats.failed += 1; return anthropicError(res, 400, msgFit.problem) }
+        if (msgFit !== null && msgFit.clamp !== undefined) {
+          body = { ...body, max_tokens: msgFit.clamp }
+          res.setHeader('x-xiom-max-tokens-clamped', String(msgFit.clamp))
+          log(msgFit.note)
+        }
         const msgChannel = channelReply(typeof body.model === 'string' ? body.model : '')
         if (msgChannel !== '') { state.stats.failed += 1; return anthropicError(res, 503, msgChannel, 'api_error') }
         const msgCooling = cooldownReply(typeof body.model === 'string' ? body.model : '')
         if (msgCooling !== '') { state.stats.failed += 1; return anthropicError(res, 503, msgCooling, 'api_error') }
+        const msgBusy = await enterChannel(typeof body.model === 'string' ? body.model : '', res)
+        if (msgBusy !== null) {
+          state.stats.failed += 1
+          res.setHeader('retry-after', String(msgBusy.retryAfter))
+          return anthropicError(res, msgBusy.status, msgBusy.message, 'rate_limit_error')
+        }
         return await handleMessages(res, body)
       }
       if (path === '/v1/models' || path === '/v1/models/') return await handleModels(req, res)
@@ -2026,10 +2145,25 @@ export function createGateway(options) {
         for await (const chunk of req) chunks.push(chunk)
         let body
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return openaiError(res, 400, 'body is not JSON') }
+        /* /v1/responses carries the prompt in input (string or item array) and its own budget field. */
+        const respText = JSON.stringify(body.input ?? body.messages ?? '')
+        const respFit = contextFit(body, typeof body.model === 'string' ? body.model : '', 'max_output_tokens', Math.max(1, Math.ceil(respText.length / 4)))
+        if (respFit !== null && respFit.problem !== undefined) { state.stats.failed += 1; return openaiError(res, 400, respFit.problem, 'invalid_request_error') }
+        if (respFit !== null && respFit.clamp !== undefined) {
+          body = { ...body, max_output_tokens: respFit.clamp }
+          res.setHeader('x-xiom-max-tokens-clamped', String(respFit.clamp))
+          log(respFit.note)
+        }
         const respChannel = channelReply(typeof body.model === 'string' ? body.model : '')
         if (respChannel !== '') { state.stats.failed += 1; return openaiError(res, 503, respChannel, 'channel_cooling_down') }
         const respCooling = cooldownReply(typeof body.model === 'string' ? body.model : '')
         if (respCooling !== '') { state.stats.failed += 1; return openaiError(res, 503, respCooling, 'model_cooling_down') }
+        const respBusy = await enterChannel(typeof body.model === 'string' ? body.model : '', res)
+        if (respBusy !== null) {
+          state.stats.failed += 1
+          res.setHeader('retry-after', String(respBusy.retryAfter))
+          return openaiError(res, respBusy.status, respBusy.message, respBusy.type)
+        }
         return await handleResponses(req, res, body)
       }
       /* Read back or drop a stored response, so a previous_response_id chain is inspectable. */
@@ -2095,9 +2229,10 @@ export function createGateway(options) {
     },
     setLimits(patch = {}) {
       if (Number.isFinite(Number(patch.maxConcurrent)) && Number(patch.maxConcurrent) >= 0) limits.maxConcurrent = Number(patch.maxConcurrent)
-      return { maxConcurrent: limits.maxConcurrent }
+      if (Number.isFinite(Number(patch.perChannel)) && Number(patch.perChannel) >= 0) channelLimits.perChannel = Math.trunc(Number(patch.perChannel))
+      return { maxConcurrent: limits.maxConcurrent, perChannel: channelLimits.perChannel }
     },
-    limits() { return { maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } },
+    limits() { return { maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal(), perChannel: channelLimits.perChannel, channels: channelLoad() } },
     endpoint() { return 'http://' + state.host + ':' + state.port + '/v1' },
   }
 }

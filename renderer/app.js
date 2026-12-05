@@ -1377,6 +1377,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     head.appendChild(snapEl('div', 'font:600 13px/1.4 system-ui,sans-serif', '自检'))
     if (checkData !== null) head.appendChild(snapEl('div', 'border-radius:999px;padding:0 7px;border:1px solid ' + c.line + ';background:' + c.chip + ';color:' + (checkData.ok === true ? c.accent : c.danger) + ';font:10.5px/1.7 system-ui,sans-serif', checkData.ok === true ? '全部通过' : '有待处理'))
     head.appendChild(snapEl('div', 'flex:1'))
+    head.appendChild(snapButton('诊断包', false, checkDiagnostic))
     head.appendChild(snapButton('重新检查', true, () => checkLoad('正在检查…')))
     const x = snapEl('button', 'cursor:pointer;border:0;background:none;font-size:16px;line-height:1;padding:0 2px;color:' + c.dim, '×')
     x.type = 'button'
@@ -1386,7 +1387,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     checkBox.appendChild(head)
     checkBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:3px 0 9px',
       '装完先跑这一遍：模型来源、网关监听、调用密钥、账号池连通、通用上游、模型目录。哪项红就点那项右边的按钮。'))
-    if (checkNote !== '') checkBox.appendChild(snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line + ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif', checkNote))
+    if (checkNote !== '') checkBox.appendChild(snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line + ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif;word-break:break-word', checkNote))
     if (checkData !== null) {
       for (const row of (checkData.checks ?? [])) {
         const line = snapEl('div', 'display:flex;gap:8px;border-top:1px solid ' + c.line + ';padding:8px 0 6px')
@@ -1411,6 +1412,21 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       }
       checkBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-top:5px', '客户端地址：http://127.0.0.1:8326/v1（密钥在「网关」页生成，OpenAI / Responses / Anthropic 三种协议都吃）'))
     }
+  }
+  /* The person filing the report is the least equipped to collect evidence: one click, one zip on
+     the desktop, nothing in it that has to be read before posting (masking is done in the host). */
+  const checkDiagnostic = () => {
+    checkNote = '正在生成诊断包…'
+    checkShow()
+    fetch('/xiom/diagnostics', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', 'x-xiom-ui': uiToken() },
+      body: JSON.stringify({ includeLogs: true }),
+    }).then((r) => r.json()).then((d) => {
+      if (d.ok !== true) throw new Error(String(d.error || '生成失败'))
+      checkNote = '已生成 ' + String(d.entries.length) + ' 个文件（' + String(Math.round(d.bytes / 1024)) + ' KB）：' + String(d.file) + '　包内密钥只留前 4 后 4 位，用户名替换成 <home>；发出去前建议自己解压看一眼。'
+      checkShow()
+    }).catch((e) => { checkNote = '生成诊断包失败：' + String(e && e.message || e); checkShow() })
   }
   const checkLoad = (note) => {
     if (note !== undefined) checkNote = note

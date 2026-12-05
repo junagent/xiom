@@ -62,6 +62,12 @@ export async function startStubRelay() {
         return res.end(payload)
       }
 
+      if (model === 'stub:toolong') {
+        /* 超窗的错误只写在 error.message 里，而且各家措辞不同——网关要翻成人话，原文留着。 */
+        const payload = JSON.stringify({ error: { message: "This model's maximum context length is 8192 tokens. However, your messages resulted in 12000 tokens." } })
+        res.writeHead(400, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) })
+        return res.end(payload)
+      }
       const toolCalls = [{ index: 0, id: 'chatcmpl-tool-abc', type: 'function', function: { name: 'read_file', arguments: '{"path":"C:/tmp/h.txt"}' } }]
       if (!streaming) {
         if (model === 'stub:cached') {

@@ -16,6 +16,7 @@ import { createCapabilities, packRpc } from './capabilities.mjs'
 import { createAccounts } from './accounts.mjs'
 import { createUpstreams } from './upstreams.mjs'
 import { renderModels, syncProfile, readTable, driftOf } from './dsh-models.mjs'
+import { collectLogs, jsonEntry, readmeText, writeBundle } from './diagnostics.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const RENDERER = join(HERE, 'renderer')
@@ -62,16 +63,18 @@ const clampInt = (value, low, high, fallback) => {
   if (!Number.isFinite(n)) return fallback
   return Math.min(high, Math.max(low, n))
 }
-let keysDoc = { version: 1, maxConcurrent: 32, keys: [] }
+let keysDoc = { version: 1, maxConcurrent: 32, perChannel: 8, keys: [] }
 const loadKeys = () => {
   try {
     const parsed = JSON.parse(readFileSync(keysFile(), 'utf8'))
     keysDoc = {
       version: 1,
       maxConcurrent: clampInt(parsed?.maxConcurrent, 1, 256, 32),
+      /* One slow channel used to be able to hold the whole global cap (32) by itself. */
+      perChannel: clampInt(parsed?.perChannel, 1, 64, 8),
       keys: Array.isArray(parsed?.keys) ? parsed.keys.filter((e) => e && typeof e.hash === 'string' && typeof e.id === 'string') : [],
     }
-  } catch { keysDoc = { version: 1, maxConcurrent: 32, keys: [] } }
+  } catch { keysDoc = { version: 1, maxConcurrent: 32, perChannel: 8, keys: [] } }
   return keysDoc
 }
 const saveKeys = () => {
@@ -201,6 +204,7 @@ let win = null
 let tray = null
 let backend = null
 let gateway = null
+let diagnosticsBundle = null
 // Rolling config snapshots (see snapshot.mjs): the aggregate, the channel-pack account index and
 // the per-channel usage table cannot be rebuilt once a plugin write replaces them.
 let snapshots = null
@@ -245,6 +249,19 @@ function readEmbeddingsUpstream() {
     if (typeof raw?.base !== 'string' || raw.base.trim() === '') return null
     return { base: raw.base.trim(), key: typeof raw.key === 'string' ? raw.key : '' }
   } catch { return null }
+}
+/* Context windows are the pool's blind spot: its /v1/models carries id/object/created/owned_by and
+   nothing else, so the size of a model's window is unknowable from here. Rather than guess, the
+   host reads an optional sidecar and stays silent when it is absent — the gateway then behaves
+   exactly as before and lets the upstream answer. */
+const contextFile = () => join(app.getPath('userData'), 'xiom', 'context.json')
+function readContextWindows() {
+  try {
+    const raw = JSON.parse(readFileSync(contextFile(), 'utf8'))
+    const fallback = Number(raw?.default ?? 0)
+    const models = raw?.models !== null && typeof raw?.models === 'object' ? raw.models : {}
+    return { fallback: Number.isFinite(fallback) && fallback > 0 ? Math.trunc(fallback) : 0, models }
+  } catch { return { fallback: 0, models: {} } }
 }
 const themeFile = () => join(app.getPath('userData'), 'xiom', 'ui-theme.json')
 function readCaptionTheme() {
@@ -596,6 +613,21 @@ async function boot() {
     // takes effect on the very next request — no restart, nothing to reload.
     keys: () => keysDoc.keys,
     maxConcurrent: keysDoc.maxConcurrent ?? 32,
+    /* Per-channel cap: the global one does not stop a single slow channel from taking it all. */
+    perChannelConcurrent: keysDoc.perChannel ?? 8,
+    /* Advisory: only the sidecar makes it bite. 0 means "window unknown, let the upstream answer". */
+    /* /health should not claim a window table that is not there. */
+    contextSource: () => (existsSync(contextFile()) ? 'context.json' : 'none'),
+    contextWindow: (model) => {
+      if (model === '' || model === undefined) return 0
+      const windows = readContextWindows()
+      const named = windows.models?.[model]
+      /* '别名/模型' is a hand-added endpoint: the pool has no say in its window, so only an
+         explicit entry may speak for it — a blanket default would be a guess. */
+      if (named === undefined && model.indexOf('/') > 0) return 0
+      const n = Number(named ?? windows.fallback)
+      return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0
+    },
     lanAddresses: () => lanUrls(gateway.state.port),
     /* The gateway writes one ledger row per finished call and teaches the catalogue what each
        model can actually do. Both are optional: without them it behaves exactly as before. */
@@ -616,7 +648,67 @@ async function boot() {
   gateway.setEnabled(saved.gatewayEnabled !== false)
   try { await gateway.start({ host: saved.gatewayHost ?? '127.0.0.1', port: saved.gatewayPort ?? GATEWAY_PORT }) }
   catch (e) { console.warn('[xiom] gateway failed to bind', e?.message) }
-  console.log('[xiom] gateway ' + gateway.endpoint() + ' key ' + gatewayKey.slice(0, 6) + '…' + (relay ? '' : ' (no upstream relay)'))
+  /* No key characters in here: this line goes to a log file, and log files end up in support bundles. */
+  console.log('[xiom] gateway ' + gateway.endpoint() + ' key configured' + (relay ? '' : ' (no upstream relay)'))
+
+  /* ---- 诊断包 -----------------------------------------------------------------------------
+     Support without this costs a week of "please send me your logs". Every input already sits on
+     disk; the bundle gathers it, masks it on the way in (diagnostics.mjs), and drops one zip on the
+     desktop — a place the user can find without a file dialog and without a path from me. */
+  const makeDiagnostics = async (wanted = {}) => {
+    const at = new Date()
+    const two = (n) => String(n).padStart(2, '0')
+    const stamp = '' + at.getFullYear() + two(at.getMonth() + 1) + two(at.getDate()) + '-' + two(at.getHours()) + two(at.getMinutes()) + two(at.getSeconds())
+    const readJson = (file) => { try { return JSON.parse(readFileSync(file, 'utf8')) } catch { return null } }
+    const entries = [
+      jsonEntry('settings.json', readJson(join(dataDir, 'settings.json'))),
+      jsonEntry('keys.json', readJson(keysFile())),
+      jsonEntry('upstreams.json', readJson(join(dataDir, 'upstreams.json'))),
+      jsonEntry('catalog.json', readJson(join(dataDir, 'catalog.json'))),
+      jsonEntry('context.json', readJson(contextFile())),
+      jsonEntry('ledger.json', { recent: usage === null ? [] : usage.recent(200) }),
+    ]
+    /* A failed probe is itself diagnostic information, so record the error rather than abort. */
+    const grab = async (url) => {
+      try { const answer = await fetch(url); return await answer.json() }
+      catch (e) { return { error: String(e?.message ?? e) } }
+    }
+    entries.push(jsonEntry('health.json', await grab('http://' + gateway.state.host + ':' + gateway.state.port + '/health')))
+    entries.push(jsonEntry('selfcheck.json', await grab('http://127.0.0.1:' + ws.port + '/xiom/selfcheck')))
+    if (wanted.includeLogs !== false) {
+      try { for (const row of collectLogs(logDir())) entries.push(row) }
+      catch (e) { entries.push({ name: 'logs/README.txt', text: '读取日志失败：' + String(e?.message ?? e) }) }
+    }
+    const manifest = {
+      product: 'XIOM', version: app.getVersion(), at: at.toISOString(),
+      platform: process.platform, arch: process.arch,
+      electron: process.versions.electron, node: process.versions.node,
+      includeLogs: wanted.includeLogs !== false,
+      files: entries.map((row) => row.name),
+    }
+    const all = [
+      jsonEntry('manifest.json', manifest, { mask: false }),
+      { name: 'README.txt', text: readmeText(stamp) },
+      ...entries,
+    ]
+    const file = join(app.getPath('desktop'), 'XIOM-诊断-' + stamp + '.zip')
+    const written = writeBundle(file, all, { when: at })
+    console.log('[xiom] diagnostics bundle ' + written.file + ' (' + written.bytes + ' B, ' + written.entries.length + ' files)')
+    return written
+  }
+  diagnosticsBundle = makeDiagnostics
+  ws.register({ kind: 'exact', path: '/xiom/diagnostics', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = []
+    for await (const chunk of req) chunks.push(chunk)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    try {
+      const written = await makeDiagnostics({ includeLogs: patch.includeLogs !== false })
+      return json(res, 200, { ok: true, file: written.file, bytes: written.bytes, entries: written.entries })
+    } catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
 
   // Control surface for the card's 网关 page (same origin as the UI).
   /* The plain key used to be handed to anyone who asked on 127.0.0.1:8325, so any local
@@ -673,6 +765,8 @@ async function boot() {
       host: gateway.state.host, port: gateway.state.port, endpoint: gateway.endpoint(),
       lan: gateway.state.host === '0.0.0.0' ? lanUrls(gateway.state.port) : [],
       maxConcurrent: keysDoc.maxConcurrent ?? 32,
+      perChannel: keysDoc.perChannel ?? 8,
+      channels: gateway.limits?.().channels ?? {},
       inFlight: gateway.limits?.().inFlight ?? 0,
       masterHint: gatewayKey === '' ? '' : maskKey(gatewayKey),
       masterLive: master,
@@ -875,8 +969,9 @@ async function boot() {
       }
       if (action === 'limits') {
         keysDoc.maxConcurrent = clampInt(patch.maxConcurrent, 1, 256, keysDoc.maxConcurrent ?? 32)
+        if (patch.perChannel !== undefined) keysDoc.perChannel = clampInt(patch.perChannel, 1, 64, keysDoc.perChannel ?? 8)
         saveKeys()
-        gateway.setLimits?.({ maxConcurrent: keysDoc.maxConcurrent })
+        gateway.setLimits?.({ maxConcurrent: keysDoc.maxConcurrent, perChannel: keysDoc.perChannel ?? 8 })
         return json(res, 200, { ok: true, keys: keysPublic() })
       }
       return json(res, 400, { error: 'unknown action ' + (action === '' ? '(missing)' : action) })
@@ -1154,6 +1249,21 @@ function createTray(origin) {
         '\n到「登录通道」重新授权即可；XIOM 只读这份凭据文件，不会自己去改账号。' })
     } },
     { label: '打开日志目录', click: () => { try { mkdirSync(logDir(), { recursive: true }) } catch {} void shell.openPath(logDir()) } },
+    /* Whoever reports a bug is the least equipped person to collect evidence. One click, one zip,
+       screenshots of every state the gateway can be in — and nothing in it that they have to
+       read before posting it (masking happens inside diagnostics.mjs). */
+    { label: '生成诊断包（发给维护者前先看一眼）', click: () => {
+      if (diagnosticsBundle === null) { void dialog.showMessageBox({ type: 'warning', title: '生成诊断包', message: '网关还没启动，暂时生成不了诊断包。' }); return }
+      void diagnosticsBundle({ includeLogs: true }).then((written) =>
+        dialog.showMessageBox({
+          type: 'info', title: '诊断包已生成',
+          message: '已写出 ' + written.entries.length + ' 个文件（' + Math.round(written.bytes / 1024) + ' KB）',
+          detail: written.file + '\n\n包内没有明文密钥：密钥类字段只保留前 4 位与后 4 位，用户名替换成 <home>。\n建议先自己解压看一眼，再连同问题描述一起发给维护者。',
+          buttons: ['打开所在文件夹', '关闭'], defaultId: 0, cancelId: 1,
+        }).then((box) => { if (box.response === 0) shell.showItemInFolder(written.file) }),
+        (e) => dialog.showMessageBox({ type: 'error', title: '诊断包生成失败', message: String(e?.message ?? e) })
+      )
+    } },
     { label: '功能与边界说明', click: () => { const p = app.isPackaged ? join(process.resourcesPath, 'XIOM-功能与边界.md') : join(HERE, 'XIOM-功能与边界.md'); void shell.openPath(p) } },
     /* Compliance: ship the attribution file next to the exe and make it one click away. */
     /* Naming the upstream is both an MIT obligation and ordinary courtesy: the packaged client.js

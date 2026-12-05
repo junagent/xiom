@@ -85,6 +85,22 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 **首次运行引导**：如果启动时既没有账号、也没有上游，且是第一次打开（`localStorage['xiom.welcome']` 未设置），自检面板会自动弹出并说明两条路 —— 陌生人不会对着空模型列表猜原因。
 
 
+### 3.3 诊断包（出问题时给维护者看的东西）
+
+「自检」面板左上角有一个「诊断包」按钮，托盘里也有「生成诊断包（发给维护者前先看一眼）」。点一下会在桌面写出 `XIOM-诊断-YYYYMMDD-HHMMSS.zip`，大约 12 个文件、15 KB：
+
+| 文件 | 内容 |
+| --- | --- |
+| `manifest.json` | 产品名/版本、系统、Electron 与 Node 版本、生成时间、打包了哪些文件 |
+| `README.txt` | 这份包是什么、里面**没有**明文密钥、建议先自己解压看一眼 |
+| `health.json` / `selfcheck.json` | 网关 `/health` 与自检六项的原始结果（上游不可达时也照实记录） |
+| `settings.json` / `keys.json` / `upstreams.json` / `catalog.json` / `context.json` | 本机配置的**脱敏**副本 |
+| `ledger.json` | 最近 200 条用量记录 |
+| `logs/*.log` | 最近 7 天日志的尾部（每个文件最多 400 KB） |
+
+**脱敏规则**（这是重点，不是承诺）：键名像密钥的（`key`/`secret`/`token`/`password`/`credential`/`cookie`/`authorization`/`apikey`）一律只留**前 4 位 + 后 4 位**，短的直接四个点；`dpapi:v1:` 密文同样只留首尾；日志里 `key xxx`、`Bearer xxx`、`xiom-xxx` 形状的串被整体打码；机器路径里的用户名替换成 `<home>`。包内**没有**凭据原文、没有网关卡密文全文、没有本机用户名。
+
+生成接口是 `POST /xiom/diagnostics`（需要 UI token，见 6.5），参数 `{ "includeLogs": false }` 可以不打包日志（默认打包）。
 ## 4. 边界与已知限制（重要，请先读）
 
 ### 4.1 向量接口
@@ -143,6 +159,11 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 自动补回一次启动最多 3 次；用完之后要手动点「同步到 DSH」，否则 DSH 那边会一直停留在旧表上。
 - 「整个渠道无凭据可用」只在**该渠道所有账号都已过期**时成立：一个渠道有 2 个账号、坏 1 个仍然算健康（池子会自动换号）。
 
+### 4.8 上下文兜底的三个前提
+
+1. **窗口表要你自己写。** 账号池的 `/v1/models` 只给 id/object/created/owned_by，没有上下文长度，XIOM 也不去猜 —— 不写 `context.json` 就只有被动兜底（上游报错了帮你翻译），没有主动拦截。
+2. **直连上游（`别名/模型`）只认显式条目。** 别名后面对接的是别人家的端点，用池子的 `default` 去套它是瞎猜；要拦就得在 `context.json` 的 `models` 里按 `别名/模型` 全名写一条。
+3. **token 数是估算的。** 按 4 字符 ≈ 1 token 粗估，中文与代码会偏；它的用途是「别把明显超长的请求送去浪费一次调用」，不是精确计费。
 ## 5. 配置文件地图
 
 | 文件 | 内容 | 谁写 |
@@ -150,9 +171,11 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 | `%APPDATA%\XIOM\xiom\settings.json` | 网关开关/端口/key 密文/关窗行为（`gatewayKeyEnc`、`closeToTray`…） | 宿主 + 池子（池子会用自身快照整体重写，**勿存自定义键**） |
 | `%APPDATA%\XIOM\xiom\ui-theme.json` | 顶栏主题 `{theme}` | 宿主 sidecar |
 | `%APPDATA%\XIOM\xiom\embeddings.json` | 可选向量上游 `{base,key}` | 用户手写 |
-| `%APPDATA%\XIOM\xiom\keys.json` | 附加网关密钥（**只有 sha256 + 明文提示片段**）+ 全局并发上限 | 宿主 sidecar |
+| `%APPDATA%\XIOM\xiom\context.json` | 可选上下文窗口表 `{default, models}`（不写就不做主动超窗检查，见 6.13） | 用户手写 |
+| `%APPDATA%\XIOM\xiom\keys.json` | 附加网关密钥（**只有 sha256 + 明文提示片段**）+ 全局并发上限 + 每渠道并发 `perChannel` | 宿主 sidecar |
 | `%APPDATA%\XIOM\xiom\logs\xiom-YYYY-MM-DD.log` | 运行日志（保留 7 天，密钥已脱敏） | 宿主 |
 | `%APPDATA%\XIOM\xiom\snapshots\<fileId>\*.json` | 配置快照（每个含 full content + sha256） | 宿主（`snapshot.mjs`） |
+| `<桌面>\XIOM-诊断-YYYYMMDD-HHMMSS.zip` | 诊断包（脱敏，见 3.3） | 宿主按需生成 |
 | `%APPDATA%\XIOM\xiom\usage\usage-YYYY-MM-DD.jsonl` | 用量账本，一天一个文件，每行一次调用（无对话正文），保留 30 天 | 宿主（`usage.mjs`） |
 | `%APPDATA%\XIOM\xiom\dsh-sync.json` | 上次写进 DSH profile 的模型 id 清单、模型数、带挡位条数、写入口（`auto`/`manual`/`drift`） | 宿主（回写监测用，见 6.11） |
 | `%APPDATA%\XIOM\xiom\catalog.json` | 模型能力目录：实测延迟、成功/失败数、工具/只推理标记、别名/收藏/隐藏、冷却截止 | 宿主（`catalog.mjs`） |
@@ -235,6 +258,40 @@ XIOM 只拥有 profile 里 `xiom:` 那一段的 `models:`，整份文件归 DSH 
 ### 6.5 为什么壳自己的设置不写 settings.json
 池子会用自身快照**整体重写** `settings.json`，写进去的自定义键会在下次启动被抹掉。因此壳的偏好（主题等）一律走 `ui-theme.json` 这类 sidecar。
 
+### 6.12 渠道级并发上限（一个慢渠道不能拖垮整条线）
+
+以前只有全局并发（默认 32，`keys.json` 的 `maxConcurrent`），一个卡住的渠道能把这 32 个槽位全占满，其它渠道一起等。现在多了一层**按渠道**的上限：默认每渠道 8 个在跑请求，超出的请求**最多等 1 秒**（`channelWaitMs`），还没空位就回 `429 channel_busy` 并带 `retry-after`，正文说清是哪个渠道满了，例如 `channel “trae” is already running 8 request(s) (cap 8); retry shortly, or pick another model`（网关的接口报错统一用英文，方便客户端日志与脚本匹配）。
+
+- 渠道 = 模型名的冒号前缀（`trae:deepseek-v4` → `trae`）；直连通用上游的别名同理（`openai/gpt-4o` 归到 `openai`）。
+- 排队与拒绝都只影响请求本身，不影响账号健康、余额与熔断计数。
+- `0` 表示关掉这一层（老装机升级上来的行为完全不变）；取值范围 1..64。
+- 改法：网关页的并发设置（`PATCH /xiom/limits` 或 `keys.json` 的 `perChannel`），`/health` 的 `channelLimits.perChannel` 与 `channelLimits.inFlight` 会报当前值以及每个渠道正在跑几个。
+
+### 6.13 上下文与 `max_tokens` 兜底
+
+上游对超长请求的报错通常是英文、套两层 JSON、还带着内部字段名，客户端看到只会得到一句没头没尾的 400。现在网关在两头都做了兜底：
+
+**被动的（永远生效，不需要配置）**：上游回「context length / too many tokens / input is too long / 上下文超限」这类错误时，改写成一句人话，例如 `the request is too long for “trae:deepseek-v4”: it does not fit the context window. Shorten the prompt or lower max_tokens. Upstream said: This model's maximum context length is 8192 tokens…` —— **上游原话保留**在末尾。不认识的错误一律原样透传，不会被瞎改写。
+
+**主动的（需要一份 `context.json`，不写就不检查）**：放在数据目录（默认 `%APPDATA%\XIOM\xiom\context.json`），格式：
+
+```json
+{
+  "default": 128000,
+  "models": {
+    "trae:deepseek-v4": 64000,
+    "openai/gpt-4o-mini": 128000
+  }
+}
+```
+
+写了之后，入站请求会被估算 token 数（按字符量粗估，约 4 字符 = 1 token）：
+
+- 输入本身就超窗 → 直接 400，说清「约 N tokens，模型窗口 M」，不浪费一次上游调用（实测：`the request is about 140 tokens, which does not fit the 64-token context window of “buddy:hy4flash-free”. Shorten the prompt, then retry.`）；
+- 输入 + `max_tokens` 超窗 → 把 `max_tokens` 夹到剩余额度（不低于 256），并在响应头打 `x-xiom-max-tokens-clamped: <夹后的值>` 说明被改过（三种协议都加，实测窗口 64 时 `max_tokens: 4000` → 头值 256）；
+- 没超窗、或者没配 `context.json` → 一个字节都不动（升级上来的老装机行为不变）。
+
+`/health` 的 `contextWindows` 字段会说清来源：`unknown`（没配）、`context.json`（读了文件）。
 ## 7. 对上游的改造（全部在构建期脚本里，源码可回滚）
 
 `npm run strip`（= `predist`，17 个脚本按序执行，全部幂等、支持 `--dry`、写前备份 `*.orig-*`）：
