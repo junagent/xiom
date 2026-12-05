@@ -1,6 +1,6 @@
 # XIOM 功能与边界说明书
 
-版本 1.1.4 · 生成于 2026-12-05 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
+版本 1.3.0 · 生成于 2026-12-06 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
 
 ## 1. 这是什么
 
@@ -9,8 +9,8 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 项 | 值 |
 | --- | --- |
 | 安装目录 | `C:\Users\16400\AppData\Local\Programs\XIOM\XIOM.exe` |
-| 安装包 | `release\XIOM Setup 1.1.4.exe`（130,119,085 字节，NSIS，可选安装目录） |
-| 便携包 | `release\XIOM-Portable-1.1.4.exe`（116,863,053 字节，单文件免安装） |
+| 安装包 | `release\XIOM Setup 1.3.0.exe`（130,144,761 字节，NSIS，可选安装目录） |
+| 便携包 | `release\XIOM-Portable-1.3.0.exe`（116,867,154 字节，单文件免安装） |
 | 界面端口 | `http://127.0.0.1:8325`（默认；被占则顺延，见 §6.15） |
 | 网关端口 | `127.0.0.1:8326`（OpenAI 兼容；被占则自动换端口并在面板与自检里说明，见 §6.15） |
 | 池子内部 relay | `127.0.0.1:8331`（由宿主分配，仅本进程内部使用，不要对外暴露） |
@@ -22,6 +22,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 ### 2.1 顶栏（自绘，32px）
 - 左：应用图标（与桌面快捷方式同源，`build/icon.ico`）+ `XIOM` 字标；中：网关状态点 +「网关 127.0.0.1:8326 · 已开启 / 网关已关闭」，每 5 秒刷新，可直接反映网关开关；右：「密钥」「用量」「模型」「上游」「自检」「快照」六个按钮 + 系统窗口三键（最小化/最大化/关闭，位置由 `titleBarOverlay` 预留 152px）。
 - 左侧网关状态右侧会在**有凭据要过期/已过期时**多出一个红色胶囊「凭据 N 过期 / 凭据 N 将过期」（没有问题时完全不出现，不占位）。
+- 右上还有一枚**授权胶囊**（`#xiom-lic`，排在「密钥」之前）：免费版显示「免费版」，激活后显示 `Pro · 还有 N 天`（剩余不足 14 天转警示色）。点开是授权面板：当前档位、七项 Pro 能力已解锁情况、四档价格、粘贴卡密激活、最近被 Pro 挡住的操作、license 文件路径。详见 6.17。
 - 顶栏可拖动窗口（`-webkit-app-region: drag`）、支持双击最大化与 Win11 贴靠（snap layouts）。
 - 顶栏颜色跟随客户端主题（见 2.3）。
 
@@ -36,7 +37,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 网关 | 开关、端口、鉴权、监听范围（仅本机 / 局域网）、模型列表口径、Client 配置说明 |
 | 备份 | 导出/导入整份配置（**含凭据，后端加密**） |
 
-侧栏底部只有两项：`护眼绿`（浅色主题开关）与 `v1.1.2`（检查更新弹窗入口）。上游的「点 Star」「交流群」「侧栏入口」「品牌字标」都已移除（见 7）。
+侧栏底部只有两项：`护眼绿`（浅色主题开关）与版本号（检查更新弹窗入口，版本号取自 `package.json` 的 `version`）。上游的「点 Star」「交流群」「侧栏入口」「品牌字标」都已移除（见 7）。
 
 ### 2.3 主题
 「护眼绿」切的是客户端自己的浅色调色板（`localStorage['xdpool.theme']`，`.app[data-theme=light]`）。XIOM 的壳会跟随：顶栏背景 `#F9FBF7`、文字 `#4C5A43`、边框 `#DDE7D3`、窗口三键字形改用深色 `#2D3A25`；用户的选择由壳自己记在 `%APPDATA%\XIOM\xiom\ui-theme.json`（**不能**放 `settings.json`，见 6.4），重启保持。
@@ -148,7 +149,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 登记时会去问一次 `/v1/models`；端点不允许列模型（如部分中转）时，保存仍成功但模型列表为空，需要手动填模型名（`models` 字段可逗号分隔）。
 
 ### 4.7 其他
-- 「检查更新」是**假的**：固定显示「已是最新版本 v1.1.2」（版本号跟着 package.json 的 version 走），没有自更新通道（按用户指示保持现状）。
+- 「检查更新」是**假的**：固定显示「已是最新版本 v<package.json 的 version>」（当前 1.3.0），没有自更新通道（按用户指示保持现状）。
 - 快照**不含凭据**（`.credentials.yaml` 与密钥）；换机迁移请用「备份」页导出。
 - 快照回滚需重启 XIOM 生效（池子把配置缓存在内存）。
 - 网关 key 用 Windows DPAPI（safeStorage）加密存在 `settings.json` 的 `gatewayKeyEnc`；绑定当前 Windows 账号，换用户/换机需重置。
@@ -214,10 +215,11 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 超出限额返回 429 + `Retry-After`；被限流**不计入**该密钥的失败数。
 - 「网关」页把监听地址改成 `0.0.0.0` 保存后，`/health` 的 `lan` 与面板、托盘「复制局域网地址」会给出 `http://<局域网 IP>:8326/v1`。Windows 防火墙首次可能弹窗，需要允许专用网络。
 - 局域网暴露即意味着同一网段任何人都能拿 key 来调你的账号池：务必给每台设备单独发密钥、设好限额，用完即停用。
+- **免费版的上限（真实会拦，不是文案）**：监听地址只能是 `127.0.0.1`；自建上游 3 个；附加密钥 3 条（主密钥始终有效）。超过时的返回是 `402` + `{needPro:true, feature, offers}`，界面会把授权面板弹出来。Pro 这三项都不设上限。
 
 ### 6.6 用量账本（顶栏「用量」）
-每一次真正打到上游的调用落一行账：时间、接口路径、模型、渠道、密钥标签、状态、总耗时、首字节、输入/输出 token、其中**推理 token** 与**缓存命中 token**、是否流式/是否被中止、错误摘要。落在 `usage/usage-YYYY-MM-DD.jsonl`（按天一个文件，保留 30 天，超出自动修剪），**不落对话正文**——这台机器上的账本只回答「谁花了多少」，不该变成聊天记录。
-- 面板：7 天 / 30 天切换；调用数、失败数、成功率、入/出 token、其中推理 token、缓存命中 token、**解码速率（tok/s）**、平均首字节与全程；按「模型 / 密钥 / 渠道 / 接口」四种口径归因（每行也带 tok/s）；按天列表；最近调用；「导出 CSV」（12 列，直接落到下载文件夹，同名自动加 ` (1)`）。
+每一次真正打到上游的调用落一行账：时间、接口路径、模型、渠道、密钥标签、状态、总耗时、首字节、输入/输出 token、其中**推理 token** 与**缓存命中 token**、是否流式/是否被中止、错误摘要。落在 `usage/usage-YYYY-MM-DD.jsonl`（按天一个文件；**免费版保留 30 天**，Pro 保留 3650 天，超出按当前窗口自动修剪），**不落对话正文**——这台机器上的账本只回答「谁花了多少」，不该变成聊天记录。
+- 面板：7 天 / 30 天切换；（Pro 另有「导出报表」，把当前窗口压成一份 Markdown：总览 / 按模型 / 按渠道 / 按天，见 6.17）；调用数、失败数、成功率、入/出 token、其中推理 token、缓存命中 token、**解码速率（tok/s）**、平均首字节与全程；按「模型 / 密钥 / 渠道 / 接口」四种口径归因（每行也带 tok/s）；按天列表；最近调用；「导出 CSV」（12 列，直接落到下载文件夹，同名自动加 ` (1)`）。
 - 解码速率的算法：`(输出 token) ÷ (总耗时 − 首字节)`，只统计首字节之后至少 200ms 的样本 —— 40ms 吐出 12 个 token 是测量误差，不是「三百 tok/s 的神模型」。样本不足时显示 `—`，不编数字。
 - 和侧栏「渠道明细」的分工：那一页是上游自己的内存统计（最近 2000 次，重启清零，带区域视图与「重试成功」），本页是**落盘 30 天的权威账本**（按密钥与协议归属、含未到上游就被拒的 401/429、可导出）。两者都留着：短窗口排查看「渠道明细」，算账与追责任看「用量」。
 - 不计入账本：`/health`、`/v1/models` 这类不产生 token 的读接口。
@@ -334,7 +336,38 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 | `gateway-anthropic.mjs`（约 286 行） | Anthropic Messages 的全部翻译（请求体、工具、stop_reason、流式事件、reasoning 兜底），通过 `createAnthropicTranslator(deps)` 显式注入依赖 |
 | `logging.mjs`（约 100 行） | 按天日志、7 天保留、`registerSecret` + 脱敏 |
 
-拆分原则：**只拆能显式注入依赖的层**。`/v1/responses` 与 `responseStore`、`chatStream`、`trace` 互相咬合，硬拆会把共享状态复制成两份 bug，所以留在原处。`npm test` 的 76 条用例（含四协议形状/流式/工具/错误面）是拆分的验收标准。
+拆分原则：**只拆能显式注入依赖的层**。`/v1/responses` 与 `responseStore`、`chatStream`、`trace` 互相咬合，硬拆会把共享状态复制成两份 bug，所以留在原处。`npm test` 的 125 条用例（含四协议形状/流式/工具/错误面/授权与额度/账本窗口与报表）是拆分的验收标准。
+
+### 6.17 授权与 Pro（1.2.0 起，1.3.0 补实闸门）
+
+**卡密是离线签名串，不是在线账号。** 形如 `base64url(payload).base64url(ed25519-signature)`，产品里只内置公钥（`pro.mjs` 的 `PUBLIC_KEY_PEM`），私钥只在卖方机器上。所以：断网、内网、飞行模式都能激活和验证；验签失败、过期、绑机不符、文件损坏 **一律安静降级为免费版**，绝不抛异常、绝不阻塞启动。
+
+- 存储位置：`%APPDATA%\XIOM\xiom\license.key`（便携版 `<exe 目录>\XIOM-data\xiom\license.key`）。
+- 校验时机：启动时读一次；之后每次 `GET /xiom/license` 与每个闸门判定都基于内存里那份授权。
+- **激活失败不会顶掉好授权**：`activate` 先验后写，验不过就不落盘，内存里原来那份继续有效。
+- `previewToken`（面板里的「验证」）只读，不写盘。
+
+**免费版不阉割既有功能。** 网关、路由、账号池、密钥限流、用量账本（30 天）、模型体检、配置快照、诊断包全都在免费版里。Pro 只解锁七位「团队 / 规模化」能力：
+
+| 功能位 | 免费版 | Pro | 闸门位置 |
+| --- | --- | --- | --- |
+| `lan-share` 局域网共享 | 只能 `127.0.0.1` | 任意网卡 | `POST /xiom/gateway` host ≠ 回环 → 402 |
+| `multi-upstream` 上游数量 | 3 个 | 不限 | `POST /xiom/upstreams` action=add 第 4 个 → 402 |
+| `unlimited-keys` 网关密钥 | 主密钥 + 3 条附加 | 不限 | `POST /xiom/keys` action=create 第 4 条 → 402 |
+| `chain-routes` 路由链条数 | 1 条 | 不限 | 渲染层拦 `POST /plugins/dsh-xdpool/combos/save`；启动/激活/注销时裁 `aggregate.json` |
+| `ledger-export` 账本 | 30 天、只能导出 CSV | 3650 天 + 每天自动生成 Markdown 报表 + 可导出 | `GET/POST /xiom/report`、`usage.csv?days` 被夹到 30 |
+| `pool-warm` 渠道预热 | 不跑 | 启动 4 秒后 + 每 30 分钟各测活一次 | `POST /xiom/warm` → 402 |
+| `priority-support` 优先支持 | — | 私有 issue / 远程协助 | 无代码闸门（承诺项） |
+
+**路由链裁剪是可回退的。** 免费版把链裁到 1 条之前，先把整份 `aggregate.json` 备份成 `aggregate.json.over-limit.bak`，日志写 `[xiom] chain limit: kept N of M chains in <file> (free tier; original saved as .over-limit.bak, reason=...)`。买了 Pro 或回退版本都能原样找回——**不会静默删掉用户的规则**。
+
+**启动顺序有一处容易踩的坑（1.3.0 修）**：`usage.prune()` 原先跑在授权读取之前，那一刻窗口还是免费版的 30 天，Pro 用户每次重开软件都可能丢掉 30 天前的账本且找不回。现在固定为 **读授权 → 按档位设窗口（`setKeepDays`）→ prune**。
+
+**激活/注销立即生效，不用重启**：激活后放开链上限、账本窗口、启动预热定时器；注销后退回 1 条 / 30 天（链照旧先备份，账本等下次 prune 再收）。
+
+**自检第 8 行（`license`）永远 `ok:true`** —— 免费版是完整可用的软件，不是故障态，不该出红。detail 会写档位、剩余天数、路由链现状、以及 Pro 的预热结果，全部取自运行时。
+
+**报表落在哪**：`%APPDATA%\XIOM\xiom\reports\xiom-report-YYYYMMDD.md`（同一天覆盖，自动清 90 天前的）。触发点是启动 90 秒后一次 + 每 6 小时一次 —— 用户机器不会整天开着，所以不锚 0 点。
 
 ## 7. 对上游的改造（全部在构建期脚本里，源码可回滚）
 
@@ -366,7 +399,7 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 ```
 npm run build:src                 # = node scripts/build-from-source.mjs
 ```
-它内部按顺序执行：`npm ci --legacy-peer-deps` → 检查/补拉 Electron 二进制 → `npm run strip` → `node --test test/*.test.mjs`（96 例）→ `scripts/scan-secrets.mjs` → `electron-builder --win --dir` → `scripts/make-notices.mjs`（必须吃预打包的 asar）→ `electron-builder --win nsis portable` → `scripts/checksums.mjs`。实测干净树约 10 分钟。
+它内部按顺序执行：`npm ci --legacy-peer-deps` → 检查/补拉 Electron 二进制 → `npm run strip` → `node --test test/*.test.mjs`（125 例）→ `scripts/scan-secrets.mjs` → `electron-builder --win --dir` → `scripts/make-notices.mjs`（必须吃预打包的 asar）→ `electron-builder --win nsis portable` → `scripts/checksums.mjs`。实测干净树约 10 分钟。
 
 只重打包（跳过依赖安装，node_modules 已就绪时）：
 ```
@@ -382,7 +415,7 @@ env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec
 
 静默安装并核对包内容（asar 路径**不带**前导反斜杠）：
 ```
-spawnSync('release\\XIOM Setup 1.1.4.exe', ['/S'])                 // 约 36–44 秒
+spawnSync('release\\XIOM Setup 1.3.0.exe', ['/S'])                 // 约 36–44 秒
 asar.extractFile(arch, 'gateway.mjs')                            // 核对代码版本
 asar.extractFile(arch, 'renderer\\app.js')
 ```
