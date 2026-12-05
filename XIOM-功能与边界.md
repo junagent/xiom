@@ -226,6 +226,7 @@ DSH 的 profile 里 `llm-pi-ai` 的 `xiom` provider 是**手写的静态快照**
 两项配套修复：
 - **网关把挡位真正发下去**：`/v1/responses` 的 `reasoning.effort`、`/v1/messages` 的 `thinking.budget_tokens` 都会翻译成上游 `reasoning_effort`。实测同一句提问（buddy:auto）：不传 → 1 个推理 token / 2.9 s；传 `max` → 163 个 / 5.1 s。
 - **模型面板「同步到 DSH」**（`GET`/`POST /xiom/dsh-models`）：把 provider 表写入 profile 的 `xiom:` 段，只写网关照单里能接的（排除 `dead`、正在冷却、以及在「模型」面板里被**隐藏**的），每条带 `contextWindow` / `maxTokens` / `input`（模态）/ `reasoningEfforts`（挡位优先取池子的 `supportedEfforts`，池子没说就只给 `low/medium/high`；不自称推理的模型不写这一项）。
+- **名字给人看，id 给机器用**：`id` 保持 `渠道:模型` / `别名/模型` 不变（路由靠它），`name` 取数据源自带的可读名，并保留渠道/别名 —— 池子模型写 `GLM-5.1 · x0.83 (trae)`、只有泳道知道的写 `Only lane (trae)`、通用上游写 `mock-small (my-upstream)`。这样选择器里既能读懂，也不会把两个渠道的同名模型混成一个。上游元数据未知的模型不借用池子的上下文/挡位数字（仍标 `unknown`），名字退回模型名本身。
 - 写入安全：先备份 `cordis.patch.yml.bak-xiom-models`，再 splice → js-yaml 解析 → 结构断言（顶层是数组、找得到 `config.providers.xiom`、模型数相等、每条有 id）→ 落盘 → 读回再断言；任何一步失败立刻写回原文。只动 `xiom:` 段里的 `models:`，文件其余每一字节（含注释、CRLF、`panel` provider）原样保留。
 - 自动化：每次启动 XIOM 20 秒后自动同步一次（若新清单比现有少一半以上则跳过并记日志，避免池子刚起来还没热完就把名单写小）。
 - 未同步也不影响使用：DSH 里仍能调老清单里的模型，只是看不到新模型、也没有挡位。

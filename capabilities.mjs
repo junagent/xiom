@@ -22,6 +22,30 @@ export const EFFORTS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max']
  *  support only costs tokens (the pool silently falls back to its default). */
 export const DEFAULT_EFFORTS = ['low', 'medium', 'high']
 
+/** Split an id the gateway serves into its route prefix and the model's own name.
+ *  Pool models arrive as `channel:model`, general-upstream models as `alias/model`; in both
+ *  shapes the prefix is a route, not part of the name. */
+export function splitServedId(id) {
+  const colon = id.indexOf(':')
+  const channel = colon === -1 ? '' : id.slice(0, colon)
+  const slash = colon === -1 ? id.indexOf('/') : -1
+  const alias = slash > 0 ? id.slice(0, slash) : ''
+  const bare = colon !== -1 ? id.slice(colon + 1) : (slash > 0 ? id.slice(slash + 1) : id)
+  return { channel, alias, bare }
+}
+
+/** The name a human should see. The id stays machine-shaped (`channel:model`, `alias/model`)
+ *  because that is what routes the call, so the name has to carry the route in words instead:
+ *  `GLM-5.1 · x0.83 (trae)`, `mock-small (my-upstream)`. Two channels serving one model name
+ *  therefore stay distinguishable in a picker that only shows names. */
+export function displayName({ packedName, laneName, bare, prefix }) {
+  const pretty = [packedName, laneName]
+    .map((value) => (typeof value === 'string' ? value.trim() : ''))
+    .find((value) => value !== '') ?? ''
+  const label = pretty === '' ? bare : pretty
+  return prefix === '' ? label : label + ' (' + prefix + ')'
+}
+
 const rpcId = () => 'xiom-cap-' + Math.random().toString(36).slice(2, 10)
 
 /** POST the channel-pack RPC envelope. Returns the `result` object, or null when it failed. */
@@ -123,18 +147,21 @@ export function createCapabilities({ base, stateFile, exposed = async () => [], 
     }
     const models = []
     for (const id of served) {
-      const colon = id.indexOf(':')
-      const channel = colon === -1 ? '' : id.slice(0, colon)
-      const bare = colon === -1 ? id : id.slice(colon + 1)
-      const entry = packed.get(id.toLowerCase())
-      const lane = lanes.get(bare.toLowerCase())
+      const { channel, alias, bare } = splitServedId(id)
+      /* The pack lists pool models under `channel:bare`; a general upstream is not in that list. */
+      const entry = channel === '' ? undefined : packed.get(id.toLowerCase())
+      /* Only the pool lanes describe pool ids: a general upstream that happens to serve a model of
+         the same name must not inherit the pool's context window or its effort rungs. */
+      const lane = channel === '' ? undefined : lanes.get(bare.toLowerCase())
       const reasons = entry === undefined ? (lane !== undefined && lane.efforts.length > 0) : entry?.reasoning === true
       const efforts = reasons ? (lane?.efforts?.length > 0 ? lane.efforts : DEFAULT_EFFORTS) : []
       const input = Array.isArray(entry?.inputModalities) && entry.inputModalities.length > 0 ? entry.inputModalities : (lane?.input ?? ['text'])
       models.push({
         id,
         channel,
-        name: id,
+        /* Machine-readable routing stays in `id`; `name` is what a picker shows, so it prefers the
+           source's own label and keeps the channel/alias visible. */
+        name: displayName({ packedName: entry?.name, laneName: lane?.name, bare, prefix: channel !== '' ? channel : alias }),
         reasoning: reasons,
         efforts,
         contextWindow: Number(entry?.contextWindow ?? 0) || lane?.contextWindow || null,
