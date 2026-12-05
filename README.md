@@ -77,7 +77,25 @@ npm test
 - [`XIOM-功能与边界.md`](XIOM-功能与边界.md)：端口、页面、协议矩阵、边界清单、配置地图、构建验收配方（随包发布）
 - [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt)：上游与 137 个随包依赖的许可声明（随包发布）
 
-## 许可
+## 许可与署名
 
-上游 dsh-xdpool（MIT, XDTrees）与 vendor/channel-pack（MIT, Jet）的归属声明保留在包内；
-本仓库自有代码 `UNLICENSED`，保留一切权利。
+XIOM 自有代码以 **MIT** 许可发布（见 [`LICENSE`](LICENSE)），Copyright (c) 2026 XIOM contributors。
+
+本项目的运行依赖两个上游（均为 MIT，声明随安装包发布）：
+
+- **XD Pool**（[XDTrees/dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)）—— 账号池、渠道登录、模型聚合。
+  随包分发的 `dsh-xdpool` 运行时文件是**修改版**（打包前由 `scripts/strip-community.mjs` 与
+  `scripts/patch-*.mjs` 生成），修改范围与理由写在 `THIRD-PARTY-NOTICES.txt` 第一节。
+- **channel-pack**（Jet，[deepseek-harness-codearts](https://gitee.com/iJetLi/deepseek-harness-codearts)）—— 渠道适配层，原样拷贝。
+
+XIOM 是独立桌面应用，**不是** XD Pool 的官方版本，也未获其背书。
+
+## 风险声明（请务必阅读）
+
+1. **账号与密钥由你自己提供。** XIOM 不附带、不分发、不上传任何账号或 API Key；所有凭据只保存在
+   本机（`~/.dsh/`、`%APPDATA%\XIOM\`），密钥经 Windows DPAPI 加密。
+2. **合规责任在使用者。** 用自动化方式登录第三方服务、聚合其额度，可能违反该服务的用户协议。
+   由此产生的账号封禁、费用或纠纷由使用者自行承担，与本项目作者无关。
+3. **无担保。** 本软件按「现状」提供，不保证可用性、不保证不丢配置（尽管有快照与回滚）。
+4. **凭据只在本机可解。** DPAPI 加密与机器和用户绑定，把 `%APPDATA%` 拷到另一台电脑上解不开。
+5. 请在**你自己的账号**上使用；本项目不提供、也不鼓励共享账号或转售额度。

@@ -389,6 +389,19 @@ async function boot() {
       json(res, 200, backend.root.settings.store.xdpool ?? {})
     } catch (e) { json(res, 400, { error: String(e?.message ?? e) }) }
   }})
+  /* Provenance and licence, in one place a user (or an issue report) can quote. No secrets here. */
+  ws.register({ kind: 'exact', path: '/xiom/about', handler: async (req, res) => {
+    json(res, 200, {
+      ok: true, product: 'XIOM', version: app.getVersion(), license: 'MIT',
+      copyright: 'Copyright (c) 2026 XIOM contributors',
+      upstream: [
+        { name: 'XD Pool (dsh-xdpool)', author: 'XDTrees', license: 'MIT', url: 'https://github.com/XDTrees/dsh-xdpool', modified: true },
+        { name: 'channel-pack', author: 'Jet', license: 'MIT', url: 'https://gitee.com/iJetLi/deepseek-harness-codearts', modified: false },
+      ],
+      disclaimer: '独立应用，非 XD Pool 官方版本；账号与 API Key 由使用者自行提供，合规责任由使用者承担；软件按现状提供，无担保。',
+      dataDir, logDir: logDir(), notices: app.isPackaged ? join(process.resourcesPath, 'THIRD-PARTY-NOTICES.txt') : join(HERE, 'THIRD-PARTY-NOTICES.txt'),
+    })
+  }})
   ws.register({ kind: 'exact', path: '/xiom/info', handler: async (req, res) => {
     /* Readable by any local process, so the key never leaves in the clear here; the logs
        directory is advertised because that is where the evidence of a failure lives. */
@@ -1008,6 +1021,24 @@ function createTray(origin) {
     { label: '打开日志目录', click: () => { try { mkdirSync(logDir(), { recursive: true }) } catch {} void shell.openPath(logDir()) } },
     { label: '功能与边界说明', click: () => { const p = app.isPackaged ? join(process.resourcesPath, 'XIOM-功能与边界.md') : join(HERE, 'XIOM-功能与边界.md'); void shell.openPath(p) } },
     /* Compliance: ship the attribution file next to the exe and make it one click away. */
+    /* Naming the upstream is both an MIT obligation and ordinary courtesy: the packaged client.js
+       is a modified copy, so the attribution has to be reachable from the product itself. */
+    { label: '关于 XIOM', click: () => {
+      const noticesPath = app.isPackaged ? join(process.resourcesPath, 'THIRD-PARTY-NOTICES.txt') : join(HERE, 'THIRD-PARTY-NOTICES.txt')
+      const guidePath = app.isPackaged ? join(process.resourcesPath, 'XIOM-功能与边界.md') : join(HERE, 'XIOM-功能与边界.md')
+      const box = dialog.showMessageBox({
+        type: 'info', title: '关于 XIOM',
+        message: 'XIOM ' + app.getVersion() + ' — 本地大模型路由',
+        detail: '许可：MIT（Copyright (c) 2026 XIOM contributors）\n\n' +
+          '基于 XD Pool（XDTrees，MIT）https://github.com/XDTrees/dsh-xdpool\n' +
+          '渠道适配：channel-pack（Jet，MIT）\n\n' +
+          'XIOM 是独立应用，不是 XD Pool 的官方版本，也未获其背书。\n' +
+          '账号与 API Key 由你自己登录、自己提供；据此产生的合规与账号风险由使用者承担。\n\n' +
+          '数据目录：' + dataDir + '\n日志目录：' + logDir(),
+        buttons: ['功能说明', '第三方许可', '关闭'], defaultId: 2, cancelId: 2, noLink: true,
+      })
+      void box.then((r) => { if (r.response === 0) void shell.openPath(guidePath); else if (r.response === 1) void shell.openPath(noticesPath) })
+    } },
     { label: '第三方许可与组件声明', click: () => { const p = app.isPackaged ? join(process.resourcesPath, 'THIRD-PARTY-NOTICES.txt') : join(HERE, 'THIRD-PARTY-NOTICES.txt'); shell.openPath(p) } },
     { type: 'separator' },
     /* Only meaningful once the gateway binds 0.0.0.0; on loopback it says so instead. */

@@ -1,6 +1,10 @@
+import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { startBackend, enableRelay } from './backend.mjs'
 import { createGateway } from './gateway.mjs'
-const be = await startBackend({ dataDir: 'C:/Users/16400/AppData/Roaming/XIOM/xiom' })
+// 本机数据目录由环境变量覆盖；默认取 Electron userData 的等价位置（Windows）。
+const dataDir = process.env.XIOM_DATA_DIR ?? join(homedir(), 'AppData', 'Roaming', 'XIOM', 'xiom')
+const be = await startBackend({ dataDir })
 const relay = await enableRelay(be.root, { port: 8331, host: '127.0.0.1' })
 const gw = createGateway({ upstreamBase: 'http://127.0.0.1:' + relay.port + '/v1', upstreamKey: () => relay.key, log: () => {} })
 gw.setKey('k')

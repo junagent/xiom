@@ -2,7 +2,6 @@
   "name": "xiom",
   "productName": "XIOM",
   "version": "1.0.0",
-  "private": true,
   "type": "module",
   "description": "XIOM — 多模型智能路由桌面端：聚合账号池、路由链与本地 OpenAI 兼容网关",
   "main": "main.mjs",
@@ -30,7 +29,9 @@
     "patch:app-icon": "node scripts/patch-app-icon.mjs",
     "patch:brand-icon": "node scripts/patch-brand-icon-only.mjs",
     "notices": "node scripts/make-notices.mjs",
-    "patch:dashboard": "node scripts/patch-rename-dashboard.mjs"
+    "patch:dashboard": "node scripts/patch-rename-dashboard.mjs",
+    "scan": "node scripts/scan-secrets.mjs",
+    "verify": "npm test && npm run scan"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.0.2",
@@ -78,7 +79,7 @@
       "usage.mjs",
       "catalog.mjs",
       "accounts.mjs",
-        "capabilities.mjs",
+      "capabilities.mjs",
       "dsh-models.mjs",
       "renderer/**/*",
       "package.json",
@@ -134,11 +135,15 @@
       {
         "from": "XIOM-功能与边界.md",
         "to": "XIOM-功能与边界.md"
+      },
+      {
+        "from": "LICENSE",
+        "to": "LICENSE"
       }
     ]
   },
   "author": {
     "name": "XIOM"
   },
-  "license": "UNLICENSED"
+  "license": "MIT"
 }

@@ -250,12 +250,34 @@ schtasks /Run /TN xiom_dbg
 ```
 CDP 工具：`audit/lib.mjs`（`connect(9339)` → `{evaluate, shot, sleep}`）。**教训**：`lib.CLICK_BY_TEXT` 在窗口非前台时不可靠，验证一律用 `element.click()`。
 
-## 9. 合规
-- 安装目录 `resources\THIRD-PARTY-NOTICES.txt`（15 KB）：自有代码声明 + 三个上游（dsh-xdpool MIT / XDTrees，channel-pack MIT / Jet，Electron/Chromium）+ 137 个随包 npm 依赖表 + 许可全文索引；托盘菜单「第三方许可与组件声明」可直接打开。
-- `resources\licenses\` 下附 MIT / Apache-2.0 / BSD-3-Clause / ISC / 0BSD / Unlicense 全文。
-- 生成器 `scripts/make-notices.mjs`（`npm run notices`）扫的是**实际打包的 asar**；正确顺序：构建 → 生成清单 → 再构建。
-- `package.json` 声明 `license: UNLICENSED` + `private: true`（当前不开源）。若日后开源：改为 MIT，并确保仓库**不含**密钥、`userData`、`.dsh` 凭据。
+## 9. 许可、署名、合规与风险
 
+### 9.1 许可
+- XIOM 自有代码：**MIT**（根目录 `LICENSE`，Copyright (c) 2026 XIOM contributors）。
+- 上游两个 MIT 组件（声明随包发布）：XD Pool / dsh-xdpool（XDTrees）；channel-pack（Jet）。
+- 随安装包 `resources\THIRD-PARTY-NOTICES.txt`：自有代码声明 + 被修改的上游文件说明 + 三个上游 + 137 个 npm 依赖表 + 许可全文索引；托盘「第三方许可与组件声明」一键打开。
+- `resources\LICENSE`（本项目 MIT 全文）+ `resources\licenses\` 下 MIT / Apache-2.0 / BSD-3-Clause / ISC / 0BSD / Unlicense 全文。
+- 生成器 `scripts/make-notices.mjs`（`npm run notices`）扫的是**实际打包的 asar**；正确顺序：构建 → 生成清单 → 再构建。
+
+### 9.2 署名（为什么托盘里有「关于 XIOM」）
+随包分发的 `node_modules/dsh-xdpool/lib/client.js` 等文件是 **XD Pool 的修改版**（打包前由 `scripts/strip-community.mjs` 与 `scripts/patch-*.mjs` 生成）。MIT 要求在副本中保留版权与许可声明**并注明已修改**，因此：
+- 上游 `LICENSE` 原样保留在 asar 内，未被移除或替换；
+- `THIRD-PARTY-NOTICES.txt` 第一节写明「哪些文件被改、改了什么、为什么」；
+- 托盘「关于 XIOM」直接给出上游名称、作者、链接与 MIT 许可，用户不需要翻源码才能看到归属。
+
+XIOM 是**独立应用**，不是 XD Pool 的官方版本，也未获其背书。上游界面里的交流群 / Star 入口在打包时被移除（那是 DSH 宿主侧的东西，XIOM 里点它没有意义），但**署名与链接不删除** —— 删掉入口和删掉署名是两件事。
+
+### 9.3 仓库卫生
+- `npm run scan`（`scripts/scan-secrets.mjs`）扫描所有受版本控制的文件：DPAPI 块、网关密钥、`sk-*` / `sk-ant-*` / `ghp_*` / `AKIA*` / 私钥块、字面量 Bearer 与 `x-api-key`。命中即 `exit 1`；`--all` 另附「本机痕迹」（个人绝对路径、个人邮箱）提示，第三方版权行豁免。
+- CI（`.github/workflows/ci.yml`）：Windows + Node 22，跑 `npm ci`（跳过 Electron 二进制下载）→ `scan-secrets` → `npm test`。
+- `.gitignore` 排除 `node_modules/`、`release/`、`*.bak-*` / `*.orig-*`、验收截图，以及 `audit/` 下的一次性探针（只保留 `audit/lib.mjs` 与 `audit/wmclose.ps1`）。
+- 历史里的本机网关密钥已通过 `git filter-branch` 从**全部提交**中清除（改写前的完整备份为仓库外的 `xiom-prepublic-backup.bundle`）。
+
+### 9.4 风险声明（随 README 一起发布）
+1. 账号与 API Key 由使用者自行提供，XIOM 不分发、不上传任何凭据；密钥经 Windows DPAPI 加密，只在本机本用户可解。
+2. 用自动化方式登录第三方服务、聚合其额度，**可能违反该服务的用户协议**；账号封禁、费用与纠纷由使用者承担，与本项目作者无关。
+3. 软件按「现状」提供，不保证可用性，也不保证不丢配置（尽管有快照与回滚）。
+4. 请在**自己的账号**上使用；本项目不提供、也不鼓励共享账号或转售额度。
 ## 10. 一句话总结
 
 能用：8 个账号 / 24 家登录通道 / 77 家外部厂商 / 71 个模型，经 8326 提供 Chat Completions、Responses（含续接）、Anthropic Messages 三套协议 + 配置快照回滚 + 用量账本（含账号归因）+ 模型能力目录与一键体检 + 凭据过期哨兵。

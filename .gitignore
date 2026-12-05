@@ -24,3 +24,8 @@ audit/**/*.txt
 audit/**/*.json
 audit/downloads/
 audit/downloads2/
+
+# audit/ 只保留两个可复用工具；其余是一次性探针（含本机绝对路径与历史日志）
+audit/*
+!audit/lib.mjs
+!audit/wmclose.ps1
