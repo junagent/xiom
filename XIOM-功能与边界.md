@@ -1,6 +1,6 @@
 # XIOM 功能与边界说明书
 
-版本 1.0.0 · 生成于 2026-12-04 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
+版本 1.1.0 · 生成于 2026-12-05 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
 
 ## 1. 这是什么
 
@@ -9,7 +9,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 项 | 值 |
 | --- | --- |
 | 安装目录 | `C:\Users\16400\AppData\Local\Programs\XIOM\XIOM.exe` |
-| 安装包 | `release\XIOM Setup 1.0.0.exe`（129,878,850 字节，NSIS，可选安装目录） |
+| 安装包 | `release\XIOM Setup 1.1.0.exe`（130,115,868 字节，NSIS，可选安装目录） |
 | 界面端口 | `http://127.0.0.1:8325`（固定） |
 | 网关端口 | `127.0.0.1:8326`（OpenAI 兼容） |
 | 池子内部 relay | `127.0.0.1:8331`（仅本进程内部使用，不要对外暴露） |
@@ -35,7 +35,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 网关 | 开关、端口、鉴权、监听范围（仅本机 / 局域网）、模型列表口径、Client 配置说明 |
 | 备份 | 导出/导入整份配置（**含凭据，后端加密**） |
 
-侧栏底部只有两项：`护眼绿`（浅色主题开关）与 `v1.0.0`（检查更新弹窗入口）。上游的「点 Star」「交流群」「侧栏入口」「品牌字标」都已移除（见 7）。
+侧栏底部只有两项：`护眼绿`（浅色主题开关）与 `v1.1.0`（检查更新弹窗入口）。上游的「点 Star」「交流群」「侧栏入口」「品牌字标」都已移除（见 7）。
 
 ### 2.3 主题
 「护眼绿」切的是客户端自己的浅色调色板（`localStorage['xdpool.theme']`，`.app[data-theme=light]`）。XIOM 的壳会跟随：顶栏背景 `#F9FBF7`、文字 `#4C5A43`、边框 `#DDE7D3`、窗口三键字形改用深色 `#2D3A25`；用户的选择由壳自己记在 `%APPDATA%\XIOM\xiom\ui-theme.json`（**不能**放 `settings.json`，见 6.4），重启保持。
@@ -140,7 +140,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 登记时会去问一次 `/v1/models`；端点不允许列模型（如部分中转）时，保存仍成功但模型列表为空，需要手动填模型名（`models` 字段可逗号分隔）。
 
 ### 4.7 其他
-- 「检查更新」是**假的**：固定显示「已是最新版本 v1.0.0」，没有自更新通道（按用户指示保持现状）。
+- 「检查更新」是**假的**：固定显示「已是最新版本 v1.1.0」（版本号跟着 package.json 的 version 走），没有自更新通道（按用户指示保持现状）。
 - 快照**不含凭据**（`.credentials.yaml` 与密钥）；换机迁移请用「备份」页导出。
 - 快照回滚需重启 XIOM 生效（池子把配置缓存在内存）。
 - 网关 key 用 Windows DPAPI（safeStorage）加密存在 `settings.json` 的 `gatewayKeyEnc`；绑定当前 Windows 账号，换用户/换机需重置。
@@ -323,7 +323,7 @@ XIOM 只拥有 profile 里 `xiom:` 那一段的 `models:`，整份文件归 DSH 
 
 | 脚本 | 作用 |
 | --- | --- |
-| `strip-community.mjs` | 去掉「点 Star」「交流群」、二维码资源、26 条 locale、更新面板外链、DSH→XIOM 品牌替换、版本号钉到 `1.0.0` |
+| `strip-community.mjs` | 去掉「点 Star」「交流群」、二维码资源、26 条 locale、更新面板外链、DSH→XIOM 品牌替换、版本号钉到 `package.json` 的 `version` |
 | `patch-usage-strategy.mjs` | 让每渠道「账号使用方式」真正生效（见 4.5） |
 | `patch-combo-platforms.mjs` | 组合成员的展开要认得登录渠道（否则 `trae:x` 被改写成 `trae/x`） |
 | `patch-split-platforms.mjs` | 把成员还原成编辑器分组时保留 `channel:model` 形式 |
@@ -351,7 +351,7 @@ env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec
 
 静默安装并核对包内容（asar 路径**不带**前导反斜杠）：
 ```
-spawnSync('release\\XIOM Setup 1.0.0.exe', ['/S'])                 // 约 36–44 秒
+spawnSync('release\\XIOM Setup 1.1.0.exe', ['/S'])                 // 约 36–44 秒
 asar.extractFile(arch, 'gateway.mjs')                            // 核对代码版本
 asar.extractFile(arch, 'renderer\\app.js')
 ```
