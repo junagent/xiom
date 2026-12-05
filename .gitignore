@@ -15,6 +15,9 @@ tmp-*/
 *.orig-*
 scripts/client.js.orig
 
+# 调试启动脚本（每次现场生成）
+launch-*.cmd
+
 # 验收截图与审计中间数据（体积大、随时可重跑）
 ui-*.png
 shot-*.png

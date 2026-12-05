@@ -201,8 +201,14 @@ export function createUpstreams(options = {}) {
     const key = keyOf(entry)
     const model = entry.models[0] ?? ''
     if (model === '') {
-      const found = await discover(id)
-      return { ok: true, ms: found.ms, models: found.models.length, sample: '', note: '已连上，读取到 ' + found.models.length + ' 个模型' }
+      /* An unreachable endpoint is a normal answer here, not an exception: report it so the caller can
+         write the reason into lastCheck and show it on the row. */
+      try {
+        const found = await discover(id)
+        return { ok: true, ms: found.ms, models: found.models.length, sample: '', note: '已连上，读取到 ' + found.models.length + ' 个模型' }
+      } catch (e) {
+        return { ok: false, ms: 0, models: 0, sample: '', error: String(e?.message ?? e) }
+      }
     }
     const payload = JSON.stringify({ model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8, stream: false })
     const headers = { ...headersFor(key), 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }
@@ -312,9 +318,10 @@ export function createUpstreams(options = {}) {
       save()
       return { upstream: view(entry), check: entry.lastCheck }
     } catch (e) {
+      /* Same rule as test(): record the failure, keep the row, never blow up the whole request. */
       stamp(entry, { ok: false, error: String(e?.message ?? e) })
       save()
-      throw e
+      return { upstream: view(entry), check: entry.lastCheck }
     }
   }
 
