@@ -29,6 +29,12 @@ const write = !argv.includes('--no-write')
 function sha256File(file) {
   return createHash('sha256').update(readFileSync(file)).digest('hex')
 }
+// GitHub rewrites spaces in release asset names to dots ("XIOM Setup 1.1.4.exe" is
+// served as "XIOM.Setup.1.1.4.exe"), so the sums file must carry the download name -
+// otherwise "shasum -c SHA256SUMS.txt" complains about a missing file.
+function assetName(file) {
+  return file.split(' ').join('.')
+}
 function hex(buf) {
   return createHash('sha256').update(buf).digest('hex')
 }
@@ -96,8 +102,9 @@ const sumsText = [
   '# generated ' + stamp + ' by scripts/checksums.mjs',
   '# Windows:     certutil -hashfile "XIOM Setup ' + version + '.exe" SHA256',
   '# macOS/Linux: shasum -a 256 -c SHA256SUMS.txt',
+  '# names below are the GitHub download names (spaces become dots in release assets)',
   '',
-  ...artifacts.map((a) => a.sha256 + '  ' + a.name),
+  ...artifacts.map((a) => a.sha256 + '  ' + assetName(a.name)),
   '',
 ].join('\n')
 
