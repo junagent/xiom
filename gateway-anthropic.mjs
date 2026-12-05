@@ -5,6 +5,7 @@
  *  long enough that nobody reads it end to end.
  */
 import { randomUUID } from 'node:crypto'
+import { createToolCallTracker } from './tool-calls.mjs'
 
 /* Everything this layer touches in the host gateway is passed in, explicitly: no hidden closure
    state, so a change here can only break the protocol it owns. */
@@ -173,6 +174,9 @@ export function createAnthropicTranslator(deps) {
     let nextIndex = 0
     let emitted = 0
     let textBlock = null
+    /* Keyed by tracker slot object, not by upstream index: relays that stamp every parallel
+       call with index:0 would otherwise merge two tool_use blocks into one (see tool-calls.mjs). */
+    const tracker = createToolCallTracker()
     const toolBlocks = new Map()
     let sawTool = false
     let finishReason
@@ -232,11 +236,14 @@ export function createAnthropicTranslator(deps) {
       if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content
       if (Array.isArray(delta.tool_calls)) {
         for (const incoming of delta.tool_calls) {
-          const slot = incoming?.index ?? 0
+          const { slot, fresh } = tracker.absorb(incoming)
           let state = toolBlocks.get(slot)
-          if (state === undefined) { state = { index: -1, id: anthropicCallId(incoming?.id), name: '', arguments: '', started: false }; toolBlocks.set(slot, state) }
-          if (incoming?.id != null && incoming.id !== '' && state.started === false) state.id = anthropicCallId(incoming.id)
-          if (typeof incoming?.function?.name === 'string' && incoming.function.name !== '') state.name = mergeFragment(state.name, incoming.function.name)
+          if (state === undefined) {
+            state = { index: -1, id: anthropicCallId(slot.id), name: '', arguments: '', started: false }
+            toolBlocks.set(slot, state)
+          }
+          if (state.started === false && slot.id !== '') state.id = anthropicCallId(slot.id)
+          state.name = slot.name
           /* content_block_start must carry the name, so the block opens on the first named chunk. */
           if (state.started === false && state.name !== '') {
             closeText()
@@ -245,13 +252,13 @@ export function createAnthropicTranslator(deps) {
             state.index = nextIndex++
             emitted += 1
             send('content_block_start', { index: state.index, content_block: { type: 'tool_use', id: state.id, name: state.name, input: {} } })
-          }
-          const chunk = incoming?.function?.arguments
-          if (typeof chunk === 'string' && chunk !== '') {
-            const merged = mergeFragment(state.arguments, chunk)
-            const fresh = merged.slice(state.arguments.length)
-            state.arguments = merged
-            if (state.started === true && fresh !== '') send('content_block_delta', { index: state.index, delta: { type: 'input_json_delta', partial_json: fresh } })
+            /* Whatever arguments the tracker already holds ride along with the opening frame; the
+               per-frame delta below only carries what is genuinely new after the block is open. */
+            state.arguments = slot.arguments
+            if (state.arguments !== '') send('content_block_delta', { index: state.index, delta: { type: 'input_json_delta', partial_json: state.arguments } })
+          } else if (state.started === true && fresh !== '') {
+            state.arguments = slot.arguments
+            send('content_block_delta', { index: state.index, delta: { type: 'input_json_delta', partial_json: fresh } })
           }
         }
       }

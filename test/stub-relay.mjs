@@ -26,7 +26,7 @@ const completion = (message, finish = 'stop') => ({
 })
 
 export async function startStubRelay() {
-  const state = { hits: 0, aborted: 0, models: ['stub:chat', 'stub:tools', 'stub:think', 'stub:slow', 'stub:cached'] }
+  const state = { hits: 0, aborted: 0, bodies: [], models: ['stub:chat', 'stub:tools', 'stub:parallel', 'stub:think', 'stub:slow', 'stub:cached'] }
   const server = createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
       const body = JSON.stringify({ object: 'list', data: state.models.map((id) => ({ id, object: 'model', owned_by: 'stub' })) })
@@ -45,6 +45,7 @@ export async function startStubRelay() {
       let body = {}
       try { body = JSON.parse(raw === '' ? '{}' : raw) } catch { body = {} }
       const model = String(body.model ?? '')
+      state.bodies.push(body)
       const streaming = body.stream === true
       res.on('close', () => { if (!res.writableEnded) state.aborted += 1 })
 
@@ -69,6 +70,12 @@ export async function startStubRelay() {
         return res.end(payload)
       }
       const toolCalls = [{ index: 0, id: 'chatcmpl-tool-abc', type: 'function', function: { name: 'read_file', arguments: '{"path":"C:/tmp/h.txt"}' } }]
+      /* trae 与 minimax 的中转给并行调用的每一帧都盖 index:0（只有 id 不同），重复发完整 name；
+         网关必须按 id 拆成两个调用，不能被 index 骗着拼成一个。 */
+      const parallelCalls = [
+        { index: 0, id: 'call_00_pw', type: 'function', function: { name: 'get_weather', arguments: '{"city":"北京"}' } },
+        { index: 0, id: 'call_01_tm', type: 'function', function: { name: 'get_time', arguments: '{"city":"北京"}' } },
+      ]
       if (!streaming) {
         if (model === 'stub:cached') {
           const payload = JSON.stringify({ id: 'chatcmpl-stub', object: 'chat.completion', created: 1700000000, model: 'stub',
@@ -78,6 +85,8 @@ export async function startStubRelay() {
         }
         const answer = model === 'stub:tools'
           ? completion({ content: '', tool_calls: toolCalls }, 'tool_calls')
+          : model === 'stub:parallel'
+            ? completion({ content: '', tool_calls: parallelCalls }, 'tool_calls')
           : model === 'stub:think'
             ? completion({ content: '', reasoning_content: '先想一想，答案是四十二' })
             : completion({ content: '契约测试通过' })
@@ -98,6 +107,23 @@ export async function startStubRelay() {
         await wait(30)
         write(frame(chunk({ tool_calls: [{ index: 0, type: 'function', function: { name: 'read_file', arguments: '{"path":"C:/tmp/h.txt"}' } }] })))
         await wait(30)
+        write(tail('tool_calls'))
+        write('data: [DONE]\n\n')
+        return res.end()
+      }
+      if (model === 'stub:parallel') {
+        const call = (id, name, args) => frame(chunk({ tool_calls: [{ index: 0, id, type: 'function', function: { name, arguments: args } }] }))
+        write(call('call_00_pw', 'get_weather', ''))
+        await wait(15)
+        write(call('call_00_pw', 'get_weather', '{"city":'))
+        await wait(15)
+        write(call('call_01_tm', 'get_time', ''))
+        await wait(15)
+        write(call('call_01_tm', 'get_time', '{"city":'))
+        await wait(15)
+        write(call('call_00_pw', 'get_weather', '{"city":"北京"}'))
+        write(call('call_01_tm', 'get_time', '{"city":"北京"}'))
+        await wait(15)
         write(tail('tool_calls'))
         write('data: [DONE]\n\n')
         return res.end()

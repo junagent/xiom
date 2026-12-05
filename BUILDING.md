@@ -78,9 +78,9 @@ node scripts/build-from-source.mjs --registry https://registry.npmmirror.com
 发布页附带 `SHA256SUMS.txt`，里面是每个安装包的哈希。Windows：
 
 ```powershell
-certutil -hashfile "XIOM Setup 1.1.2.exe" SHA256
+certutil -hashfile "XIOM Setup 1.1.4.exe" SHA256
 # 或
-Get-FileHash "XIOM Setup 1.1.2.exe" -Algorithm SHA256 | Format-List
+Get-FileHash "XIOM Setup 1.1.4.exe" -Algorithm SHA256 | Format-List
 ```
 
 macOS / Linux：
@@ -131,4 +131,4 @@ XIOM 复用了 XD Pool（`dsh-xdpool`，MIT）作为渠道与账号层，但以*
 
 **只想跑起来看看源码，不打安装包** —— `npm run build:renderer && npx electron .`（开发模式，数据目录可用环境变量 `XIOM_DATA_DIR` 指到别处，避免污染正式配置）。
 
-**构建出来的版本号和发布页不一致** —— 检出对应的 tag（`git checkout v1.1.2`）再构建，`package.json` 的版本号就是唯一来源。
+**构建出来的版本号和发布页不一致** —— 检出对应的 tag（`git checkout v1.1.4`）再构建，`package.json` 的版本号就是唯一来源。

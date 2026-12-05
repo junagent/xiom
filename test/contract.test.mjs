@@ -114,8 +114,8 @@ test('/health 报出六个协议入口、超时与限额', async () => {
 test('/v1/models 给每个模型打上健康标记', async () => {
   const all = await send('/v1/models')
   assert.equal(all.status, 200)
-  assert.equal(all.json.data.length, 5)
-  assert.equal(all.json.xiom.total, 5)
+  assert.equal(all.json.data.length, 6)
+  assert.equal(all.json.xiom.total, 6)
   for (const entry of all.json.data) assert.ok(['ok', 'unknown', 'failing', 'cooling'].includes(entry.xiom.state))
   const healthy = await send('/v1/models?healthy=1')
   assert.equal(healthy.status, 200)
@@ -150,16 +150,12 @@ test('工具调用的名字不会因为上游每帧重复而拼坏', async () =>
   const r = await send('/v1/chat/completions', { method: 'POST', body })
   assert.equal(r.status, 200)
   const frames = events(r.text).filter((e) => e.data !== '[DONE]').map((e) => JSON.parse(e.data))
-  const names = new Set()
-  let longest = ''
-  for (const f of frames) {
-    for (const call of f.choices?.[0]?.delta?.tool_calls ?? []) {
-      if (typeof call.function?.name === 'string') names.add(call.function.name)
-      if (typeof call.function?.arguments === 'string' && call.function.arguments.length > longest.length) longest = call.function.arguments
-    }
-  }
-  assert.deepEqual([...names], ['read_file'], '工具名不能被拼重复：' + [...names].join('|'))
-  assert.deepEqual(JSON.parse(longest), { path: 'C:/tmp/h.txt' }, 'arguments：' + longest)
+  /* 客户端就是这么拼的：同一 index 的 name 与 arguments 各自累加。网关现在只发增量，
+     所以「每帧重复整段 name」不能再原样透出去（否则这里会拼成 read_fileread_file）。 */
+  const folded = foldChatFrames(frames)
+  assert.equal(folded.length, 1, 'expected exactly one tool call, got ' + JSON.stringify(folded))
+  assert.equal(folded[0].name, 'read_file', '工具名不能被拼重复：' + folded[0].name)
+  assert.deepEqual(JSON.parse(folded[0].arguments), { path: 'C:/tmp/h.txt' }, 'arguments：' + folded[0].arguments)
 })
 
 test('非流式工具调用（走 chatOnce 折叠）名字与参数都是干净的', async () => {
@@ -174,6 +170,107 @@ test('非流式工具调用（走 chatOnce 折叠）名字与参数都是干净�
   assert.ok(call !== undefined, 'expected a function_call item in ' + r.text)
   assert.equal(call.name, 'read_file')
   assert.deepEqual(JSON.parse(call.arguments), { path: 'C:/tmp/h.txt' })
+})
+
+/* ---- 并行工具调用 ---------------------------------------------------------------
+   trae 与 minimax 的中转给同一请求里的每个并行调用都盖 index:0，只有 id 不同，而且每帧重复完整
+   name。按 index 归并就会把两个调用粘成一个（name 拼成 get_weatherget_time、arguments 拼成
+   '{"city":"北京"}{"city":"北京"}'），客户端拿到名字不存在、参数不是 JSON 的调用，报「工具无法使用」。
+   四条协议路径都要能拆成两个独立调用。 */
+
+const PARALLEL_TOOLS_CHAT = [
+  { type: 'function', function: { name: 'get_weather', parameters: { type: 'object', properties: { city: { type: 'string' } } } } },
+  { type: 'function', function: { name: 'get_time', parameters: { type: 'object', properties: { city: { type: 'string' } } } } },
+]
+const PARALLEL_TOOLS_ANTHROPIC = [
+  { name: 'get_weather', description: '天气', input_schema: { type: 'object', properties: { city: { type: 'string' } } } },
+  { name: 'get_time', description: '时间', input_schema: { type: 'object', properties: { city: { type: 'string' } } } },
+]
+const PARALLEL_PROMPT = '同时告诉我北京天气和时间'
+
+/** 按 index 把流式帧拼回来：网关重新编号后一帧只带增量，客户端就是这么拼的。 */
+function foldChatFrames(frames) {
+  const calls = new Map()
+  for (const f of frames) {
+    for (const call of f.choices?.[0]?.delta?.tool_calls ?? []) {
+      const slot = calls.get(call.index) ?? { id: '', name: '', arguments: '' }
+      if (typeof call.id === 'string' && call.id !== '') slot.id = call.id
+      if (typeof call.function?.name === 'string') slot.name += call.function.name
+      if (typeof call.function?.arguments === 'string') slot.arguments += call.function.arguments
+      calls.set(call.index, slot)
+    }
+  }
+  return [...calls.entries()].sort((left, right) => left[0] - right[0]).map(([, slot]) => slot)
+}
+
+function assertTwoParallelCalls(calls, label) {
+  assert.equal(calls.length, 2, label + '：期望两个独立调用，实际 ' + JSON.stringify(calls))
+  const names = calls.map((c) => c.name).sort()
+  assert.deepEqual(names, ['get_time', 'get_weather'], label + '：工具名被拼坏了 → ' + JSON.stringify(names))
+  for (const call of calls) {
+    assert.deepEqual(JSON.parse(call.arguments), { city: '北京' }, label + '：参数不是合法 JSON → ' + call.arguments)
+    assert.ok(/^(call_|fc_|toolu_)/.test(String(call.id)), label + '：id 形状不对 → ' + call.id)
+  }
+  assert.notEqual(calls[0].id, calls[1].id, label + '：两个调用拿到了同一个 id')
+  const callIds = calls.map((c) => c.call_id).filter((v) => typeof v === 'string' && v !== '')
+  if (callIds.length > 0) assert.notEqual(callIds[0], callIds[1], label + '：两个调用的 call_id 相同 → ' + callIds.join('|'))
+}
+
+test('chat 流式：并行调用被中转盖成同一个 index 也要拆成两个', async () => {
+  const body = { model: 'stub:parallel', stream: true, tools: PARALLEL_TOOLS_CHAT, messages: [{ role: 'user', content: PARALLEL_PROMPT }] }
+  const r = await send('/v1/chat/completions', { method: 'POST', body })
+  assert.equal(r.status, 200, r.text)
+  const frames = events(r.text).filter((e) => e.data !== '[DONE]').map((e) => JSON.parse(e.data))
+  assertTwoParallelCalls(foldChatFrames(frames), 'chat 流式')
+})
+
+test('responses 非流式：并行调用拆成两个 function_call', async () => {
+  const body = { model: 'stub:parallel', input: PARALLEL_PROMPT, tools: PARALLEL_TOOLS_CHAT }
+  const r = await send('/v1/responses', { method: 'POST', body })
+  assert.equal(r.status, 200, r.text)
+  const calls = r.json.output.filter((item) => item.type === 'function_call')
+  assertTwoParallelCalls(calls, 'responses 非流式')
+})
+
+test('responses 流式：两个 output_item.added / done 各自成套', async () => {
+  const body = { model: 'stub:parallel', stream: true, input: PARALLEL_PROMPT, tools: PARALLEL_TOOLS_CHAT }
+  const r = await send('/v1/responses', { method: 'POST', body })
+  assert.equal(r.status, 200, r.text)
+  const list = events(r.text).map((e) => JSON.parse(e.data))
+  const done = list.filter((e) => e.type === 'response.output_item.done' && e.item?.type === 'function_call')
+  assertTwoParallelCalls(done.map((e) => e.item), 'responses 流式')
+  const indices = new Set(done.map((e) => e.output_index))
+  assert.equal(indices.size, 2, '两个调用占用了同一个 output_index：' + [...indices].join(','))
+  const deltas = list.filter((e) => e.type === 'response.function_call_arguments.delta')
+  const argumentDeltas = new Set(deltas.map((e) => e.item_id))
+  assert.equal(argumentDeltas.size, 2, '参数增量只落在了一个 item 上：' + [...argumentDeltas].join(','))
+})
+
+test('messages 流式：两个 tool_use 块，input_json_delta 各归各的', async () => {
+  const body = { model: 'stub:parallel', max_tokens: 64, stream: true, tools: PARALLEL_TOOLS_ANTHROPIC, messages: [{ role: 'user', content: PARALLEL_PROMPT }] }
+  const r = await send('/v1/messages', { method: 'POST', body })
+  assert.equal(r.status, 200, r.text)
+  const blocks = new Map()
+  for (const raw of events(r.text)) {
+    let payload = null
+    try { payload = JSON.parse(raw.data) } catch { continue }
+    if (payload.type === 'content_block_start' && payload.content_block?.type === 'tool_use') {
+      blocks.set(payload.index, { id: payload.content_block.id, name: payload.content_block.name, arguments: '', started: false })
+    }
+    const live = payload.content_block?.type === 'tool_use' ? blocks.get(payload.index) : undefined
+    if (live !== undefined) live.started = true
+    if (payload.type === 'content_block_delta' && payload.delta?.type === 'input_json_delta') {
+      const held = blocks.get(payload.index)
+      if (held !== undefined) held.arguments += payload.delta.partial_json
+    }
+  }
+  const calls = [...blocks.values()]
+  assert.equal(calls.length, 2, 'messages 流式：期望两个 tool_use 块，实际 ' + JSON.stringify(calls))
+  assert.deepEqual(calls.map((c) => c.name).sort(), ['get_time', 'get_weather'], '工具名被拼坏了：' + JSON.stringify(calls.map((c) => c.name)))
+  for (const call of calls) {
+    assert.ok(String(call.id).startsWith('toolu_'), 'id 不是 Anthropic 形状：' + call.id)
+    assert.deepEqual(JSON.parse(call.arguments), { city: '北京' }, '参数不是合法 JSON → ' + call.arguments)
+  }
 })
 
 test('只回推理内容的渠道不会变成空答复', async () => {
@@ -366,4 +463,117 @@ test('主密钥走 x-api-key 也认（Claude Code 就是这么带的）', async 
   const r = await send('/v1/messages', { method: 'POST', key: null, headers: { 'x-api-key': MASTER_KEY, 'anthropic-version': '2023-06-01' }, body: { model: 'stub:chat', max_tokens: 32, messages: [{ role: 'user', content: '你好' }] } })
   assert.equal(r.status, 200, r.text)
   assert.equal(r.json.type, 'message')
+})
+
+/* ── 工具结果对某些渠道是「看不见」的 ────────────────────────────────────────────
+   实测（2026-12-05，38 个模型逐个探针）：minimax / qodercn / raccoon / trae 四个渠道把
+   历史里的工具往来整段丢掉，模型以为结果没回来，于是把同一个调用再发一遍——用户看到的就是
+   「工具无法使用」。网关的兜底是把已答过的调用与结果改写成两句话（assistant 说调用了什么、
+   user 说工具返回了什么），工具定义照旧下发。这几个用例盯住那次改写。 */
+const blindGateway = createGateway({
+  upstreamBase: 'http://127.0.0.1:' + stub.port,
+  upstreamKey: () => 'relay-secret',
+  getKey: () => '',
+  keys: () => [],
+  maxConcurrent: 4,
+  toolHistoryBlind: ['stub'],
+  lanAddresses: () => [],
+  log: () => {},
+})
+await blindGateway.start({ host: '127.0.0.1', port: 0 })
+blindGateway.setKey(MASTER_KEY)
+const blindBase = 'http://127.0.0.1:' + blindGateway.state.port
+test.after(async () => { await blindGateway.stop() })
+
+function sendTo(origin, path, body) {
+  const payload = JSON.stringify(body)
+  return new Promise((resolve, reject) => {
+    const call = httpRequest(origin + path, { method: 'POST', headers: { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload), authorization: 'Bearer ' + MASTER_KEY } }, (res) => {
+      let text = ''
+      res.on('data', (c) => { text += c })
+      res.on('end', () => resolve({ status: res.statusCode, text }))
+    })
+    call.on('error', reject)
+    call.end(payload)
+  })
+}
+const lastBody = () => stub.state.bodies[stub.state.bodies.length - 1]
+
+const answered = [
+  { role: 'user', content: '北京天气如何？' },
+  { role: 'assistant', content: '', tool_calls: [
+    { id: 'call_h1', type: 'function', function: { name: 'get_weather', arguments: '{"city":"北京"}' } },
+    { id: 'call_h2', type: 'function', function: { name: 'get_time', arguments: '{"city":"北京"}' } },
+  ] },
+  { role: 'tool', tool_call_id: 'call_h1', content: '晴，18℃' },
+  { role: 'tool', tool_call_id: 'call_h2', content: '21:30' },
+]
+const toolDefs = [{ type: 'function', function: { name: 'get_weather', parameters: { type: 'object', properties: {} } } }]
+
+test('blind channel: answered tool history is re-spelled as sentences upstream', async () => {
+  const res = await sendTo(blindBase, '/v1/chat/completions', { model: 'stub:chat', messages: answered, tools: toolDefs, stream: false })
+  assert.equal(res.status, 200)
+  const sent = lastBody()
+  assert.equal(sent.messages.some((m) => m.role === 'tool'), false, 'no role:tool may reach the channel')
+  assert.equal(sent.messages.some((m) => Array.isArray(m.tool_calls) && m.tool_calls.length > 0), false, 'no tool_calls may reach it either')
+  const assistant = sent.messages.find((m) => m.role === 'assistant')
+  assert.match(assistant.content, /调用了工具 get_weather/)
+  const results = sent.messages.filter((m) => m.role === 'user' && /工具 .* 返回：/.test(String(m.content)))
+  assert.equal(results.length, 2)
+  assert.match(String(results[0].content), /晴，18℃/)
+  assert.match(String(results[1].content), /21:30/)
+  /* The nudge has to be there: without it the model happily calls the same tool again. */
+  const nudge = sent.messages[sent.messages.length - 1]
+  assert.equal(nudge.role, 'system')
+  assert.match(String(nudge.content), /不要重复调用同一个工具/)
+  /* Tool definitions still travel, so the NEXT round can call tools natively. */
+  assert.equal(Array.isArray(sent.tools) && sent.tools.length, 1)
+})
+
+test('blind channel: a call with no answer yet stays a real tool call', async () => {
+  const pending = [{ role: 'user', content: '北京天气如何？' }]
+  const res = await sendTo(blindBase, '/v1/chat/completions', { model: 'stub:chat', messages: pending, tools: toolDefs, stream: false })
+  assert.equal(res.status, 200)
+  const sent = lastBody()
+  assert.deepEqual(sent.messages, pending)
+  assert.equal(Array.isArray(sent.tools) && sent.tools.length, 1)
+})
+
+test('native channel: answered tool history is forwarded untouched', async () => {
+  const res = await sendTo(base, '/v1/chat/completions', { model: 'stub:chat', messages: answered, tools: toolDefs, stream: false })
+  assert.equal(res.status, 200)
+  const sent = lastBody()
+  assert.equal(sent.messages.filter((m) => m.role === 'tool').length, 2)
+  assert.equal(sent.messages.some((m) => Array.isArray(m.tool_calls) && m.tool_calls.length > 0), true)
+})
+
+test('blind channel: the shim also reaches /v1/responses and /v1/messages', async () => {
+  const responses = await sendTo(blindBase, '/v1/responses', {
+    model: 'stub:chat',
+    input: [
+      { role: 'user', content: '北京天气如何？' },
+      { type: 'function_call', call_id: 'call_r1', name: 'get_weather', arguments: '{"city":"北京"}' },
+      { type: 'function_call_output', call_id: 'call_r1', output: '晴，18℃' },
+    ],
+    tools: [{ type: 'function', name: 'get_weather', parameters: { type: 'object', properties: {} } }],
+    stream: false,
+  })
+  assert.equal(responses.status, 200)
+  const fromResponses = lastBody()
+  assert.equal(fromResponses.messages.some((m) => m.role === 'tool'), false)
+  assert.match(String(fromResponses.messages.find((m) => m.role === 'user' && /返回：/.test(String(m.content)))?.content ?? ''), /晴，18℃/)
+
+  const messages = await sendTo(blindBase, '/v1/messages', {
+    model: 'stub:chat',
+    max_tokens: 64,
+    messages: [
+      { role: 'user', content: '北京天气如何？' },
+      { role: 'assistant', content: [{ type: 'tool_use', id: 'toolu_h1', name: 'get_weather', input: { city: '北京' } }] },
+      { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_h1', content: '晴，18℃' }] },
+    ],
+  })
+  assert.equal(messages.status, 200)
+  const fromMessages = lastBody()
+  assert.equal(fromMessages.messages.some((m) => m.role === 'tool'), false)
+  assert.match(String(fromMessages.messages.find((m) => m.role === 'user' && /返回：/.test(String(m.content)))?.content ?? ''), /晴，18℃/)
 })

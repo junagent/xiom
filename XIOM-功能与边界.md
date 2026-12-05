@@ -1,6 +1,6 @@
 # XIOM 功能与边界说明书
 
-版本 1.1.2 · 生成于 2026-12-05 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
+版本 1.1.4 · 生成于 2026-12-05 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
 
 ## 1. 这是什么
 
@@ -9,8 +9,8 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 项 | 值 |
 | --- | --- |
 | 安装目录 | `C:\Users\16400\AppData\Local\Programs\XIOM\XIOM.exe` |
-| 安装包 | `release\XIOM Setup 1.1.2.exe`（130,115,428 字节，NSIS，可选安装目录） |
-| 便携包 | `release\XIOM-Portable-1.1.2.exe`（116,833,147 字节，单文件免安装） |
+| 安装包 | `release\XIOM Setup 1.1.4.exe`（130,119,085 字节，NSIS，可选安装目录） |
+| 便携包 | `release\XIOM-Portable-1.1.4.exe`（116,863,053 字节，单文件免安装） |
 | 界面端口 | `http://127.0.0.1:8325`（固定） |
 | 网关端口 | `127.0.0.1:8326`（OpenAI 兼容） |
 | 池子内部 relay | `127.0.0.1:8331`（仅本进程内部使用，不要对外暴露） |
@@ -47,7 +47,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 
 | 接口 | 方法 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| `/v1/models` | GET | 可用 | 账号池启用列表 + 已登记的通用上游（后者以 `别名/模型` 出现，见 3.1） |
+| `/v1/models` | GET | 可用 | 账号池启用列表 + 已登记的通用上游（后者以 `别名/模型` 出现，见 3.1）；每个模型带 `xiom` 注解（是否支持工具、`toolHistory` 为 `native` 还是 `flattened`，见 4.4） |
 | `/v1/chat/completions` | POST | 可用 | 流式/非流式；`tools[]` 用 OpenAI 标准嵌套形状（内部已双写兼容上游扁平形状） |
 | `/v1/responses` | POST | 可用 | OpenAI 新版接口；支持 `store`、`previous_response_id` 续接、工具调用、SSE 事件 |
 | `/v1/responses/{id}` | GET / DELETE | 可用 | 取回 / 删除上一次响应 |
@@ -117,12 +117,19 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 只存在**内存**（最多 200 条 / 24 小时 TTL），重启即失效；旧 id 会返回 400 并说明原因。
 - 不实现 conversation 对象、不落盘（避免明文会话写磁盘）。
 
-### 4.4 工具调用的二轮结果，取决于上游
-同一份对话（assistant `tool_use` + user `tool_result`）在纯 chat 线上也能复现，说明差异在上游而不是翻译层：
-- `buddy:auto` 能正确总结工具结果；
-- trae / qodercn / minimax / loomy / raccoon 倾向再调一次工具；
-- codearts 的适配器会把工具消息内容丢成空；
-- loomy 的 Hy4-Flash / GLM-5.3-Flash 偶发上游 429 或长时间无响应。
+### 4.4 工具调用：并行拆包 + 二轮结果改写（这两条是「工具无法使用」的成因）
+**并行调用**（1.1.3 起）：trae、minimax 这类中转给同一请求里的每个并行调用都盖 `index: 0`，只有 `id` 不同，而且每帧重复发完整工具名。网关现在按 `id` 认调用（`tool-calls.mjs` 的 `createToolCallTracker`），流式只发增量，名字与参数不会再粘成一个。`/v1/chat/completions`、`/v1/responses`、`/v1/messages` 的流式与非流式行为一致。
+
+**二轮结果**（1.1.4 起）：有一半渠道根本不读历史里的工具往来——把 assistant 的 `tool_calls` 与随后的 `role: "tool"` 当没看见，模型以为结果没回来，于是把同一个调用原样再发一遍，永远收不了口。2026-12-05 用「一望即知不可能的数据」做判据，对 38 个模型逐个探针，结论按**渠道**而非按模型：
+
+| 渠道 | 历史里的工具结果 | 网关动作 |
+| --- | --- | --- |
+| `buddy`（26 个模型） | 原生可见 | 原样透出（`toolHistory: native`） |
+| `trae`、`minimax`、`qodercn`、`raccoon`（12 个模型） | **看不见**，会重复调用 | 把**已作答**的那一轮改写成句子，末尾追加「直接依据结果作答、不要重复调用」（`toolHistory: flattened`） |
+
+改写的样子：assistant 正文变成「（我调用了工具 get_weather，参数 {"city":"北京"}）」，工具结果变成 user 正文「工具 get_weather 返回：晴，18℃」。工具**定义**照旧下发，所以第一轮仍然是原生工具调用；未被作答的调用原样保留（否则模型永远发不出工具调用）；改写是幂等的，`/v1/responses`（`function_call` + `function_call_output`）与 `/v1/messages`（`tool_use` + `tool_result`）两路都会在翻译成 chat 之后统一改写。
+
+代价与残留：改写后上游看到的不是标准工具往来，因此模型的「正在调用工具」段落对上游不可见（客户端这边仍然看到完整的调用与结果）；codearts 的适配器会把工具消息内容丢成空（该渠道当前无可用账号）；loomy 的 Hy4-Flash / GLM-5.3-Flash 偶发上游 429 或长时间无响应——与改写无关。
 
 ### 4.5 账号使用方式（每渠道调度策略）的语义是**近似**实现
 上游 3.0.7 把该设置写进环境变量后没有任何代码读取（已确认），XIOM 用 `scripts/patch-usage-strategy.mjs` 注入读取与选择逻辑：
@@ -349,7 +356,7 @@ XIOM 只拥有 profile 里 `xiom:` 那一段的 `models:`，整份文件归 DSH 
 ```
 npm run build:src                 # = node scripts/build-from-source.mjs
 ```
-它内部按顺序执行：`npm ci --legacy-peer-deps` → 检查/补拉 Electron 二进制 → `npm run strip` → `node --test test/*.test.mjs`（80 例）→ `scripts/scan-secrets.mjs` → `electron-builder --win --dir` → `scripts/make-notices.mjs`（必须吃预打包的 asar）→ `electron-builder --win nsis portable` → `scripts/checksums.mjs`。实测干净树约 10 分钟。
+它内部按顺序执行：`npm ci --legacy-peer-deps` → 检查/补拉 Electron 二进制 → `npm run strip` → `node --test test/*.test.mjs`（88 例）→ `scripts/scan-secrets.mjs` → `electron-builder --win --dir` → `scripts/make-notices.mjs`（必须吃预打包的 asar）→ `electron-builder --win nsis portable` → `scripts/checksums.mjs`。实测干净树约 10 分钟。
 
 只重打包（跳过依赖安装，node_modules 已就绪时）：
 ```
@@ -365,7 +372,7 @@ env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec
 
 静默安装并核对包内容（asar 路径**不带**前导反斜杠）：
 ```
-spawnSync('release\\XIOM Setup 1.1.2.exe', ['/S'])                 // 约 36–44 秒
+spawnSync('release\\XIOM Setup 1.1.4.exe', ['/S'])                 // 约 36–44 秒
 asar.extractFile(arch, 'gateway.mjs')                            // 核对代码版本
 asar.extractFile(arch, 'renderer\\app.js')
 ```

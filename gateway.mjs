@@ -15,6 +15,7 @@
 import { createServer, request as httpRequest } from 'node:http'
 import { randomUUID, createHash, timingSafeEqual } from 'node:crypto'
 import { createAnthropicTranslator } from './gateway-anthropic.mjs'
+import { createToolCallTracker, mergeFragment } from './tool-calls.mjs'
 
 const RESPONSES_PATHS = new Set(['/v1/responses', '/v1/responses/'])
 const PROXIED = new Set(['/v1/models', '/v1/chat/completions'])
@@ -75,6 +76,50 @@ function createSseFold() {
   let sawText = false
   let sawTool = false
   let reasoning = ''
+  const tracker = createToolCallTracker()
+  /* 上游的并行调用可能全都盖着 index:0（见 tool-calls.mjs），这里把它们重新编号，并把
+     「每帧重复整段 name」「累积式 arguments」折成只发增量的一帧 —— 客户端按 index 拼接，
+     收到五帧同名 name 就会拼出 get_weatherget_weather 这种不存在的工具。 */
+  const emitted = new WeakMap()
+  const normalise = (j) => {
+    const delta = j?.choices?.[0]?.delta
+    if (!Array.isArray(delta?.tool_calls) || delta.tool_calls.length === 0) return false
+    const frames = []
+    for (const incoming of delta.tool_calls) {
+      const { slot, fresh, isNew } = tracker.absorb(incoming)
+      const memory = emitted.get(slot) ?? { name: '', id: false }
+      emitted.set(slot, memory)
+      const frame = { index: slot.index, type: 'function', function: { arguments: fresh } }
+      if (!memory.id && slot.id !== '') {
+        frame.id = slot.id
+        memory.id = true
+      }
+      if (isNew !== true && slot.name === memory.name) {
+        /* 同一段 name 又发了一遍：什么都不用补 */
+      } else if (slot.name.startsWith(memory.name)) {
+        const added = slot.name.slice(memory.name.length)
+        memory.name = slot.name
+        if (added !== '') frame.function.name = added
+      } else {
+        memory.name = slot.name
+        frame.function.name = slot.name
+      }
+      if (frame.function.arguments === '' && frame.function.name === undefined && frame.id === undefined) {
+        /* 这一帧没有任何新增内容（重复的 name + 重复的参数）：不转发了 */
+        continue
+      }
+      frames.push(frame)
+    }
+    if (frames.length === 0) {
+      /* 整帧都是重复内容：连 "tool_calls":[] 一起拿掉，客户端不该看见空数组。 */
+      delete delta.tool_calls
+    } else {
+      delta.tool_calls = frames
+    }
+    /* 一律换成重建过的那一帧：即使 index 恰好对上，「累积式 arguments / 每帧重复 name」也还是
+       得压成增量，否则客户端的 += 会拼出非法 JSON。 */
+    return true
+  }
   const inspect = (event) => {
     let data = ''
     for (const line of event.split('\n')) {
@@ -93,8 +138,9 @@ function createSseFold() {
     if (choice.finish_reason && !sawText && !sawTool && reasoning !== '') {
       sawText = true
       const patched = { ...j, choices: [{ ...choice, delta: { role: 'assistant', content: reasoning }, finish_reason: null }] }
-      return 'data: ' + JSON.stringify(patched) + '\n\n'
+      return 'data: ' + JSON.stringify(patched) + '\n\n' + event + '\n\n'
     }
+    if (normalise(j) === true) return 'data: ' + JSON.stringify(j) + '\n\n'
     return null
   }
   return {
@@ -108,7 +154,7 @@ function createSseFold() {
         buf = buf.slice(cut + 2)
         const extra = inspect(event)
         if (extra !== null) out += extra
-        out += event + '\n\n'
+        else out += event + '\n\n'
       }
       return out
     },
@@ -972,26 +1018,89 @@ export function createGateway(options) {
     return { type: 'function', name, description, parameters, function: { name, description, parameters } }
   }
 
-  /**
-   * Merge one streamed fragment into an accumulating string.
-   *
-   * xdpoolToolNameFrames — the channel adapters do not agree on delta framing: the TRAE adapter
-   * repeats the whole tool name in every tool_call frame (name, arguments, then the rest), so a
-   * naive += produces "read_fileread_fileread_file" and every follow-up round then asks for a tool
-   * that does not exist. A chunk that equals or extends what we already hold is therefore read as
-   * a cumulative value; anything else is a genuine fragment.
-   */
-  function mergeFragment(accumulated, chunk) {
-    if (typeof chunk !== 'string' || chunk === '') return accumulated
-    if (chunk === accumulated) return accumulated
-    if (accumulated !== '' && chunk.length > accumulated.length && chunk.startsWith(accumulated)) return chunk
-    return accumulated + chunk
-  }
+  /* mergeFragment now lives in tool-calls.mjs: the Anthropic layer needs the same rule and a
+     second copy here is exactly how two copies drift apart. */
 
   /** A copy of the chat body whose tools[] carry both shapes; the input when there is nothing to do. */
   function dualTools(body) {
     if (!Array.isArray(body?.tools) || body.tools.length === 0) return body
     return { ...body, tools: body.tools.map(dualTool) }
+  }
+
+  /**
+   * Channels that answer as if the tool result never arrived.
+   *
+   * Every wire spells tool traffic as a pair — an assistant tool_calls entry, then a
+   * role:"tool" answer — and the model is supposed to read the answer and move on. Four
+   * channels measured here (2026-12-05, one probe per model on all 38) instead drop the
+   * whole tool conversation from the HISTORY: the model calls, the result comes back, the
+   * next turn reads as if nobody had answered, so it re-issues the identical call forever.
+   * Users report that as "工具无法使用" / "the tools don't work".
+   *
+   * The workaround keeps the information, not the wire shape: the call becomes an assistant
+   * sentence and the result becomes a user sentence, which every one of those channels reads
+   * correctly (probe: 4/4 answered from the result instead of re-calling). The tool
+   * DEFINITIONS still travel, so the first round of a conversation calls tools natively.
+   */
+  const TOOL_HISTORY_BLIND_DEFAULT = ['minimax', 'qodercn', 'raccoon', 'trae']
+  function toolHistoryBlind(channel) {
+    const configured = options.toolHistoryBlind
+    if (Array.isArray(configured) || configured instanceof Set) return configured.has ? configured.has(channel) : configured.includes(channel)
+    return TOOL_HISTORY_BLIND_DEFAULT.includes(channel)
+  }
+  /** "trae:deepseek-v4.1-flash" -> "trae" */
+  function channelOfModel(model) {
+    const text = typeof model === 'string' ? model : ''
+    return text.includes(':') ? text.slice(0, text.indexOf(':')) : ''
+  }
+  /**
+   * Re-spell an answered tool exchange as plain sentences for a blind channel.
+   *
+   * Idempotent: the rewritten history carries no `role:"tool"` and no `tool_calls`, so a
+   * second pass (responses -> chat -> stream) is a no-op. Returns the body unchanged whenever
+   * the channel is not blind or nothing has been answered yet — a tool call with no result
+   * must still travel as a tool call, otherwise the model could never call a tool at all.
+   */
+  function flattenToolHistory(body) {
+    if (!toolHistoryBlind(channelOfModel(body?.model))) return body
+    const messages = Array.isArray(body?.messages) ? body.messages : null
+    if (messages === null) return body
+    const answered = messages.some((message) => message?.role === 'tool'
+      || (Array.isArray(message?.content) && message.content.some((part) => part?.type === 'tool-result')))
+    if (!answered) return body
+    const names = new Map()
+    for (const message of messages) {
+      for (const call of Array.isArray(message?.tool_calls) ? message.tool_calls : []) {
+        if (call?.id !== undefined) names.set(String(call.id), typeof call.function?.name === 'string' ? call.function.name : (typeof call.name === 'string' ? call.name : ''))
+      }
+    }
+    const out = []
+    for (const message of messages) {
+      if (message?.role === 'tool') {
+        const called = names.get(String(message.tool_call_id ?? message.toolCallId ?? message.id ?? '')) ?? ''
+        const text = typeof message.content === 'string'
+          ? message.content
+          : Array.isArray(message.content)
+            ? message.content.map((part) => (typeof part?.text === 'string' ? part.text : '')).join('')
+            : String(message.content ?? '')
+        out.push({ role: 'user', content: '工具 ' + (called === '' ? '（未记名）' : called) + ' 返回：' + text })
+        continue
+      }
+      const calls = Array.isArray(message?.tool_calls) ? message.tool_calls : []
+      if (message?.role === 'assistant' && calls.length > 0) {
+        const said = typeof message.content === 'string' ? message.content : ''
+        const notes = calls.map((call) => {
+          const name = typeof call.function?.name === 'string' ? call.function.name : (typeof call.name === 'string' ? call.name : '')
+          const args = typeof call.function?.arguments === 'string' ? call.function.arguments : (typeof call.arguments === 'string' ? call.arguments : '{}')
+          return '（我调用了工具 ' + name + '，参数 ' + args + '）'
+        }).join('')
+        out.push({ role: 'assistant', content: said === '' ? notes : said + '\n' + notes })
+        continue
+      }
+      out.push(message)
+    }
+    out.push({ role: 'system', content: '上面「工具 X 返回：…」是工具的真实返回结果。请直接依据这些结果回答用户，不要重复调用同一个工具。' })
+    return { ...body, messages: out }
   }
 
   /**
@@ -1001,7 +1110,8 @@ export function createGateway(options) {
    * streams from upstream. So this folds an SSE body into one completion instead of assuming
    * JSON, which is what made the first non-streaming /v1/responses attempt answer 500.
    */
-  function chatOnce(body, clientRes) {
+  function chatOnce(rawBody, clientRes) {
+    const body = flattenToolHistory(rawBody)
     return new Promise((resolve, reject) => {
       /* Same contract as proxy(): if the caller hangs up, stop the upstream generation. */
       let request = null
@@ -1077,6 +1187,7 @@ export function createGateway(options) {
             try { return finish(true, JSON.parse(text)) } catch (e) { return finish(false, e) }
           }
           const message = { role: 'assistant', content: '' }
+          const tracker = createToolCallTracker()
           let usage
           let reasoning = ''
           for (const rawLine of trimmed.split('\n')) {
@@ -1092,21 +1203,20 @@ export function createGateway(options) {
             if (typeof delta.content === 'string') message.content += delta.content
             if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content
             if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
-              message.tool_calls ??= []
-              for (const call of delta.tool_calls) {
-                const index = call.index ?? 0
-                message.tool_calls[index] ??= { id: call.id ?? '', type: 'function', function: { name: '', arguments: '' } }
-                if (call.id) message.tool_calls[index].id = call.id
-                if (call.function?.name) message.tool_calls[index].function.name = mergeFragment(message.tool_calls[index].function.name, call.function.name)
-                if (call.function?.arguments) message.tool_calls[index].function.arguments = mergeFragment(message.tool_calls[index].function.arguments, call.function.arguments)
-              }
+              for (const call of delta.tool_calls) tracker.absorb(call)
             }
           }
           if (message.content === '') delete message.content
-          /* Upstream relays emit tool_calls: [] on every frame; never leak an empty array. */
-          if (Array.isArray(message.tool_calls)) {
-            message.tool_calls = message.tool_calls.filter((call) => call !== undefined && (call.function?.name !== '' || call.function?.arguments !== ''))
-            if (message.tool_calls.length === 0) delete message.tool_calls
+          /* Upstream relays emit tool_calls: [] on every frame; never leak an empty array.
+             The tracker also keeps parallel calls apart when the relay stamps every one of them
+             with index:0 (see tool-calls.mjs) — without it two calls arrive glued into one. */
+          const calls = tracker.slots.filter((slot) => slot.name !== '' || slot.arguments !== '')
+          if (calls.length > 0) {
+            message.tool_calls = calls.map((slot) => ({
+              id: slot.id === '' ? 'call_' + randomUUID().replace(/-/g, '').slice(0, 24) : slot.id,
+              type: 'function',
+              function: { name: slot.name, arguments: slot.arguments },
+            }))
           }
           /* Reasoning-only channels keep the whole answer in reasoning_content. */
           if (reasoning !== '') message.reasoning_content = reasoning
@@ -1124,7 +1234,8 @@ export function createGateway(options) {
     })
   }
   /** Open a streaming chat/completions call and hand back parsed SSE deltas. */
-  function chatStream(body, onEvent, onDone, onError, clientRes) {
+  function chatStream(rawBody, onEvent, onDone, onError, clientRes) {
+    const body = flattenToolHistory(rawBody)
     const trace = clientRes === undefined ? null : traceOf(clientRes)
     const streamStarted = Date.now()
     const streamModel = typeof body?.model === 'string' ? body.model : ''
@@ -1384,7 +1495,7 @@ export function createGateway(options) {
     let text = ''
     let reasoning = ''
     let messageItem = null
-    const calls = new Map()
+    const calls = createToolCallTracker()
     const collected = []
 
     const openMessage = () => {
@@ -1402,17 +1513,13 @@ export function createGateway(options) {
       send('response.output_item.done', { output_index: target.outputIndex, item })
       collected.push({ index: target.outputIndex, item })
     }
-    const openCall = (index) => {
-      const known = calls.get(index)
-      if (known !== undefined) return known
-      const created = { id: 'fc_' + randomUUID().replace(/-/g, '').slice(0, 24), callId: '', name: '', arguments: '', outputIndex: outputIndex++, started: false }
-      calls.set(index, created)
-      return created
-    }
-    const startCall = (call) => {
-      if (call.started) return
-      call.started = true
-      send('response.output_item.added', { output_index: call.outputIndex, item: { id: call.id, type: 'function_call', status: 'in_progress', call_id: call.callId, name: call.name, arguments: '' } })
+    /* 槽位由 tool-calls.mjs 认定：中转站可能给每个并行调用都盖 index:0，只有 id 分得开。 */
+    const openItem = (slot) => {
+      if (slot.outputIndex === undefined) slot.outputIndex = outputIndex++
+      if (slot.itemId === undefined) slot.itemId = 'fc_' + randomUUID().replace(/-/g, '').slice(0, 24)
+      if (slot.started === true) return
+      slot.started = true
+      send('response.output_item.added', { output_index: slot.outputIndex, item: { id: slot.itemId, type: 'function_call', status: 'in_progress', call_id: slot.id, name: slot.name, arguments: '' } })
     }
 
     await new Promise((resolve) => {
@@ -1429,24 +1536,17 @@ export function createGateway(options) {
         }
         if (Array.isArray(delta.tool_calls)) {
           for (const incoming of delta.tool_calls) {
-            const call = openCall(incoming?.index ?? 0)
-            if (typeof incoming?.id === 'string' && incoming.id !== '') call.callId = incoming.id
-            if (typeof incoming?.function?.name === 'string' && incoming.function.name !== '') call.name = mergeFragment(call.name, incoming.function.name)
-            startCall(call)
-            const chunk = incoming?.function?.arguments
-            if (typeof chunk === 'string' && chunk !== '') {
-              const merged = mergeFragment(call.arguments, chunk)
-              const fresh = merged.slice(call.arguments.length)
-              call.arguments = merged
-              if (fresh !== '') send('response.function_call_arguments.delta', { item_id: call.id, output_index: call.outputIndex, delta: fresh })
-            }
+            const { slot, fresh } = calls.absorb(incoming)
+            if (slot.started !== true && slot.name === '' && fresh === '') continue
+            openItem(slot)
+            if (fresh !== '') send('response.function_call_arguments.delta', { item_id: slot.itemId, output_index: slot.outputIndex, delta: fresh })
           }
         }
       }, () => {
         // A response must always carry at least one output item, even when the model spent its
         // whole budget on reasoning and never produced text or a tool call.
         if (messageItem !== null) closeMessage()
-        else if (calls.size === 0) {
+        else if (calls.slots.length === 0) {
           /* Same fallback as the block above: a reasoning-only answer is still an answer. */
           if (reasoning !== '') {
             const target = openMessage()
@@ -1455,13 +1555,15 @@ export function createGateway(options) {
           }
           closeMessage()
         }
-        for (const call of calls.values()) {
-          send('response.function_call_arguments.done', { item_id: call.id, output_index: call.outputIndex, arguments: call.arguments })
-          const item = { id: call.id, type: 'function_call', status: 'completed',
-            call_id: call.callId === '' ? 'call_' + randomUUID().replace(/-/g, '').slice(0, 24) : call.callId,
-            name: call.name, arguments: call.arguments }
-          send('response.output_item.done', { output_index: call.outputIndex, item })
-          collected.push({ index: call.outputIndex, item })
+        for (const slot of calls.slots) {
+          /* 一帧名字都没带过的槽位不是调用：不发半边 item。 */
+          if (slot.started !== true) continue
+          send('response.function_call_arguments.done', { item_id: slot.itemId, output_index: slot.outputIndex, arguments: slot.arguments })
+          const item = { id: slot.itemId, type: 'function_call', status: 'completed',
+            call_id: slot.id === '' ? 'call_' + randomUUID().replace(/-/g, '').slice(0, 24) : slot.id,
+            name: slot.name, arguments: slot.arguments }
+          send('response.output_item.done', { output_index: slot.outputIndex, item })
+          collected.push({ index: slot.outputIndex, item })
         }
         const output = collected.sort((left, right) => left.index - right.index).map((entry) => entry.item)
         const completed = { ...shell, status: 'completed', output, output_text: text, usage: usageToResponses(usage) }
@@ -1591,6 +1693,7 @@ export function createGateway(options) {
         hidden: meta?.hidden === true,
         supportsTools: meta?.supportsTools ?? null,
         reasoningOnly: meta?.reasoningOnly === true,
+        toolHistory: toolHistoryBlind(channel) ? 'flattened' : 'native',
         lastOkAt: meta?.lastOkAt ?? 0,
       } }
     })
@@ -1835,7 +1938,7 @@ export function createGateway(options) {
           return openaiError(res, chatBusy.status, chatBusy.message, chatBusy.type)
         }
         /* xdpoolDualTools: rewrite tools[] so every channel adapter can read the function name. */
-        const withTools = dualTools(body)
+        const withTools = dualTools(flattenToolHistory(body))
         /* The pool relay streams unless it is told otherwise, so a request that simply leaves
            "stream" out — which OpenAI defines as false — would come back as text/event-stream
            and break every plain JSON client. Say it explicitly. */
