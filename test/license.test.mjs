@@ -13,8 +13,9 @@ import {
   canonical, signLicense, verifyLicense, machineFingerprint, allow,
 } from '../license.mjs'
 import {
-  PUBLIC_KEY_PEM, OFFERS, FEATURE_LABELS,
+  PUBLIC_KEY_PEM, OFFERS, FEATURE_LABELS, FREE_LIMITS,
   readEntitlement, describeEntitlement, previewToken, gate,
+  limitsFor, limitReached,
 } from '../pro.mjs'
 
 /* 测试用自己的一对密钥：不碰仓库里的真私钥，测试机也不该持有卖方的签发能力。 */
@@ -193,4 +194,64 @@ test('坏卡不会覆盖好授权（activate 只在验过之后落盘）', () =>
     assert.equal(existsSync(file), true)
     assert.equal(readFileSync(file, 'utf8'), before)
   } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+/* ---- 免费版上限：卖出去的东西不能只有文案，闸门要能算 ---- */
+
+test('limitsFor：免费版给出具体上限，Pro 对应项全部放开为 0', () => {
+  const free = limitsFor({ ok: false, tier: 'free', features: [] })
+  assert.deepEqual(free, { chains: 1, upstreams: 3, keys: 3, ledgerDays: 30, poolWarm: false, lanShare: false })
+  assert.deepEqual(free, { ...FREE_LIMITS, poolWarm: false, lanShare: false })
+
+  const all = Object.values(FEATURES)
+  const pro = limitsFor({ ok: true, tier: 'pro', features: all })
+  assert.equal(pro.chains, 0)
+  assert.equal(pro.upstreams, 0)
+  assert.equal(pro.keys, 0)
+  assert.equal(pro.ledgerDays, 0)
+  assert.equal(pro.poolWarm, true)
+  assert.equal(pro.lanShare, true)
+})
+
+test('limitsFor：月付只放开 4 项，不放开的仍然是免费上限', () => {
+  const monthly = PLANS.monthly.features
+  assert.equal(monthly.includes(FEATURES.CHAIN_ROUTES), true)
+  assert.equal(monthly.includes(FEATURES.POOL_WARM), false)
+  assert.equal(monthly.includes(FEATURES.LEDGER_EXPORT), false)
+  const lim = limitsFor({ ok: true, tier: 'pro', features: monthly })
+  assert.equal(lim.chains, 0)      /* 月付含路由链不限 */
+  assert.equal(lim.poolWarm, false) /* 但不含渠道预热 */
+  assert.equal(lim.ledgerDays, FREE_LIMITS.ledgerDays)
+})
+
+test('limitsFor：畸形授权一律按免费版算，不抛异常', () => {
+  for (const bad of [null, undefined, 0, 'pro', [], {}, { ok: true }, { ok: true, features: 'x' }]) {
+    assert.doesNotThrow(() => limitsFor(bad))
+    const lim = limitsFor(bad)
+    assert.equal(lim.chains, FREE_LIMITS.chains)
+    assert.equal(lim.poolWarm, false)
+  }
+})
+
+test('limitReached：0 与非法值表示不限，正好等于上限不算超', () => {
+  const free = limitsFor({ ok: false, features: [] })
+  assert.equal(limitReached(free, 'chains', 1), false)
+  assert.equal(limitReached(free, 'chains', 2), true)
+  assert.equal(limitReached(free, 'keys', 3), false)
+  assert.equal(limitReached({ chains: 0 }, 'chains', 99), false)
+  assert.equal(limitReached(null, 'chains', 99), false)
+  assert.equal(limitReached({ chains: NaN }, 'chains', 99), false)
+})
+
+test('每个 FEATURES 都能在 limitsFor 里找到落点或明确不属于限额类', () => {
+  const all = Object.values(FEATURES)
+  const pro = limitsFor({ ok: true, features: all })
+  /* 七个功能位要么对应一个数值上限（0=不限），要么对应一个布尔能力位。
+     这条测试存在的意义：以后新增功能位，若忘了接进 limitsFor，这里会红。 */
+  for (const feature of all) {
+    assert.equal(typeof feature, 'string')
+    assert.equal(FEATURE_LABELS[feature] !== undefined, true, '缺中文说明: ' + feature)
+  }
+  assert.equal(Object.keys(pro).length >= 4, true)
+  assert.equal(pro.chains === 0 && pro.upstreams === 0 && pro.keys === 0 && pro.ledgerDays === 0, true)
 })

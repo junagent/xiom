@@ -33,6 +33,16 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
   const root = String(dir ?? '')
   let ready = false
   try { mkdirSync(root, { recursive: true }); ready = true } catch { ready = false }
+  /* 保留窗口是可变的：免费版 30 天，Pro 可以把它拉长。写成常量的话，「账本保留超过 30 天」
+     就成了一句做不到的承诺 —— prune() 会照旧把老文件删掉，用户付了钱还是只剩 30 天。
+     这里不设上限，但 MAX_KEEP 兜住「传进来一个天文数字」的荒谬输入。 */
+  const MAX_KEEP = 3650
+  let keep = Math.max(1, Math.min(MAX_KEEP, Math.round(Number(keepDays) || 30)))
+  const setKeepDays = (days) => {
+    const next = Math.round(Number(days))
+    keep = Number.isFinite(next) ? Math.max(1, Math.min(MAX_KEEP, next)) : 30
+    return keep
+  }
   const cache = new Map()
   let written = 0
 
@@ -239,9 +249,80 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
     return lines.join('\n') + '\n'
   }
 
+  /* 自动报表：把人要反复点的几个问题一次答完 —— 谁在用、用了多少、哪条路在坏。
+     输出 Markdown，因为它的读者一半是人（粘进周报）一半是脚本（grep 数字）。
+     只读，不写盘；落盘由调用方决定（main.mjs 每天写一份到 reports/）。 */
+  function report(days = 7, now = Date.now()) {
+    const win = Math.max(1, Math.min(MAX_KEEP, Math.round(Number(days) || 7)))
+    const total = totals(win, now)
+    const byModel = breakdown(win, 'model', now)
+    const byChannel = breakdown(win, 'channel', now)
+    const days_ = perDay(win, now)
+    const money = (n) => String(Math.round(Number(n) || 0))
+    const pct = (n) => (n === null || n === undefined ? '—' : String(n) + '%')
+    const out = []
+    out.push('# XIOM 用量报表 · 最近 ' + win + ' 天')
+    out.push('')
+    out.push('- 生成时间：' + new Date(now).toISOString())
+    out.push('- 统计窗口：' + dayKey(now - (win - 1) * 86400000) + ' ~ ' + dayKey(now))
+    out.push('- 账本文件：' + root)
+    out.push('')
+    out.push('## 总览')
+    out.push('')
+    out.push('| 指标 | 数值 |')
+    out.push('| --- | --- |')
+    out.push('| 调用次数 | ' + money(total.calls) + ' |')
+    out.push('| 失败次数 | ' + money(total.failed) + ' |')
+    out.push('| 成功率 | ' + pct(total.okRate) + ' |')
+    out.push('| 输入 tokens | ' + money(total.inputTokens) + ' |')
+    out.push('| 输出 tokens | ' + money(total.outputTokens) + ' |')
+    out.push('| 缓存命中 tokens | ' + money(total.cachedTokens) + ' |')
+    out.push('| 平均首字延迟 | ' + (total.avgTtfbMs === null ? '—' : total.avgTtfbMs + ' ms') + ' |')
+    out.push('| 平均解码速度 | ' + (total.avgTps === null ? '—' : total.avgTps + ' tok/s') + ' |')
+    out.push('| 用到的模型数 | ' + money(total.models) + ' |')
+    out.push('')
+    if (byModel.length > 0) {
+      out.push('## 按模型')
+      out.push('')
+      out.push('| 模型 | 调用 | 失败 | 成功 | 输出 tokens | tok/s | 首字 ms |')
+      out.push('| --- | --- | --- | --- | --- | --- | --- |')
+      for (const row of byModel.slice(0, 15)) {
+        out.push('| ' + row.name + ' | ' + money(row.calls) + ' | ' + money(row.failed) + ' | ' + pct(row.okRate) + ' | ' +
+          money(row.outputTokens) + ' | ' + (row.avgTps === null ? '—' : row.avgTps) + ' | ' + (row.avgTtfbMs === null ? '—' : row.avgTtfbMs) + ' |')
+      }
+      out.push('')
+    }
+    if (byChannel.length > 0) {
+      out.push('## 按渠道')
+      out.push('')
+      out.push('| 渠道 | 调用 | 失败 | 成功 | 主要错误 |')
+      out.push('| --- | --- | --- | --- | --- |')
+      for (const row of byChannel.slice(0, 15)) {
+        out.push('| ' + (row.name === '' ? '(未标渠道)' : row.name) + ' | ' + money(row.calls) + ' | ' + money(row.failed) + ' | ' +
+          pct(row.okRate) + ' | ' + String(row.topError ?? '').replace(/\|/g, '/') + ' |')
+      }
+      out.push('')
+    }
+    if (days_.length > 0) {
+      out.push('## 按天')
+      out.push('')
+      out.push('| 日期 | 调用 | 失败 | 输出 tokens |')
+      out.push('| --- | --- | --- | --- |')
+      for (const d of days_) {
+        out.push('| ' + d.day + ' | ' + money(d.calls) + ' | ' + money(d.failed) + ' | ' + money(d.outputTokens) + ' |')
+      }
+      out.push('')
+    }
+    /* 空窗口也要给出结论，否则读者会以为报表坏了。 */
+    if (total.calls === 0) out.push('> 这个窗口里没有调用记录。')
+    return out.join('\n') + '\n'
+  }
+
   function prune(now = Date.now()) {
     if (!ready) return 0
-    const cutoff = dayKey(now - Math.max(1, keepDays) * 86400000)
+    /* 用可变窗口，不是初始常量：Pro 把 keep 拉长之后，prune 必须照着新窗口删，
+       否则「保留更久」只是面板上的一句话。 */
+    const cutoff = dayKey(now - Math.max(1, keep) * 86400000)
     let removed = 0
     for (const day of daysAvailable()) {
       if (day >= cutoff) continue
@@ -252,13 +333,16 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
 
   return {
     dir: root,
-    keepDays,
+    /* keepDays 是取值器而不是快照：Pro 激活后 setKeepDays(3650) 立刻生效，读的人不需要重取对象。 */
+    get keepDays() { return keep },
+    setKeepDays,
     record,
     perDay,
     breakdown,
     totals,
     recent,
     csv,
+    report,
     prune,
     daysAvailable,
     get written() { return written },
@@ -266,7 +350,7 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       const days = daysAvailable()
       let bytes = 0
       for (const day of days) { try { bytes += readFileSync(fileOf(day)).length } catch { /* ignore */ } }
-      return { dir: root, keepDays, days: days.length, oldest: days[0] ?? '', newest: days[days.length - 1] ?? '', bytes }
+      return { dir: root, keepDays: keep, days: days.length, oldest: days[0] ?? '', newest: days[days.length - 1] ?? '', bytes }
     },
   }
 }

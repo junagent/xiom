@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/junagent/xiom/actions/workflows/ci.yml/badge.svg)](https://github.com/junagent/xiom/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-416D08.svg)](LICENSE) [![Release](https://img.shields.io/github/v/release/junagent/xiom?color=416D08)](https://github.com/junagent/xiom/releases/latest)
 
-**[下载最新版本](https://github.com/junagent/xiom/releases/latest)** · [功能与边界说明](XIOM-功能与边界.md) · [更新记录](CHANGELOG.md)
+**[下载最新版本](https://github.com/junagent/xiom/releases/latest)** · **[官网 / 介绍页](https://junagent.github.io/xiom/)** · [功能与边界说明](XIOM-功能与边界.md) · [购买与激活](购买与激活.md) · [更新记录](CHANGELOG.md)
 
 **把你在各家平台上能用的模型，变成一个本机的 OpenAI / Anthropic 兼容端点。**
 
@@ -65,7 +65,7 @@ curl http://127.0.0.1:8326/v1/chat/completions \
 | 不会白等 | 非流式 120 秒看门狗（死渠道立刻 504）；同一渠道连续硬失败整体熔断 10 分钟 |
 | 并发分槽 | 按渠道限流（默认每渠道 8），一个慢渠道吃不满全局 |
 | 报错说人话 | 上游「超上下文 / 没额度 / 没凭据」翻成可读文案并保留原话；配 `context.json` 可提前拦截、夹 `max_tokens` |
-| 用量账本 | 落盘 30 天，按模型 / 密钥 / 渠道 / 协议归因，含推理与缓存 token、解码 tok/s、导出 CSV |
+| 用量账本 | 落盘 30 天（Pro 保留 10 年），按模型 / 密钥 / 渠道 / 协议归因，含推理与缓存 token、解码 tok/s，可导出 CSV，Pro 还能一键导出 Markdown 报表 |
 | 凭据哨兵 | 按 `expiresAt` 盯每个账号（顶栏红色胶囊 + 「试刷新」核验假成功），过期渠道的模型会从 `/v1/models` 摘掉 |
 | 配置快照 | 三份不可重建的配置（聚合渠道 / 账号索引 / 渠道策略）滚动快照 + 一键回滚，回滚前会自动再存一份 |
 | 思考挡位同步 | 把模型表（含上下文、最大输出、思考挡位）写进 DeepSeek Harness，并在它覆盖回来时自动补回 |
@@ -82,9 +82,9 @@ Pro 解锁的是 7 位「团队 / 规模化」能力，每一条在免费版里�
 | 局域网共享（监听 `0.0.0.0`） | 只能 `127.0.0.1` | 任意网卡，一台机器给全组用 |
 | 上游数量 | 3 个 | 不限 |
 | 网关密钥 | 主密钥 + 3 条附加 | 不限 |
-| 路由链条数与层数 | 有上限 | 不限 |
-| 用量账本 | 30 天 | 不限 + 自动报表 |
-| 渠道预热与自动恢复 | — | ✅ |
+| 路由链条数与层数 | 1 条 | 不限 |
+| 用量账本 | 保留 30 天 | 保留 10 年 + 每天自动存一份 Markdown 报表（`reports/`）+ 可导出报表 |
+| 渠道预热与自动恢复 | — | ✅ 启动即测活，之后每 30 分钟补一次 |
 | 优先支持（私有 issue / 远程协助） | — | ✅ |
 
 | 档位 | 价格 |
@@ -141,7 +141,7 @@ Electron 主进程 (main.mjs)
 npm install --legacy-peer-deps
 npm run build:renderer   # 打包 react 到 renderer/vendor.js
 npm start                # 开发运行
-npm test                 # 114 条测试（约 7 秒，不联网、不碰账号池）
+npm test                 # 125 条测试（约 7 秒，不联网、不碰账号池）
 npm run dist             # 安装版 → release/XIOM Setup <版本>.exe
 npm run dist:portable    # 便携版（免安装，单 exe）
 ```

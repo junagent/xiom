@@ -123,3 +123,40 @@ export const FEATURE_LABELS = {
   [FEATURES.POOL_WARM]: '渠道预热与自动恢复',
   [FEATURES.PRIORITY_SUPPORT]: '优先支持（私有 issue / 远程协助）',
 }
+
+/* --------------------------------------------------------------- 免费版上限
+   这里定义「免费版够用到什么程度」，main.mjs 与渲染层都读同一份，避免三处写岔。
+   0 表示不限 —— 面板拿 0 就知道该画「不限」而不是「0 条」。 */
+export const FREE_LIMITS = Object.freeze({
+  chains: 1,        // 路由链条数（含层数）：一个人自己用一条主链够了
+  upstreams: 3,     // 自己登记的上游数量
+  keys: 3,          // 附加网关密钥条数（主密钥始终有效，不算在内）
+  ledgerDays: 30,   // 账本导出与自动报表的时间窗口（天）
+})
+
+/**
+ * 把授权翻译成一组具体上限。
+ *
+ * 一个函数吃下全部判断，闸门、自检、渲染层面板读的是同一个答案：不会有
+ * 「面板说能建第 4 条密钥、后端却 402」这种自相矛盾。
+ * `poolWarm` / `lanShare` 是布尔能力位，不是数量。
+ */
+export function limitsFor(entitlement) {
+  const ok = entitlement !== null && typeof entitlement === 'object' && entitlement.ok === true
+  const has = (feature) => ok && Array.isArray(entitlement.features) && entitlement.features.includes(feature)
+  return {
+    chains: has(FEATURES.CHAIN_ROUTES) ? 0 : FREE_LIMITS.chains,
+    upstreams: has(FEATURES.MULTI_UPSTREAM) ? 0 : FREE_LIMITS.upstreams,
+    keys: has(FEATURES.UNLIMITED_KEYS) ? 0 : FREE_LIMITS.keys,
+    ledgerDays: has(FEATURES.LEDGER_EXPORT) ? 0 : FREE_LIMITS.ledgerDays,
+    poolWarm: has(FEATURES.POOL_WARM),
+    lanShare: has(FEATURES.LAN_SHARE),
+  }
+}
+
+/** 一句话说清「还能不能再来一条」：用于 402 与面板提示。 */
+export function limitReached(limits, kind, wanted) {
+  const cap = Number(limits?.[kind])
+  if (!Number.isFinite(cap) || cap <= 0) return false
+  return Number(wanted) > cap
+}

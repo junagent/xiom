@@ -84,8 +84,42 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   const primeRelay = () => (relayPrime ??= freshRelayDoc().catch((e) => { relayPrime = null; throw e }))
   void primeRelay().catch(() => {})
 
+  /* 路由链条数的闸门放在这里：链是按整张表保存的
+     （POST /plugins/dsh-xdpool/combos/save），插件内部没有「加一条链」的单独动作可拦，
+     所以拦截点是这次保存本身 —— 免费版 1 条，第 2 条起弹授权面板。 */
+  let chainCap = null
+  const chainLimit = async () => {
+    if (chainCap !== null) return chainCap
+    try {
+      const r = await rawFetch('/xiom/license', { headers: uiHeaders() })
+      const doc = await r.json()
+      const cap = Number(doc?.limits?.chains)
+      chainCap = Number.isFinite(cap) ? cap : 1
+    } catch { chainCap = 1 }
+    return chainCap
+  }
+  window.__xiomChainCapChanged = () => { chainCap = null }
+  const chainBlocked = async (init) => {
+    const cap = await chainLimit()
+    if (!Number.isFinite(cap) || cap <= 0) return false
+    let body = {}
+    try { body = JSON.parse(String(init?.body ?? '{}')) } catch { return false }
+    const raw = Array.isArray(body) ? body : body?.combos
+    if (!Array.isArray(raw) || raw.length <= cap) return false
+    try { window.__xiomLicensePanel?.open() } catch {}
+    return true
+  }
+
   window.fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input.url
+    if (/\/plugins\/dsh-xdpool\/combos\/save(\?|$)/.test(url) && (init?.method ?? 'GET').toUpperCase() === 'POST') {
+      if (await chainBlocked(init)) {
+        return new Response(JSON.stringify({
+          error: '免费版保留 1 条路由链。第 2 条起属于 Pro：路由链不限条数与层数（在授权面板里粘贴卡密即可解锁）。',
+          needPro: true, feature: 'chain-routes',
+        }), { status: 402, headers: { 'content-type': 'application/json' } })
+      }
+    }
     const response = await rawFetch(input, init)
     if (/\/plugins\/dsh-xdpool\/update(\?|$)/.test(url) && response.ok) {
       return new Response(JSON.stringify({ current: XIOM_VERSION, newer: false, checkedAt: new Date().toISOString() }),
@@ -631,6 +665,31 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
         .catch((e) => usageShow('导出失败：' + String(e && e.message || e)))
     })
     head.appendChild(csv)
+    /* 报表按钮（Pro）：CSV 是「原始数据自己算」，报表是「已经算好的那份摘要」。
+       免费版点它拿到 402 与购买区 —— 这是它的入口，不是藏起来的功能。 */
+    head.appendChild(snapButton('导出报表', false, () => {
+      const mark = (window.__xiomLicensePanel !== undefined)
+      fetch('/xiom/report?days=' + String(usageDays), { credentials: 'same-origin', headers: uiHeaders() })
+        .then((r) => r.json().then((body) => ({ status: r.status, body })))
+        .then(({ status, body }) => {
+          if (status === 402 || body.needPro === true) {
+            if (mark) { try { window.__xiomLicensePanel.open() } catch {} }
+            usageShow('用量报表属于 Pro：' + String(body.error || ''))
+            return
+          }
+          if (body.ok !== true) { usageShow('生成报表失败：' + String(body.error || ('HTTP ' + status))); return }
+          const url = URL.createObjectURL(new Blob([body.markdown], { type: 'text/markdown;charset=utf-8' }))
+          const link = document.createElement('a')
+          link.href = url
+          link.download = 'xiom-report-' + String(usageDays) + 'd.md'
+          document.body.appendChild(link)
+          link.click()
+          link.remove()
+          setTimeout(() => URL.revokeObjectURL(url), 4000)
+          usageShow('已导出最近 ' + String(usageDays) + ' 天的用量报表（Markdown）。')
+        })
+        .catch((e) => usageShow('生成报表失败：' + String(e && e.message || e)))
+    }))
     const x = snapEl('button', 'cursor:pointer;border:0;background:none;font-size:16px;line-height:1;padding:0 2px;color:' + c.dim, '×')
     x.type = 'button'
     x.setAttribute('aria-label', '关闭用量面板')

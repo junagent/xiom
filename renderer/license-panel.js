@@ -6,8 +6,8 @@
  *   3) 显示 Pro 解锁了哪几位能力，以及免费版仍能做什么（不吓人、不制造缺失感）；
  *   4) 购买入口 —— 四个档位的价格与下单方式。
  *
- * 依赖 app.js 里的 snapEl / snapButton / snapColors / snapWhen 与 uiHeaders()；
- * 它通过 window.__xiomLicensePanel 挂出去，由 app.js 末尾调用挂载。
+ * 自带 el / colors / btn 等小助手，不依赖 app.js 的加载顺序；只读 meta 里的 ui token。
+ * 它通过 window.__xiomLicensePanel 挂出去，顶栏胶囊 #xiom-lic 点开就是它。
  */
 (function () {
   const el = (tag, css, text) => { const n = document.createElement(tag); if (css) n.style.cssText = css; if (text !== undefined) n.textContent = text; return n }
@@ -143,6 +143,44 @@
     }
     box.appendChild(featBox)
 
+    // ---- 额度：把「免费版到哪儿为止」摆成具体的数字 ----
+    /* 数字全部来自后端 licenseBody().limits（0 = 不限），面板不自己推规则 —— 否则后端
+       改上限、面板还写着旧数字，用户会以为自己在看授权状态，其实在看过期文案。 */
+    const limits = d.limits ?? {}
+    const rowsOf = [
+      { key: 'chains', name: '路由链条数', free: '1 条' },
+      { key: 'upstreams', name: '自建上游数', free: '3 个' },
+      { key: 'keys', name: '附加密钥数', free: '3 条' },
+      { key: 'ledgerDays', name: '账本保留窗口', free: '30 天' },
+    ]
+    const limBox = el('div', 'border-top:1px solid ' + c.line + ';padding:9px 0 4px')
+    limBox.appendChild(el('div', 'font:600 12.5px/1.5 system-ui,sans-serif', '额度'))
+    for (const row of rowsOf) {
+      const cap = Number(limits[row.key])
+      const unlimited = !Number.isFinite(cap) || cap <= 0
+      const line = el('div', 'display:flex;gap:8px;align-items:baseline;padding:2px 0')
+      line.appendChild(el('div', 'flex:none;min-width:88px;font:11.5px/1.6 system-ui,sans-serif;color:' + c.dim, row.name))
+      line.appendChild(el('div', 'font:600 11.5px/1.6 system-ui,sans-serif;color:' + (unlimited ? c.accent : c.fg),
+        unlimited ? '不限' : String(cap) + (row.key === 'ledgerDays' ? ' 天' : ' 条')))
+      if (!unlimited) line.appendChild(el('div', 'color:' + c.dim + ';font:10.5px/1.6 system-ui,sans-serif', '免费版 ' + row.free))
+      else if (row.key === 'ledgerDays') line.appendChild(el('div', 'color:' + c.dim + ';font:10.5px/1.6 system-ui,sans-serif', '每天自动存一份报表到 reports/'))
+      limBox.appendChild(line)
+    }
+    /* 预热：能跑才给按钮；不能跑就说清这是 Pro 的活，而不是画个灰按钮让人点不动。 */
+    const warm = d.poolWarm ?? null
+    if (limits.poolWarm === true) {
+      const when = Number(warm?.at) > 0 ? new Date(Number(warm.at)).toLocaleString('zh-CN') : '还没跑过'
+      limBox.appendChild(el('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-top:4px',
+        '渠道预热：' + String(warm?.note ?? '未运行') + '（' + when + '）'))
+      const wrow = el('div', 'display:flex;gap:7px;margin-top:5px')
+      wrow.appendChild(btn('现在预热一次', false, () => warmNow(), busy))
+      limBox.appendChild(wrow)
+    } else {
+      limBox.appendChild(el('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-top:4px',
+        '渠道预热：属于 Pro（启动即测活、每 30 分钟补一次，把过期 / 没余额的渠道提前标死）'))
+    }
+    box.appendChild(limBox)
+
     // ---- 激活 ----
     const act = el('div', 'border-top:1px solid ' + c.line + ';padding:9px 0 4px')
     act.appendChild(el('div', 'font:600 12.5px/1.5 system-ui,sans-serif', '粘贴卡密激活'))
@@ -230,10 +268,33 @@
       if (d.ok === true) {
         note = '已激活：' + String(d.planLabel ?? 'Pro') + (d.expiresAt ? '，有效期至 ' + String(d.expiresAt).slice(0, 10) : '') + '。'
         draft = ''
+        /* app.js 缓了一份「能建几条链」，激活后必须让它重新问一次 —— 否则刚买的人还要重启
+           才能建第 2 条链，那是最伤人的一种「买了没用」。 */
+        try { window.__xiomChainCapChanged?.() } catch {}
       } else note = '激活失败：' + reasonText(d.reason)
       render()
       syncChip()
     }).catch((e) => { busy = false; note = '激活失败：' + String((e && e.message) || e); render() })
+  }
+
+  /* 手动预热：只有拿到 pool-warm 的授权才有这个按钮；后端也会再挡一次（402）。
+     这里不等它跑完就刷新 —— 预热是背景活，界面先显示「正在预热」，结果由下次读取带回来。 */
+  const warmNow = () => {
+    if (busy) return
+    busy = true
+    note = '正在预热渠道…（后台跑，几十秒后回来看结果）'
+    render()
+    fetch('/xiom/warm', { method: 'POST', credentials: 'same-origin', headers: headers() })
+      .then((r) => r.json())
+      .then((d) => {
+        busy = false
+        data = { ...(data ?? {}), poolWarm: d.poolWarm ?? data?.poolWarm ?? null }
+        note = d.needPro === true
+          ? '渠道预热属于 Pro。'
+          : ('预热完成：' + String(d?.poolWarm?.note ?? '已提交'))
+        render()
+      })
+      .catch((e) => { busy = false; note = '预热失败：' + String((e && e.message) || e); render() })
   }
 
   const deactivate = () => {
@@ -245,6 +306,7 @@
       busy = false
       data = d
       note = '已注销，现在是免费版。想恢复就把原来的卡密再粘一次。'
+      try { window.__xiomChainCapChanged?.() } catch {}
       render()
       syncChip()
     }).catch((e) => { busy = false; note = '注销失败：' + String((e && e.message) || e); render() })

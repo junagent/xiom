@@ -1,6 +1,6 @@
 /** XIOM Desktop — Electron main process. */
 import { app, BrowserWindow, shell, dialog, Tray, Menu, nativeImage, clipboard, safeStorage, nativeTheme, session } from 'electron'
-import { readFileSync, existsSync, mkdirSync, writeFileSync, appendFileSync, readdirSync, unlinkSync, watchFile } from 'node:fs'
+import { readFileSync, existsSync, mkdirSync, writeFileSync, appendFileSync, readdirSync, unlinkSync, watchFile, renameSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomBytes, createHash } from 'node:crypto'
@@ -24,6 +24,7 @@ import {
   FEATURES, OFFERS, FEATURE_LABELS, PUBLIC_KEY_PEM,
   readEntitlement, describeEntitlement, activate as activateLicense,
   deactivate as deactivateLicense, previewToken, gate, machineFingerprint,
+  FREE_LIMITS, limitsFor,
 } from './pro.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -234,6 +235,13 @@ let entitlement = { ok: false, reason: 'no-license', tier: 'free', features: [],
 let machineId = ''
 /* 让闸门被人看见：免费版碰到 Pro 功能位时记一笔，面板和自检据此提示「这一项需要 Pro」。 */
 let gateNotes = []
+/* 渠道预热（Pro）的运行时状态：面板要能说「上次预热什么时候、多少个可用」。
+   rearmPoolWarm 要先有占位 —— 授权端点在网关起来之前就注册，那时还没有真的预热函数。 */
+let poolWarmState = { at: 0, ok: 0, failed: 0, total: 0, note: '未运行' }
+let rearmPoolWarm = () => {}
+/* 授权变化后要重新裁剪路由链：刚激活 Pro 的用户不该发现自己的链被上一轮免费版截断过；
+   刚注销 Pro 的用户也不该继续超限跑下去。同样先占位，网关起来后赋真实函数。 */
+let rearmChainLimit = () => {}
 
 const stateFile = () => join(app.getPath('userData'), 'window-state.json')
 function readWindowState() {
@@ -445,7 +453,9 @@ async function boot() {
   accounts = createAccounts({ stateFile: join(dshHome, 'channel-pack', 'state.json'), log: (line) => console.log('[xiom] ' + line) })
   accounts.watch({ everyMs: 10 * 60 * 1000 })
   try { for (const line of accounts.lines()) console.log('[xiom] credential: ' + line) } catch (e) { console.warn('[xiom] accounts check failed', e?.message) }
-  try { usage.prune() } catch (e) { console.warn('[xiom] usage prune failed', e?.message) }
+  /* 启动时的那次 prune 不在这里做 —— 授权还没读（在下面第 816 行附近），此刻窗口还是 30 天，
+     跑一次就会把 Pro 用户 30 天以前的账本删掉，之后再放开窗口也找不回来。定时器没问题：
+     六小时后窗口早已按授权设好。 */
   ledgerTimer = setInterval(() => { try { usage.prune() } catch {} }, 6 * 60 * 60 * 1000)
   if (typeof ledgerTimer.unref === 'function') ledgerTimer.unref()
   const snapshotPayload = () => ({ dir: snapshots.dir, keep: snapshots.keep, files: snapshots.status(), snapshots: snapshots.list().slice(0, 240) })
@@ -538,7 +548,12 @@ async function boot() {
     machineId,
     offers: OFFERS,
     featureLabels: FEATURE_LABELS,
+    /* 具体上限也在这一份里：界面据此画「3 条 / 不限」，不用自己再推一遍规则。
+       0 = 不限。chains 是路由链条数，ledgerDays 是账本窗口。 */
+    limits: limitsFor(entitlement),
+    freeLimits: FREE_LIMITS,
     gateNotes: gateNotes.slice(-8),
+    poolWarm: poolWarmState,
   })
   ws.register({ kind: 'exact', path: '/xiom/license', handler: async (req, res) => {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
@@ -556,6 +571,19 @@ async function boot() {
           entitlement = readEntitlement({ dataDir, fingerprint: machineId })
           gateNotes = []
           console.log('[xiom] license activated: ' + (answer.planLabel ?? ''))
+          /* 刚买的人不该还带着免费版的限制：先放开链的上限（备份文件留着，不自动还原 ——
+             用户是自己删的还是被裁的，我们不知道，不替他做决定），再补一次预热。
+             两件事都是尽力而为，失败只记日志，不撤掉刚激活的授权。 */
+          try { rearmChainLimit('activate') } catch (e) { console.warn('[xiom] chain rearm failed: ' + String(e?.message ?? e)) }
+          try { if (gate(entitlement, FEATURES.POOL_WARM)) void rearmPoolWarm('activate') } catch {}
+          /* 账本也别再按免费版的 30 天删了：刚买的人最想看的正是「上个月到底用了多少」。 */
+          try {
+            if (usage !== null) {
+              const keep = limitsFor(entitlement).ledgerDays
+              usage.setKeepDays(keep > 0 ? keep : 3650)
+              console.log('[xiom] ledger keep: ' + usage.keepDays + ' days')
+            }
+          } catch (e) { console.warn('[xiom] ledger keep not applied: ' + String(e?.message ?? e)) }
         }
         return json(res, 200, { ...answer, ...licenseBody() })
       }
@@ -564,6 +592,12 @@ async function boot() {
         entitlement = { ok: false, reason: 'no-license', tier: 'free', features: [], payload: null }
         gateNotes = []
         console.log('[xiom] license removed')
+        /* 退回免费版就把链收回 1 条（同样先备份）。这是「注销」而不是「到期」：到期那条路径
+           在启动读取时就已经按免费版算，不需要在这里额外处理。 */
+        try { rearmChainLimit('deactivate') } catch (e) { console.warn('[xiom] chain rearm failed: ' + String(e?.message ?? e)) }
+        /* 退回免费版就把账本窗口收回 30 天。不立刻删老文件 —— prune 下次跑时才动手， */
+        /* 用户若在这期间把卡密粘回来，历史还在。 */
+        try { if (usage !== null) usage.setKeepDays(FREE_LIMITS.ledgerDays) } catch {}
         return json(res, 200, { ok: true, ...licenseBody() })
       }
       if (action === 'verify') {
@@ -722,11 +756,19 @@ async function boot() {
     /* Pro 授权不算「故障」：免费版就是完整可用的软件，这一行只是把当前档位说清楚，
        ok 恒为 true，永远不出红色。付费用户在这里看到到期天数，免费用户看到能升什么。 */
     const ent = describeEntitlement(entitlement, { fingerprint: machineId })
+    /* 档位之外再说两句「现在实际是什么状态」：链有几条、预热跑了没有。
+       这两句都从真实运行时取值，不是从授权表推的 —— 自检的价值就在于它敢说现状。 */
+    const chainNow = (() => { try { return chainLimits() } catch { return null } })()
+    const chainText = chainNow === null ? ''
+      : ('；路由链 ' + String(chainNow.count) + ' 条' + (chainNow.limit > 0 ? '（免费版上限 ' + String(chainNow.limit) + ' 条）' : '（不限）'))
+    const warmText = gate(entitlement, FEATURES.POOL_WARM)
+      ? ('；预热：' + (poolWarmState.note || '未运行'))
+      : ''
     push({ id: 'license', title: 'Pro 授权', ok: true,
       detail: entitlement.ok
         ? (ent.planLabel + (ent.expiresAt ? '，' + (ent.daysLeft > 0 ? ('还有 ' + ent.daysLeft + ' 天') : '已到期') : '') +
-           '（' + String(ent.features.length) + ' 项 Pro 能力已解锁' + (ent.machineLocked ? '，绑本机' : '') + '）')
-        : ('免费版 —— 现有功能全部可用；局域网共享、上游/密钥不限、路由链不限、账本导出等 ' + String(Object.keys(FEATURE_LABELS).length) + ' 项属于 Pro'),
+           '（' + String(ent.features.length) + ' 项 Pro 能力已解锁' + (ent.machineLocked ? '，绑本机' : '') + '）' + chainText + warmText)
+        : ('免费版 —— 现有功能全部可用；局域网共享、上游/密钥不限、路由链不限、账本导出等 ' + String(Object.keys(FEATURE_LABELS).length) + ' 项属于 Pro' + chainText),
       fix: null })
     const failed = checks.filter((c) => c.ok !== true && c.skipped !== true)
     return json(res, 200, { ok: failed.length === 0, at: Date.now(), checks,
@@ -775,6 +817,18 @@ async function boot() {
   machineId = machineFingerprint()
   entitlement = readEntitlement({ dataDir, fingerprint: machineId })
   console.log('[xiom] license: ' + (entitlement.ok ? ('pro (' + (entitlement.payload?.plan ?? '') + ')') : ('free — ' + entitlement.reason)))
+  /* 账本保留窗口跟着授权走：Pro 是「保留更久」，免费版 30 天。
+     这一步必须在 usage 已经建好之后、prune 第一次跑之前 —— 否则 Pro 用户启动那一刻
+     老账本就被免费版的 30 天规则删掉了，之后再放开窗口也挽不回来。 */
+  try {
+    if (usage !== null) {
+      const keep = limitsFor(entitlement).ledgerDays
+      usage.setKeepDays(keep > 0 ? keep : 3650)
+      console.log('[xiom] ledger keep: ' + usage.keepDays + ' days' + (keep > 0 ? ' (free tier)' : ' (pro)'))
+    }
+  } catch (e) { console.warn('[xiom] ledger keep not applied: ' + String(e?.message ?? e)) }
+  /* 窗口定好之后再剪一次，这才是启动时该跑的那一次 prune。 */
+  try { usage.prune() } catch (e) { console.warn('[xiom] usage prune failed', e?.message) }
   gateway = createGateway({
     upstreamBase: 'http://127.0.0.1:' + (relay?.port ?? RELAY_PORT) + '/v1',
     upstreamKey: () => (relay && relay.key) || '',
@@ -851,6 +905,119 @@ async function boot() {
   }
   /* No key characters in here: this line goes to a log file, and log files end up in support bundles. */
   console.log('[xiom] gateway ' + gateway.endpoint() + ' key configured' + (relay ? '' : ' (no upstream relay)'))
+
+  /* ---- ⑥ 路由链与渠道预热（Pro） --------------------------------------------------------------
+     这两项原先只活在价格表里，产品中没有对应的闸门 —— 等于卖了个空位。现在补实：
+     · 路由链：免费版留 1 条，第 2 条起需要 Pro。判据与面板共用 pro.mjs 的 limitsFor()。
+     · 渠道预热：Pro 在网关起来后主动给渠道发一次最小请求，把「登录过期 / 没余额 / 服务挂了」
+       的渠道在用户第一次调用之前就标死；免费版不跑（这是它省掉的那部分工作）。
+     预热只做「测量」，失败照旧由网关的熔断机制记账，这里不额外改模型健康状态。 */
+  const aggregateHome = () => process.env.DSH_HOME ?? join(app.getPath('home'), '.dsh')
+  /* 插件的聚合文档解析到 $DSH_HOME/.xdpool/aggregate.json，而 backend.mjs 读的是 ~/.xdpool ——
+     两个都看，取条数多的那个：哪边是活的就以哪边为准，不让「装过两个版本」变成 0 条链。 */
+  const chainFiles = () => [
+    join(aggregateHome(), '.xdpool', 'aggregate.json'),
+    join(app.getPath('home'), '.xdpool', 'aggregate.json'),
+  ]
+  const readChainCount = () => {
+    let best = 0
+    for (const file of chainFiles()) {
+      try {
+        const doc = JSON.parse(readFileSync(file, 'utf8'))
+        const list = Array.isArray(doc?.combos) ? doc.combos : []
+        if (list.length > best) best = list.length
+      } catch { /* 文件不在、被占用、内容坏了 —— 都当 0 条，绝不抛到启动路径上 */ }
+    }
+    return best
+  }
+  const chainLimits = () => {
+    const limits = limitsFor(entitlement)
+    return { count: readChainCount(), limit: limits.chains }
+  }
+  /* 真正把上限落地：渲染层的拦截只能管住面板，管不住 curl。链是整张表写进
+     aggregate.json 的，所以唯一的硬闸门就在这份文件上 —— 免费版超出部分不删掉，
+     而是先整份备份成 .over-limit.bak（Pro 到期或用户想找回都不至于丢），再只保留前 N 条。
+     只限制，不阻止启动；文件坏了、被占用、没有这个文件，一律安静跳过。 */
+  const enforceChainLimit = (why = 'boot') => {
+    const { limit } = chainLimits()
+    if (!Number.isFinite(limit) || limit <= 0) return null
+    for (const file of chainFiles()) {
+      let doc = null
+      try { doc = JSON.parse(readFileSync(file, 'utf8')) } catch { continue }
+      if (doc === null || typeof doc !== 'object') continue
+      const list = Array.isArray(doc.combos) ? doc.combos : []
+      if (list.length <= limit) continue
+      try {
+        writeFileSync(file + '.over-limit.bak', JSON.stringify(doc, null, 2))
+        doc.combos = list.slice(0, limit)
+        const tmp = file + '.tmp'
+        writeFileSync(tmp, JSON.stringify(doc, null, 2))
+        renameSync(tmp, file)
+        console.log('[xiom] chain limit: kept ' + limit + ' of ' + list.length + ' chains in ' + file +
+          ' (free tier; original saved as .over-limit.bak, reason=' + why + ')')
+      } catch (e) {
+        console.warn('[xiom] chain limit could not trim ' + file + ': ' + String(e?.message ?? e))
+      }
+    }
+    return chainLimits()
+  }
+  rearmChainLimit = enforceChainLimit
+  /* 启动时就裁一次：免费版若上一轮（Pro 试用期）留下了多条链，这里把它收回到 1 条。
+     先备份再裁 —— 用户升级回来能整份找回，而不是发现自己被静默删了东西。 */
+  try {
+    const trimmed = enforceChainLimit('boot')
+    if (trimmed && trimmed.count > 0 && trimmed.limit > 0) {
+      console.log('[xiom] chains: ' + trimmed.count + '/' + (trimmed.limit === 0 ? '不限' : trimmed.limit))
+    }
+  } catch (e) { console.warn('[xiom] chain limit at boot skipped: ' + String(e?.message ?? e)) }
+  /* 预热本体：一次跑一小批，跑完记在 poolWarmState 里给面板看。失败不抛、不拦启动。 */
+  const runPoolWarm = async (why = 'boot') => {
+    if (!gate(entitlement, FEATURES.POOL_WARM)) {
+      poolWarmState = { at: Date.now(), ok: 0, failed: 0, total: 0, note: '免费版不预热（属于 Pro）' }
+      return poolWarmState
+    }
+    if (poolWarmState.running === true) return poolWarmState
+    poolWarmState = { ...poolWarmState, running: true, why }
+    try {
+      let ids = []
+      try { ids = await gateway.listModels() } catch { ids = [] }
+      ids = [...new Set((ids ?? []).filter((m) => typeof m === 'string' && m.trim() !== ''))].slice(0, 24)
+      if (ids.length === 0) {
+        poolWarmState = { at: Date.now(), ok: 0, failed: 0, total: 0, note: '没有可预热的模型', running: false, why }
+        return poolWarmState
+      }
+      /* 六路并发，8 秒超时：注水是背景工作，不许和用户请求抢带宽，也不许拖住启动。 */
+      const part = await gateway.probe({ models: ids, concurrency: 6, timeoutMs: 8000 })
+      const ok = Number(part?.ok ?? 0)
+      const failed = Number(part?.failed ?? 0)
+      poolWarmState = {
+        at: Date.now(), ok, failed, total: ids.length, running: false, why,
+        note: '预热 ' + ids.length + ' 个渠道：可用 ' + ok + '，不可用 ' + failed,
+      }
+      console.log('[xiom] pool warm: ' + poolWarmState.note)
+    } catch (e) {
+      poolWarmState = { at: Date.now(), ok: 0, failed: 0, total: 0, running: false, note: '预热中断：' + String(e?.message ?? e), why }
+      console.warn('[xiom] pool warm failed: ' + String(e?.message ?? e))
+    }
+    return poolWarmState
+  }
+  rearmPoolWarm = runPoolWarm
+  /* 启动即预热（Pro），之后每 30 分钟补一次：渠道过期是渐进的，等用户撞上就太晚了。 */
+  if (gate(entitlement, FEATURES.POOL_WARM)) {
+    const warmTimer = setTimeout(() => { void runPoolWarm('boot') }, 4000)
+    if (typeof warmTimer.unref === 'function') warmTimer.unref()
+    const warmTick = setInterval(() => { void runPoolWarm('tick') }, 30 * 60 * 1000)
+    if (typeof warmTick.unref === 'function') warmTick.unref()
+  }
+  /* 手动预热：面板上的「现在预热一次」。免费版点它会拿到 402 与购买区，而不是静默无反应。 */
+  ws.register({ kind: 'exact', path: '/xiom/warm', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method === 'GET') return json(res, 200, { ok: true, poolWarm: poolWarmState, tier: entitlement.ok ? 'pro' : 'free' })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    if (!proGate(FEATURES.POOL_WARM, '渠道预热')) return proNeeded(res, FEATURES.POOL_WARM, '预热渠道')
+    const answer = await runPoolWarm('manual')
+    return json(res, 200, { ok: true, poolWarm: answer })
+  }})
 
   /* ---- 诊断包 -----------------------------------------------------------------------------
      Support without this costs a week of "please send me your logs". Every input already sits on
@@ -1242,6 +1409,48 @@ async function boot() {
       res.setHeader('content-disposition', 'attachment; filename="xiom-usage-' + new Date().toISOString().slice(0, 10) + '.csv"')
       res.end(body)
     } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+  /* 报表落盘：reports/ 下一天一份，重复生成就覆盖当天的（而不是越攒越多）。
+     目录建不出来 / 盘满 / 权限不对都不抛给调用方 —— 报表是附加价值，不该弄坏主流程。 */
+  const writeReportFile = (days = 7) => {
+    const dir = join(dataDir, 'reports')
+    mkdirSync(dir, { recursive: true })
+    const at = new Date()
+    const two = (n) => String(n).padStart(2, '0')
+    const stamp = '' + at.getFullYear() + two(at.getMonth() + 1) + two(at.getDate())
+    const file = join(dir, 'xiom-report-' + stamp + '.md')
+    writeFileSync(file, usage.report(days), 'utf8')
+    /* 顺手清掉 90 天以前的报表：这是给人看的摘要，不是审计账本，不必永久留着。 */
+    try {
+      const cutoff = Date.now() - 90 * 86400000
+      for (const name of readdirSync(dir)) {
+        const m = /^xiom-report-(\d{4}-\d{2}-\d{2})\.md$/.exec(name)
+        if (m === null) continue
+        if (new Date(m[1] + 'T00:00:00').getTime() < cutoff) { try { unlinkSync(join(dir, name)) } catch {} }
+      }
+    } catch {}
+    return { file, at: at.toISOString() }
+  }
+  /* 用量报表（Pro）：一份 Markdown 周报式的总结，回答「谁在用、用了多少、哪条路在坏」。
+     免费版没有这一项 —— 它保留的是账本本身（30 天可导出），报表是替人做汇总的那部分活。 */
+  ws.register({ kind: 'exact', path: '/xiom/report', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    if (req.method === 'GET') {
+      const days = daysParam(url.searchParams.get('days'), 7)
+      if (!proGate(FEATURES.LEDGER_EXPORT, '生成用量报表')) return proNeeded(res, FEATURES.LEDGER_EXPORT, '用量报表')
+      try {
+        return json(res, 200, { ok: true, days, keepDays: usage.keepDays, markdown: usage.report(days) })
+      } catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
+    }
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    /* POST = 现在生成一份存到磁盘（面板上的「导出报表」按钮）。免费的 CSV 是即时生成的，
+       报表落盘是为了让「每天一份」这条承诺有实物可指。 */
+    if (!proGate(FEATURES.LEDGER_EXPORT, '保存用量报表')) return proNeeded(res, FEATURES.LEDGER_EXPORT, '用量报表')
+    try {
+      const written = writeReportFile(daysParam(url.searchParams.get('days'), 7))
+      return json(res, 200, { ok: true, file: written.file, at: written.at })
+    } catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
   }})
 
   // ---- ⑤ 凭据健康：谁快过期了，以及刷新到底有没有续命 ------------------------------------
