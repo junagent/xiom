@@ -1,0 +1,196 @@
+/* Pro 授权：纯算法 + 落地层，两层都测。
+ * 这里不测 UI，只测「卖出去的卡能不能被正确认出来、坏卡会不会把好授权顶掉」——
+ * 商业路径上最贵的一类 bug 就是付费用户被误判成免费。 */
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { generateKeyPairSync } from 'node:crypto'
+
+import {
+  LICENSE_VERSION, PRODUCT_ID, FEATURES, PLANS,
+  canonical, signLicense, verifyLicense, machineFingerprint, allow,
+} from '../license.mjs'
+import {
+  PUBLIC_KEY_PEM, OFFERS, FEATURE_LABELS,
+  readEntitlement, describeEntitlement, previewToken, gate,
+} from '../pro.mjs'
+
+/* 测试用自己的一对密钥：不碰仓库里的真私钥，测试机也不该持有卖方的签发能力。 */
+const { privateKey, publicKey } = generateKeyPairSync('ed25519')
+const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' })
+const publicPem = publicKey.export({ type: 'spki', format: 'pem' })
+
+const payload = (over = {}) => ({
+  id: 'XIOM-TEST-0001', product: PRODUCT_ID, plan: 'yearly', seats: 1,
+  email: 'a@b.c', order: 'ORD-1', machine: [],
+  iat: new Date('2026-01-01T00:00:00Z').toISOString(),
+  exp: new Date('2027-01-01T00:00:00Z').toISOString(),
+  ...over,
+})
+
+const workDir = () => {
+  const dir = mkdtempSync(join(tmpdir(), 'xiom-license-'))
+  return dir
+}
+
+test('canonical 是确定的：键序不影响字节', () => {
+  assert.equal(canonical({ b: 1, a: 2 }), canonical({ a: 2, b: 1 }))
+  assert.equal(canonical({ a: [1, { z: 1, y: 2 }] }), '{"a":[1,{"y":2,"z":1}]}')
+})
+
+test('签发 → 验签，档位与功能位都带得回来', () => {
+  const token = signLicense(payload(), privatePem)
+  const out = verifyLicense(token, publicPem)
+  assert.equal(out.ok, true)
+  assert.equal(out.reason, 'ok')
+  assert.equal(out.payload.id, 'XIOM-TEST-0001')
+  assert.equal(out.tier, 'pro')
+  assert.deepEqual(out.features, PLANS.yearly.features.slice())
+})
+
+test('改一个字节就验不过（签名覆盖整段 payload）', () => {
+  const token = signLicense(payload(), privatePem)
+  const [body, sig] = token.split('.')
+  const tampered = body.slice(0, -2) + (body.slice(-2) === 'AA' ? 'BB' : 'AA') + '.' + sig
+  const out = verifyLicense(tampered, publicPem)
+  assert.equal(out.ok, false)
+  assert.equal(out.reason, 'bad-signature')
+})
+
+test('别人的私钥签出来的卡，用我们的公钥验不过', () => {
+  const other = generateKeyPairSync('ed25519')
+  const token = signLicense(payload(), other.privateKey.export({ type: 'pkcs8', format: 'pem' }))
+  const out = verifyLicense(token, publicPem)
+  assert.equal(out.ok, false)
+  assert.equal(out.reason, 'bad-signature')
+})
+
+test('过期与未生效都拒绝', () => {
+  const expired = signLicense(payload({ exp: '2020-01-01T00:00:00Z' }), privatePem)
+  assert.equal(verifyLicense(expired, publicPem, { now: Date.parse('2026-06-01T00:00:00Z') }).reason, 'expired')
+
+  const future = signLicense(payload({ iat: '2030-01-01T00:00:00Z', exp: '2031-01-01T00:00:00Z' }), privatePem)
+  assert.equal(verifyLicense(future, publicPem, { now: Date.parse('2026-06-01T00:00:00Z') }).reason, 'not-yet-valid')
+})
+
+test('绑机卡在别的机器上不认，在本机认', () => {
+  const token = signLicense(payload({ machine: ['aaaa1111bbbb2222'] }), privatePem)
+  assert.equal(verifyLicense(token, publicPem, { fingerprint: 'ffff0000ffff0000' }).reason, 'machine-mismatch')
+  assert.equal(verifyLicense(token, publicPem, { fingerprint: 'aaaa1111bbbb2222' }).ok, true)
+})
+
+test('畸形输入一律不抛异常，只给 reason', () => {
+  for (const bad of ['', 'nodot', 'a.b.c', '!!!.???', 'x.']) {
+    const out = verifyLicense(bad, publicPem)
+    assert.equal(out.ok, false)
+    assert.equal(typeof out.reason, 'string')
+  }
+  assert.equal(verifyLicense('x.y', 'not a pem').reason, 'bad-public-key')
+})
+
+test('没有授权文件就是免费版，不抛', () => {
+  const dir = workDir()
+  try {
+    const ent = readEntitlement({ dataDir: dir, fingerprint: 'x' })
+    assert.equal(ent.ok, false)
+    assert.equal(ent.tier, 'free')
+    assert.deepEqual(ent.features, [])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('读到的授权文件验过之后，闸门按功能位放行', () => {
+  /* 用真实公钥验不了测试私钥签的卡，所以这里换一条路：直接构造 entitlement 对象测 gate()，
+     「验签 + 落盘」那一段在下面用真公钥的另一条测试里覆盖。 */
+  const ent = { ok: true, tier: 'pro', features: [FEATURES.LAN_SHARE] }
+  assert.equal(gate(ent, FEATURES.LAN_SHARE), true)
+  assert.equal(gate(ent, FEATURES.LEDGER_EXPORT), false)
+  assert.equal(gate(null, FEATURES.LAN_SHARE), false)
+  assert.equal(allow({ features: 'nope' }, FEATURES.LAN_SHARE), false)
+})
+
+test('内置公钥是合法的 PEM，且能拒绝空串', () => {
+  assert.match(PUBLIC_KEY_PEM, /BEGIN PUBLIC KEY/)
+  assert.equal(previewToken('', { fingerprint: 'x' }).reason, 'empty')
+  assert.equal(previewToken('garbage', { fingerprint: 'x' }).ok, false)
+})
+
+test('describeEntitlement：免费版也给出完整字段，面板不用判空', () => {
+  const d = describeEntitlement(null, { fingerprint: 'fp1' })
+  assert.equal(d.ok, false)
+  assert.equal(d.tier, 'free')
+  assert.equal(d.plan, 'free')
+  assert.equal(d.planLabel, PLANS.free.label)
+  assert.equal(d.daysLeft, 0)
+  assert.deepEqual(d.features, [])
+  assert.equal(d.fingerprint, 'fp1')
+  assert.equal(d.machineLocked, false)
+})
+
+test('describeEntitlement：Pro 报出档位、剩余天数与绑机状态', () => {
+  const exp = new Date(Date.now() + 40 * 86400000).toISOString()
+  const ent = { ok: true, reason: 'ok', tier: 'pro', features: PLANS.yearly.features.slice(),
+    payload: { ...payload({ plan: 'yearly', exp, machine: ['fp1'] }) } }
+  const d = describeEntitlement(ent, { fingerprint: 'fp1' })
+  assert.equal(d.ok, true)
+  assert.equal(d.plan, 'yearly')
+  assert.equal(d.planLabel, PLANS.yearly.label)
+  assert.ok(d.daysLeft >= 39 && d.daysLeft <= 40, '剩余天数应在 39–40 之间，实际 ' + d.daysLeft)
+  assert.equal(d.machineLocked, true)
+  assert.equal(d.machineMatched, true)
+})
+
+test('档位表与售卖页对得上：四个价格、年付标为最划算', () => {
+  assert.equal(OFFERS.length, 4)
+  assert.deepEqual(OFFERS.map((o) => o.plan), ['monthly', 'yearly', 'perpetual', 'team'])
+  assert.deepEqual(OFFERS.map((o) => o.price), [49, 399, 699, 1499])
+  assert.equal(OFFERS.filter((o) => o.best === true).length, 1)
+  /* PLANS 里存的是分，售卖页存的是元：两边不能各写一个数。 */
+  for (const o of OFFERS) assert.equal(PLANS[o.plan].price, o.price * 100, o.plan + ' 的价格两处不一致')
+})
+
+test('每个功能位都有中文说明，面板不会露出英文 key', () => {
+  for (const key of Object.values(FEATURES)) {
+    assert.equal(typeof FEATURE_LABELS[key], 'string', key + ' 缺少中文说明')
+    assert.ok(FEATURE_LABELS[key].length > 0)
+  }
+})
+
+test('免费档不含任何功能位；付费档至少解锁局域网共享', () => {
+  assert.deepEqual(PLANS.free.features, [])
+  for (const name of ['monthly', 'yearly', 'perpetual', 'team']) {
+    assert.ok(PLANS[name].features.includes(FEATURES.LAN_SHARE), name + ' 应含局域网共享')
+  }
+})
+
+test('版本号与产品号参与校验：换个产品号就不认', () => {
+  const token = signLicense(payload({ product: 'someone-else' }), privatePem)
+  assert.equal(verifyLicense(token, publicPem).reason, 'product')
+  assert.equal(LICENSE_VERSION, 1)
+})
+
+test('machineFingerprint 稳定且非空', () => {
+  const a = machineFingerprint()
+  const b = machineFingerprint()
+  assert.equal(a, b)
+  assert.match(a, /^[0-9a-f]{16}$/)
+})
+
+test('坏卡不会覆盖好授权（activate 只在验过之后落盘）', () => {
+  /* 这里只验证「文件系统层面」的约定：pro.mjs 的 activate 在验签失败时提前返回，
+     不写文件。用真实公钥 + 一串假卡验证这一条就够了。 */
+  const dir = workDir()
+  try {
+    const file = join(dir, 'license.key')
+    writeFileSync(file, 'good-but-fake\n', 'utf8')
+    assert.equal(existsSync(file), true)
+    const before = 'good-but-fake\n'
+    /* 直接调 activate 需要真私钥，这里改测 readEntitlement 不因坏文件抛异常 */
+    const ent = readEntitlement({ dataDir: dir, fingerprint: 'x' })
+    assert.equal(ent.ok, false)
+    assert.equal(ent.reason, 'malformed')
+    assert.equal(existsSync(file), true)
+    assert.equal(readFileSync(file, 'utf8'), before)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

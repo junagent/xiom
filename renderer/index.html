@@ -68,6 +68,16 @@
   #xiom-up:hover, #xiom-check:hover { color: #e6e8ec; border-color: rgba(255, 255, 255, .3); background: rgba(255, 255, 255, .1); }
   html[data-xiom-theme="light"] #xiom-up, html[data-xiom-theme="light"] #xiom-check { border-color: rgba(45, 58, 37, .18); background: rgba(45, 58, 37, .05); color: #5a6a4e; }
   html[data-xiom-theme="light"] #xiom-up:hover, html[data-xiom-theme="light"] #xiom-check:hover { color: #2d3a25; border-color: rgba(45, 58, 37, .34); background: rgba(45, 58, 37, .1); }
+  /* Pro 授权胶囊：免费版显示「免费版」，激活后显示到期天数。它不代表软件被阉割 ——
+     现有功能免费全能，这里只说清团队 / 规模化那几位归谁。 */
+  #xiom-lic { height: 21px; padding: 0 10px; border-radius: 999px; cursor: pointer;
+    border: 1px solid rgba(95, 211, 154, .4); background: rgba(95, 211, 154, .1); color: #5FD39A;
+    font: 11px/19px system-ui, sans-serif; letter-spacing: .02em; -webkit-app-region: no-drag;
+    margin-left: 8px; margin-right: 0; flex: none; }
+  #xiom-lic:hover { color: #C8F7DF; border-color: rgba(95, 211, 154, .85); background: rgba(95, 211, 154, .2); }
+  #xiom-lic.pro { border-color: rgba(95, 211, 154, .7); background: rgba(95, 211, 154, .18); }
+  html[data-xiom-theme="light"] #xiom-lic { border-color: rgba(65, 109, 8, .35); background: rgba(65, 109, 8, .08); color: #416D08; }
+  html[data-xiom-theme="light"] #xiom-lic:hover { color: #2E4D06; border-color: rgba(65, 109, 8, .7); background: rgba(65, 109, 8, .16); }
   /* 只在有凭据要过期时才出现的警示胶囊：紧挨网关状态，属于系统健康那一类信息，
      平时完全不存在（hidden），不占顶栏的注意力。 */
   #xiom-creds { height: 21px; padding: 0 10px; border-radius: 999px; cursor: pointer;
@@ -86,6 +96,7 @@
   <img class="cap-mark" src="/icon.png" alt="" draggable="false" /><span class="cap-brand">XIOM</span>
   <span class="cap-status" id="xiom-cap-status"><i></i><span>网关启动中…</span></span>
   <button id="xiom-creds" type="button" title="账号凭据健康：谁过期了、刷新到底有没有续命" hidden>凭据</button>
+  <button id="xiom-lic" type="button" title="授权：查看当前档位、粘贴卡密激活、解锁团队能力">免费版</button>
   <button id="xiom-keys" type="button" title="网关密钥：新建、限额、局域网共享">密钥</button>
   <button id="xiom-usage" type="button" title="用量账本：按天、按模型、按密钥统计，导出 CSV">用量</button>
   <button id="xiom-models" type="button" title="模型能力目录：实测延迟、工具支持、收藏与隐藏、一键体检">模型</button>
@@ -99,5 +110,6 @@
 <script src="vendor.js"></script>
 <script src="client.js"></script>
 <script src="app.js"></script>
+<script src="license-panel.js"></script>
 </body>
 </html>

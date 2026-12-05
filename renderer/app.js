@@ -371,6 +371,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   }
   const snapOpen = () => {
     if (snapBox !== null) return snapClose()
+    if (window.__xiomClosePanels !== undefined) { try { window.__xiomClosePanels() } catch {} }
     snapBox = snapEl('div', '')
     snapBox.id = 'xiom-snap-panel'
     snapNote = '正在读取…'
@@ -551,6 +552,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   }
   const keyOpen = () => {
     if (keyBox !== null) return keyClose()
+    if (window.__xiomClosePanels !== undefined) { try { window.__xiomClosePanels() } catch {} }
     keyBox = snapEl('div', '')
     keyBox.id = 'xiom-keys-panel'
     keyNote = '正在读取…'
@@ -734,6 +736,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     .catch((e) => usageShow('读取失败：' + String(e && e.message || e)))
   const usageOpen = () => {
     if (usageBox !== null) return usageClose()
+    if (window.__xiomClosePanels !== undefined) { try { window.__xiomClosePanels() } catch {} }
     usageBox = snapEl('div', '')
     usageBox.id = 'xiom-usage-panel'
     usageNote = '正在读取…'
@@ -1325,7 +1328,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   }
   const upOpen = () => {
     if (upBox !== null) return upClose()
-    checkClose()
+    if (window.__xiomClosePanels !== undefined) { try { window.__xiomClosePanels() } catch {} }
     upBox = snapEl('div', '')
     upBox.id = 'xiom-up-panel'
     upNote = '正在读取…'
@@ -1439,7 +1442,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   }
   const checkOpen = (note) => {
     if (checkBox !== null) return checkClose()
-    upClose()
+    if (window.__xiomClosePanels !== undefined) { try { window.__xiomClosePanels() } catch {} }
     checkBox = snapEl('div', '')
     checkBox.id = 'xiom-check-panel'
     checkData = null
@@ -1466,5 +1469,14 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     }).catch(() => {})
   }
   setTimeout(xiomFirstRun, 2000)
+  /* 顶栏面板互斥：开了这个就把别的关掉。授权面板（license-panel.js）也要参与，
+     否则两个浮层会叠在同一角上，谁也点不到。 */
+  window.__xiomClosePanels = () => {
+    try { snapClose() } catch {}
+    try { keyClose() } catch {}
+    try { upClose() } catch {}
+    try { checkClose() } catch {}
+    try { if (window.__xiomLicensePanel !== undefined) window.__xiomLicensePanel.close() } catch {}
+  }
   window.__xdpool = { plugin, slots, settingsScope }
 })()

@@ -18,6 +18,13 @@ import { createUpstreams } from './upstreams.mjs'
 import { renderModels, syncProfile, readTable, driftOf } from './dsh-models.mjs'
 import { collectLogs, jsonEntry, readmeText, writeBundle } from './diagnostics.mjs'
 import { createLogging } from './logging.mjs'
+/* Pro 授权：license.mjs 是纯算法，pro.mjs 才是把它接进 XIOM 的那一层。
+   免费版功能不阉割，Pro 解锁的是「团队 / 规模化」那几位（见 FEATURES）。 */
+import {
+  FEATURES, OFFERS, FEATURE_LABELS, PUBLIC_KEY_PEM,
+  readEntitlement, describeEntitlement, activate as activateLicense,
+  deactivate as deactivateLicense, previewToken, gate, machineFingerprint,
+} from './pro.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const RENDERER = join(HERE, 'renderer')
@@ -67,6 +74,10 @@ const ASSETS = app.isPackaged ? join(process.resourcesPath, 'assets') : join(HER
 const ICON = join(ASSETS, 'icon.png')
 const ICON_ICO = join(ASSETS, 'icon.ico')
 const CLIENT_JS = join(HERE, 'node_modules', 'dsh-xdpool', 'lib', 'client.js')
+/* 免费版的「规模化上限」：一个人自己用绰绰有余，够不到的才需要 Pro。
+   这两个数只在 main.mjs 里判定，网关本身对密钥数量没有硬上限 —— 免费版也能一直用下去。 */
+const FREE_UPSTREAM_LIMIT = 3
+const FREE_KEY_LIMIT = 3
 // The public port belongs to XIOM's own gateway; the pool relay moves behind it.
 const GATEWAY_PORT = Number(process.env.XIOM_GATEWAY_PORT ?? 8326)
 const RELAY_PORT = Number(process.env.XIOM_RELAY_PORT ?? 8331)
@@ -217,6 +228,12 @@ let gatewayNote = ''
 /* Whoever was sitting on the wanted port, kept as text so the card can still name them after
    the gateway has moved somewhere else and its own port is, by definition, no longer evidence. */
 let gatewayOwner = ''
+/* Pro 授权：启动时读一次，激活 / 注销时重读。entitlement.ok !== true 就当作免费版 ——
+   这不是「锁死」，免费版保留全部既有功能，Pro 只是多开几位团队 / 规模化能力。 */
+let entitlement = { ok: false, reason: 'no-license', tier: 'free', features: [], payload: null }
+let machineId = ''
+/* 让闸门被人看见：免费版碰到 Pro 功能位时记一笔，面板和自检据此提示「这一项需要 Pro」。 */
+let gateNotes = []
 
 const stateFile = () => join(app.getPath('userData'), 'window-state.json')
 function readWindowState() {
@@ -366,6 +383,9 @@ async function boot() {
     res.setHeader('cache-control', 'no-store')
     res.end(readFileSync(join(RENDERER, 'app.js'), 'utf8').split('__XIOM_VERSION__').join(app.getVersion()))
   } })
+  /* 授权面板是独立文件（renderer/license-panel.js）：它只做 UI，不含任何密钥，
+     单独发出去可以让 app.js 保持原样，也便于以后单独改文案。 */
+  ws.register({ kind: 'exact', path: '/license-panel.js', handler: (req, res) => serveFile(join(RENDERER, 'license-panel.js'), res) })
   ws.register({ kind: 'exact', path: '/vendor.js', handler: (req, res) => serveFile(join(RENDERER, 'vendor.js'), res) })
   ws.register({ kind: 'exact', path: '/loader.js', handler: (req, res) => serveFile(join(RENDERER, 'loader.js'), res) })
   ws.register({ kind: 'exact', path: '/client.js', handler: (req, res) => serveFile(CLIENT_JS, res) })
@@ -491,8 +511,72 @@ async function boot() {
     json(res, 200, {
       version: app.getVersion(), gateway: gatewayStatus({ reveal: false }),
       shim: backend.status?.shim ?? null, dataDir, logDir: logDir(), warnings: backend.warnings ?? [],
-      portable: portableData !== '',
+      portable: portableData !== '', tier: entitlement.ok ? 'pro' : 'free',
     })
+  }})
+
+  /* ---- Pro 授权 ---------------------------------------------------------------------------
+     一个端点办三件事：看当前是什么版、粘贴一张卡激活、注销回到免费版。全部要 UI 令牌 ——
+     授权的写操作不该被任何本机进程随便触发。私钥不在产品里，这里只做「验」与「落盘」。 */
+  /* 闸门本体：practical 版本 —— 免费版一切照旧能用，只是某些「团队 / 规模化」的开关
+     会告诉用户这一项属于 Pro。不弹窗、不拦启动、不弄坏任何已有配置。 */
+  const proGate = (feature, what) => {
+    if (gate(entitlement, feature)) return true
+    gateNotes.push({ at: Date.now(), feature, what })
+    if (gateNotes.length > 40) gateNotes = gateNotes.slice(-40)
+    return false
+  }
+  /* 未解锁时统一的回复形状：带上档位信息，面板据此直接弹购买区。 */
+  const proNeeded = (res, feature, what) => json(res, 402, {
+    error: what + ' 属于 Pro：' + (FEATURE_LABELS[feature] ?? feature),
+    needPro: true, feature, featureLabel: FEATURE_LABELS[feature] ?? feature,
+    tier: entitlement.ok ? 'pro' : 'free',
+    offers: OFFERS.map((o) => ({ plan: o.plan, label: o.label, price: o.price, unit: o.unit })),
+  })
+  const licenseBody = () => ({
+    ...describeEntitlement(entitlement, { fingerprint: machineId }),
+    machineId,
+    offers: OFFERS,
+    featureLabels: FEATURE_LABELS,
+    gateNotes: gateNotes.slice(-8),
+  })
+  ws.register({ kind: 'exact', path: '/xiom/license', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method === 'GET') return json(res, 200, { ok: true, ...licenseBody() })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = []; for await (const c of req) chunks.push(c)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    const action = String(patch.action ?? '').trim()
+    try {
+      if (action === 'activate') {
+        const answer = activateLicense({ dataDir, token: patch.token, fingerprint: machineId })
+        /* 激活成功才替换内存里的授权；失败保留原来那份，免得一张坏卡把好授权顶掉。 */
+        if (answer.ok) {
+          entitlement = readEntitlement({ dataDir, fingerprint: machineId })
+          gateNotes = []
+          console.log('[xiom] license activated: ' + (answer.planLabel ?? ''))
+        }
+        return json(res, 200, { ...answer, ...licenseBody() })
+      }
+      if (action === 'deactivate') {
+        deactivateLicense({ dataDir })
+        entitlement = { ok: false, reason: 'no-license', tier: 'free', features: [], payload: null }
+        gateNotes = []
+        console.log('[xiom] license removed')
+        return json(res, 200, { ok: true, ...licenseBody() })
+      }
+      if (action === 'verify') {
+        /* 只看一眼，不写盘：用户可以先确认这张卡能不能用在这台机器上。 */
+        const peeked = previewToken(patch.token, { fingerprint: machineId })
+        return json(res, 200, { ...describeEntitlement({ ...peeked, file: null }, { fingerprint: machineId }), ...licenseBody() })
+      }
+      if (action === 'refresh') {
+        entitlement = readEntitlement({ dataDir, fingerprint: machineId })
+        return json(res, 200, { ok: true, ...licenseBody() })
+      }
+      return json(res, 400, { error: 'unknown action: ' + action })
+    } catch (e) { return json(res, 400, { error: String(e?.message ?? e) }) }
   }})
 
   // The client's theme toggle (护眼绿) recolours the page; the caption strip and the three native
@@ -534,6 +618,10 @@ async function boot() {
     const id = String(patch.id ?? '').trim()
     try {
       if (action === 'add') {
+        /* 免费版给 3 个上游：够一个人把自己常用的几家都登记上；再多就是团队 / 中转站场景。 */
+        if ((upstreams.list() ?? []).length >= FREE_UPSTREAM_LIMIT && !proGate(FEATURES.MULTI_UPSTREAM, '上游不限数量')) {
+          return proNeeded(res, FEATURES.MULTI_UPSTREAM, '登记第 ' + (FREE_UPSTREAM_LIMIT + 1) + ' 个上游')
+        }
         const entry = await upstreams.add(patch)
         return json(res, 200, { ok: true, upstream: entry, summary: upstreams.summary(), upstreams: upstreams.list() })
       }
@@ -631,9 +719,19 @@ async function boot() {
     push({ id: 'models', title: '模型目录', ok: total === 0 && directModels === 0 ? false : true,
       detail: directModels > 0 ? ('通用上游提供 ' + directModels + ' 个模型' + (total > 0 ? '，账号池另有可用渠道' : '')) : (total > 0 ? '账号池会按渠道列出模型' : '还没有任何模型'),
       fix: total === 0 && directModels === 0 ? { kind: 'panel', label: '打开上游面板' } : null })
+    /* Pro 授权不算「故障」：免费版就是完整可用的软件，这一行只是把当前档位说清楚，
+       ok 恒为 true，永远不出红色。付费用户在这里看到到期天数，免费用户看到能升什么。 */
+    const ent = describeEntitlement(entitlement, { fingerprint: machineId })
+    push({ id: 'license', title: 'Pro 授权', ok: true,
+      detail: entitlement.ok
+        ? (ent.planLabel + (ent.expiresAt ? '，' + (ent.daysLeft > 0 ? ('还有 ' + ent.daysLeft + ' 天') : '已到期') : '') +
+           '（' + String(ent.features.length) + ' 项 Pro 能力已解锁' + (ent.machineLocked ? '，绑本机' : '') + '）')
+        : ('免费版 —— 现有功能全部可用；局域网共享、上游/密钥不限、路由链不限、账本导出等 ' + String(Object.keys(FEATURE_LABELS).length) + ' 项属于 Pro'),
+      fix: null })
     const failed = checks.filter((c) => c.ok !== true && c.skipped !== true)
     return json(res, 200, { ok: failed.length === 0, at: Date.now(), checks,
-      summary: { accounts: total, accountsLive: live, upstreams: up, gateway: gwOn, keys: extraKeys + (gateway !== null && gateway.state.key !== '' ? 1 : 0) } })
+      summary: { accounts: total, accountsLive: live, upstreams: up, gateway: gwOn, tier: entitlement.ok ? 'pro' : 'free',
+        keys: extraKeys + (gateway !== null && gateway.state.key !== '' ? 1 : 0) } })
   }})
 
   // ---- two listeners, one saved document ---------------------------------------------------
@@ -672,6 +770,11 @@ async function boot() {
     console.log('[xiom] gateway key migrated from plain text to safeStorage')
   }
   loadKeys()
+  /* Pro 授权在网关起来之前读一次：闸门要能同步回答「这个功能放不放」，不能等异步。
+     读不到 / 验不过 / 过期 / 绑机不符 一律安静降级成免费版，绝不挡住启动。 */
+  machineId = machineFingerprint()
+  entitlement = readEntitlement({ dataDir, fingerprint: machineId })
+  console.log('[xiom] license: ' + (entitlement.ok ? ('pro (' + (entitlement.payload?.plan ?? '') + ')') : ('free — ' + entitlement.reason)))
   gateway = createGateway({
     upstreamBase: 'http://127.0.0.1:' + (relay?.port ?? RELAY_PORT) + '/v1',
     upstreamKey: () => (relay && relay.key) || '',
@@ -835,6 +938,11 @@ async function boot() {
       if (patch.key === '') gatewayKey = randomKey()
       else if (typeof patch.key === 'string' && patch.key !== '') gatewayKey = patch.key
       if (typeof patch.enabled === 'boolean') saved.gatewayEnabled = patch.enabled
+      /* 监听 0.0.0.0 = 把网关开给整个局域网，这是 Pro 的第一项能力（一台机器给全组用）。
+         免费版仍然可以在本机 127.0.0.1 上无限用，只是不能对外广播。 */
+      if (typeof patch.host === 'string' && patch.host !== '127.0.0.1' && patch.host !== 'localhost') {
+        if (!proGate(FEATURES.LAN_SHARE, '局域网共享')) return proNeeded(res, FEATURES.LAN_SHARE, '把网关开放给局域网')
+      }
       if (typeof patch.host === 'string') saved.gatewayHost = patch.host
       if (typeof patch.port === 'number') saved.gatewayPort = patch.port
       await storeGatewayKey(settings, gatewayKey)
@@ -1053,6 +1161,11 @@ async function boot() {
     const action = String(patch.action ?? '')
     try {
       if (action === 'create') {
+        /* 免费版 3 条附加密钥（手机、笔记本、家里的机器各一条，够了）；主密钥永远可用。
+           再多就是「发给别人 / 给一个组用」，那属于 Pro。 */
+        if ((keysDoc.keys ?? []).length >= FREE_KEY_LIMIT && !proGate(FEATURES.UNLIMITED_KEYS, '密钥不限数量')) {
+          return proNeeded(res, FEATURES.UNLIMITED_KEYS, '新建第 ' + (FREE_KEY_LIMIT + 1) + ' 条密钥')
+        }
         const secret = mintKey()
         const entry = {
           id: 'k_' + randomBytes(6).toString('hex'),
@@ -1121,7 +1234,10 @@ async function boot() {
     if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
     const url = new URL(req.url ?? '/', 'http://127.0.0.1')
     try {
-      const body = usage.csv(daysParam(url.searchParams.get('days'), 30))
+      /* 免费版导出最近 30 天（面板上就是这个窗口）；更长的历史与自动报表属于 Pro。 */
+      const asked = daysParam(url.searchParams.get('days'), 30)
+      const window = asked > 30 && !proGate(FEATURES.LEDGER_EXPORT, '导出超过 30 天账本') ? 30 : asked
+      const body = usage.csv(window)
       res.setHeader('content-type', 'text/csv; charset=utf-8')
       res.setHeader('content-disposition', 'attachment; filename="xiom-usage-' + new Date().toISOString().slice(0, 10) + '.csv"')
       res.end(body)

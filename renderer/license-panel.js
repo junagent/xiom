@@ -1,0 +1,291 @@
+/* XIOM 授权面板（G 段）
+ * ---------------------------------------------------------------------------
+ * 顶栏那枚胶囊点开就是这里。它做四件事：
+ *   1) 说清当前是什么版 —— 免费版 / Pro（哪个档、还剩几天、是否绑本机）；
+ *   2) 粘贴卡密激活：先「验证」再看结果，验过才落盘；
+ *   3) 显示 Pro 解锁了哪几位能力，以及免费版仍能做什么（不吓人、不制造缺失感）；
+ *   4) 购买入口 —— 四个档位的价格与下单方式。
+ *
+ * 依赖 app.js 里的 snapEl / snapButton / snapColors / snapWhen 与 uiHeaders()；
+ * 它通过 window.__xiomLicensePanel 挂出去，由 app.js 末尾调用挂载。
+ */
+(function () {
+  const el = (tag, css, text) => { const n = document.createElement(tag); if (css) n.style.cssText = css; if (text !== undefined) n.textContent = text; return n }
+  const light = () => document.documentElement.dataset.xiomTheme === 'light'
+  const colors = () => (light()
+    ? { bg: '#F9FBF7', fg: '#2D3A25', dim: '#6C7B5F', line: '#DDE7D3', chip: '#EFF4E7', btn: '#FFFFFF', accent: '#416D08', danger: '#A3231B' }
+    : { bg: '#0B100F', fg: '#E6E8EC', dim: '#8B939D', line: 'rgba(255,255,255,.10)', chip: '#141B19', btn: '#111716', accent: '#5FD39A', danger: '#FF8A80' })
+  const token = () => (document.querySelector('meta[name="xiom-ui-token"]')?.content ?? '')
+  const headers = () => ({ 'x-xiom-ui': token() })
+  const call = (body) => fetch('/xiom/license', body === undefined
+    ? { method: 'GET', credentials: 'same-origin', headers: headers() }
+    : { method: 'POST', credentials: 'same-origin', headers: Object.assign({ 'content-type': 'application/json' }, headers()), body: JSON.stringify(body) })
+
+  let box = null
+  let data = null
+  let note = ''
+  let draft = ''
+  let busy = false
+
+  const onKey = (e) => { if (e.key === 'Escape') close() }
+  const close = () => { if (box !== null) { box.remove(); box = null; document.removeEventListener('keydown', onKey) } }
+
+  const btn = (label, primary, onClick, disabled) => {
+    const c = colors()
+    const b = el('button', 'cursor:' + (disabled === true ? 'not-allowed' : 'pointer') + ';border-radius:7px;padding:3px 9px;font:11.5px/1.5 system-ui,sans-serif;' +
+      (primary
+        ? 'border:1px solid ' + c.accent + ';background:' + c.accent + ';color:' + (light() ? '#F9FBF7' : '#04140C') + ';font-weight:600'
+        : 'border:1px solid ' + c.line + ';background:' + c.btn + ';color:' + c.fg) +
+      (disabled === true ? ';opacity:.5' : ''), label)
+    b.type = 'button'
+    if (disabled !== true) b.addEventListener('click', onClick)
+    return b
+  }
+
+  const copyText = (text) => {
+    try {
+      if (navigator.clipboard !== undefined) { void navigator.clipboard.writeText(text); return true }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea')
+      ta.value = text
+      ta.style.cssText = 'position:fixed;left:-9999px'
+      document.body.appendChild(ta)
+      ta.select()
+      const ok = document.execCommand('copy')
+      ta.remove()
+      return ok
+    } catch { return false }
+  }
+
+  const reasonText = (reason) => ({
+    ok: '授权有效',
+    'no-license': '还没有授权：当前是免费版',
+    empty: '卡密是空的',
+    malformed: '这串不像卡密（应为「内容.签名」两段）',
+    'bad-public-key': '内置公钥异常 —— 装的是不是被改过的版本？',
+    'bad-signature': '验签失败：这串卡密被改过，或者不是本产品的卡',
+    'bad-payload': '卡密内容读不出来',
+    version: '卡密版本与当前程序不匹配，请升级 XIOM',
+    product: '这张卡属于别的产品',
+    'no-expiry': '卡密里没有有效期',
+    'not-yet-valid': '卡密还没到生效时间',
+    expired: '这张卡已经过期了',
+    'machine-mismatch': '这张卡绑的是另一台机器',
+    'write-failed': '写不进授权文件（检查目录权限）',
+    'read-failed': '读授权文件出错',
+  }[String(reason ?? '')] ?? String(reason ?? '未知原因'))
+
+  const money = (n) => '¥' + String(n)
+
+  const render = () => {
+    if (box === null) return
+    const c = colors()
+    box.innerHTML = ''
+    box.style.cssText = 'position:fixed;top:calc(var(--xiom-caption) + 10px);right:14px;z-index:2147482000;' +
+      'width:470px;max-width:calc(100vw - 28px);max-height:calc(100vh - var(--xiom-caption) - 64px);overflow:auto;' +
+      'border:1px solid ' + c.line + ';border-radius:12px;padding:13px 14px 11px;background:' + c.bg + ';color:' + c.fg + ';' +
+      'font:12.5px/1.5 system-ui,sans-serif;box-shadow:0 22px 54px rgba(0,0,0,.5);-webkit-app-region:no-drag'
+
+    const head = el('div', 'display:flex;align-items:center;gap:8px')
+    head.appendChild(el('div', 'font:600 13px/1.4 system-ui,sans-serif', '授权'))
+    const d = data ?? {}
+    const isPro = d.ok === true
+    head.appendChild(el('div', 'border-radius:999px;padding:0 7px;border:1px solid ' + (isPro ? c.accent : c.line) + ';background:' + c.chip +
+      ';color:' + (isPro ? c.accent : c.dim) + ';font:10.5px/1.7 system-ui,sans-serif', isPro ? String(d.planLabel ?? 'Pro') : '免费版'))
+    head.appendChild(el('div', 'flex:1'))
+    head.appendChild(btn('刷新', false, () => load('正在刷新…')))
+    const x = el('button', 'cursor:pointer;border:0;background:none;font-size:16px;line-height:1;padding:0 2px;color:' + c.dim, '×')
+    x.type = 'button'
+    x.setAttribute('aria-label', '关闭授权面板')
+    x.addEventListener('click', close)
+    head.appendChild(x)
+    box.appendChild(head)
+
+    box.appendChild(el('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:3px 0 9px',
+      '免费版是完整可用的软件：渠道、上游、密钥、账本、体检、快照全都在。Pro 只多开团队 / 规模化那几位，一台机器给一个组用、不限上游和密钥、账本留更久。'))
+
+    if (note !== '') {
+      box.appendChild(el('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line +
+        ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif;word-break:break-word', note))
+    }
+
+    // ---- 当前状态 ----
+    const now = el('div', 'border-top:1px solid ' + c.line + ';padding:9px 0 4px')
+    now.appendChild(el('div', 'font:600 12.5px/1.5 system-ui,sans-serif', '当前状态'))
+    now.appendChild(el('div', 'color:' + (isPro ? c.accent : c.dim) + ';font:11.5px/1.6 system-ui,sans-serif;margin-top:2px',
+      reasonText(d.reason)))
+    if (isPro) {
+      const rows = []
+      if (d.id) rows.push('卡号 ' + String(d.id))
+      if (d.order) rows.push('订单 ' + String(d.order))
+      if (d.email) rows.push('邮箱 ' + String(d.email))
+      if (d.expiresAt) rows.push('有效期至 ' + String(d.expiresAt).slice(0, 10) + (d.daysLeft > 0 ? '（还有 ' + String(d.daysLeft) + ' 天）' : '（已到期）'))
+      rows.push(d.machineLocked ? '绑定本机' : '不绑机：换机器也能用')
+      for (const r of rows) now.appendChild(el('div', 'color:' + c.dim + ';font:11px/1.6 ui-monospace,Consolas,monospace;word-break:break-all', r))
+    }
+    now.appendChild(el('div', 'color:' + c.dim + ';font:10.5px/1.6 ui-monospace,Consolas,monospace;word-break:break-all;margin-top:3px',
+      '本机指纹 ' + String(d.machineId ?? '')))
+    box.appendChild(now)
+
+    // ---- 已解锁 / 未解锁 ----
+    const feats = Array.isArray(d.features) ? d.features : []
+    const labels = d.featureLabels ?? {}
+    const all = Object.keys(labels)
+    const featBox = el('div', 'border-top:1px solid ' + c.line + ';padding:9px 0 4px')
+    featBox.appendChild(el('div', 'font:600 12.5px/1.5 system-ui,sans-serif', '能力清单'))
+    for (const f of all) {
+      const on = feats.indexOf(f) !== -1
+      const r = el('div', 'display:flex;gap:7px;align-items:flex-start;padding:2px 0')
+      r.appendChild(el('div', 'flex:none;margin-top:5px;width:7px;height:7px;border-radius:999px;background:' + (on ? c.accent : c.line)))
+      r.appendChild(el('div', 'font:11.5px/1.6 system-ui,sans-serif;color:' + (on ? c.fg : c.dim), String(labels[f] ?? f)))
+      featBox.appendChild(r)
+    }
+    box.appendChild(featBox)
+
+    // ---- 激活 ----
+    const act = el('div', 'border-top:1px solid ' + c.line + ';padding:9px 0 4px')
+    act.appendChild(el('div', 'font:600 12.5px/1.5 system-ui,sans-serif', '粘贴卡密激活'))
+    act.appendChild(el('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin:2px 0 5px',
+      '买到的是一串字符（形如 eyJ… . 签名）。粘贴进来点「验证」可以先看能不能用在这台机器上，再点「激活」写入。'))
+    const input = el('textarea', 'width:100%;box-sizing:border-box;height:64px;resize:vertical;padding:6px 7px;border-radius:7px;border:1px solid ' + c.line +
+      ';background:' + c.btn + ';color:' + c.fg + ';font:11px/1.5 ui-monospace,Consolas,monospace;word-break:break-all')
+    input.value = draft
+    input.placeholder = '把卡密整串粘在这里'
+    input.addEventListener('input', () => { draft = input.value })
+    act.appendChild(input)
+    const row = el('div', 'display:flex;gap:7px;margin-top:6px')
+    row.appendChild(btn('验证', false, () => verify(), busy || draft.trim() === ''))
+    row.appendChild(btn('激活', true, () => activate(), busy || draft.trim() === ''))
+    if (isPro) row.appendChild(btn('注销本机授权', false, () => deactivate()))
+    act.appendChild(row)
+    box.appendChild(act)
+
+    // ---- 购买 ----
+    const offers = Array.isArray(d.offers) ? d.offers : []
+    if (offers.length > 0) {
+      const buy = el('div', 'border-top:1px solid ' + c.line + ';padding:9px 0 4px')
+      buy.appendChild(el('div', 'font:600 12.5px/1.5 system-ui,sans-serif', '购买'))
+      for (const o of offers) {
+        const r = el('div', 'display:flex;align-items:center;gap:8px;padding:4px 0')
+        r.appendChild(el('div', 'font:12px/1.5 system-ui,sans-serif;min-width:76px', String(o.label)))
+        r.appendChild(el('div', 'font:600 12px/1.5 system-ui,sans-serif;color:' + (o.best === true ? c.accent : c.fg), money(o.price)))
+        r.appendChild(el('div', 'color:' + c.dim + ';font:10.5px/1.6 system-ui,sans-serif;flex:1', '／' + String(o.unit) + ' · ' + String(o.note)))
+        buy.appendChild(r)
+      }
+      buy.appendChild(el('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-top:5px',
+        '下单方式见随包附带的「购买与激活」说明；付款后收到一串卡密，粘到上面即可。'))
+      box.appendChild(buy)
+    }
+
+    // ---- 触发的闸门记录：让用户知道刚才那一下为什么没成 ----
+    const gates = Array.isArray(d.gateNotes) ? d.gateNotes : []
+    if (gates.length > 0) {
+      const g = el('div', 'border-top:1px solid ' + c.line + ';padding:9px 0 2px')
+      g.appendChild(el('div', 'font:600 12.5px/1.5 system-ui,sans-serif', '最近被 Pro 挡住的操作'))
+      for (const n of gates.slice(-4)) {
+        g.appendChild(el('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif',
+          '· ' + String(n.what ?? '') + (n.feature !== undefined ? '（' + String(labels[n.feature] ?? n.feature) + '）' : '')))
+      }
+      g.appendChild(el('div', 'color:' + c.dim + ';font:10.5px/1.6 system-ui,sans-serif;margin-top:3px',
+        '这些开关在免费版里不会弄坏任何东西 —— 它们只是没被打开。'))
+      box.appendChild(g)
+    }
+
+    if (d.file !== null && d.file !== undefined) {
+      box.appendChild(el('div', 'border-top:1px solid ' + c.line + ';margin-top:6px;padding-top:7px;color:' + c.dim +
+        ';font:10.5px/1.6 ui-monospace,Consolas,monospace;word-break:break-all', String(d.file)))
+    }
+  }
+
+  const load = (text) => {
+    if (text !== undefined) { note = text; render() }
+    call().then((r) => r.json())
+      .then((d) => { data = d; note = ''; render(); syncChip() })
+      .catch((e) => { note = '读取授权失败：' + String((e && e.message) || e); render() })
+  }
+
+  const verify = () => {
+    if (busy || draft.trim() === '') return
+    busy = true
+    note = '正在验证…'
+    render()
+    call({ action: 'verify', token: draft }).then((r) => r.json()).then((d) => {
+      busy = false
+      note = d.ok === true
+        ? ('这张卡可用：' + String(d.planLabel ?? '') + (d.daysLeft > 0 ? '，还有 ' + String(d.daysLeft) + ' 天' : '') + '。点「激活」写入本机。')
+        : ('这张卡不能用：' + reasonText(d.reason))
+      render()
+    }).catch((e) => { busy = false; note = '验证失败：' + String((e && e.message) || e); render() })
+  }
+
+  const activate = () => {
+    if (busy || draft.trim() === '') return
+    busy = true
+    note = '正在激活…'
+    render()
+    call({ action: 'activate', token: draft }).then((r) => r.json()).then((d) => {
+      busy = false
+      data = d
+      if (d.ok === true) {
+        note = '已激活：' + String(d.planLabel ?? 'Pro') + (d.expiresAt ? '，有效期至 ' + String(d.expiresAt).slice(0, 10) : '') + '。'
+        draft = ''
+      } else note = '激活失败：' + reasonText(d.reason)
+      render()
+      syncChip()
+    }).catch((e) => { busy = false; note = '激活失败：' + String((e && e.message) || e); render() })
+  }
+
+  const deactivate = () => {
+    if (window.confirm('注销本机的授权文件？之后回到免费版，已解锁的 Pro 开关会关掉，其他功能不受影响。') !== true) return
+    busy = true
+    note = '正在注销…'
+    render()
+    call({ action: 'deactivate' }).then((r) => r.json()).then((d) => {
+      busy = false
+      data = d
+      note = '已注销，现在是免费版。想恢复就把原来的卡密再粘一次。'
+      render()
+      syncChip()
+    }).catch((e) => { busy = false; note = '注销失败：' + String((e && e.message) || e); render() })
+  }
+
+  /* 顶栏胶囊：免费版写「免费版」，Pro 写剩余天数（不足 14 天变警示色）。 */
+  const syncChip = () => {
+    const chip = document.getElementById('xiom-lic')
+    if (chip === null) return
+    const d = data
+    if (d === null || d.ok !== true) {
+      chip.textContent = '免费版'
+      chip.className = ''
+      chip.title = '免费版：现有功能全部可用。点这里看 Pro 多了什么'
+      return
+    }
+    const days = Number(d.daysLeft) || 0
+    chip.textContent = days > 0 ? ('Pro · 还有 ' + days + ' 天') : 'Pro 已到期'
+    chip.className = days > 14 ? 'pro' : ''
+    chip.title = String(d.planLabel ?? 'Pro') + (d.expiresAt ? '，有效期至 ' + String(d.expiresAt).slice(0, 10) : '') + '。点这里管理授权'
+  }
+
+  const open = () => {
+    if (box !== null) return close()
+    if (window.__xiomClosePanels !== undefined) { try { window.__xiomClosePanels() } catch {} }
+    box = el('div', '')
+    box.id = 'xiom-lic-panel'
+    note = '正在读取…'
+    data = null
+    render()
+    document.body.appendChild(box)
+    document.addEventListener('keydown', onKey)
+    load('')
+  }
+
+  window.__xiomLicensePanel = { open, close, syncChip, refresh: () => load('') }
+  const trigger = document.getElementById('xiom-lic')
+  if (trigger !== null) {
+    trigger.addEventListener('click', (e) => { e.preventDefault(); open() })
+    // 启动时静默拉一次，让胶囊显示真实档位（不打开面板）。
+    call().then((r) => r.json()).then((d) => { data = d; syncChip() }).catch(() => {})
+  }
+  new MutationObserver(() => { if (box !== null) render() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
+})()
