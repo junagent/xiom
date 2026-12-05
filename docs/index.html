@@ -1,0 +1,456 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>XIOM —— 一个地址，接住所有模型</title>
+<meta name="description" content="XIOM 是 Windows 上的本地 AI 网关：把 DeepSeek、Claude、GPT、Gemini、通义、Kimi 等上游聚合成一个 OpenAI 兼容地址，给 Codex、Cline、Cursor、DSH 这类客户端直接用。免费版功能完整，Pro 解锁团队能力。" />
+<meta property="og:title" content="XIOM —— 一个地址，接住所有模型" />
+<meta property="og:description" content="本地 AI 网关：多上游聚合、账号池调度、链式路由、用量账本。免费版功能完整。" />
+<meta property="og:image" content="shots/main-dark.png" />
+<link rel="icon" href="icon.png" />
+<style>
+  :root {
+    --bg: #0d1013;
+    --bg-2: #12161a;
+    --panel: #161b20;
+    --panel-2: #1b2128;
+    --line: #242b33;
+    --line-2: #2f3843;
+    --text: #e6e9ee;
+    --text-2: #9aa4b1;
+    --text-3: #6b7683;
+    --green: #5fd39a;
+    --green-dim: rgba(95, 211, 154, .12);
+    --green-line: rgba(95, 211, 154, .28);
+    --amber: #e5b567;
+    --radius: 14px;
+    --mono: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.65 system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--green); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 0 22px; }
+
+  /* ---------- top bar ---------- */
+  header.top {
+    position: sticky; top: 0; z-index: 50;
+    background: rgba(13, 16, 19, .86);
+    backdrop-filter: blur(10px);
+    border-bottom: 1px solid var(--line);
+  }
+  header.top .wrap { display: flex; align-items: center; gap: 12px; height: 56px; }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; letter-spacing: .16em; font-size: 14px; color: var(--text); }
+  .brand img { width: 20px; height: 20px; }
+  .top nav { margin-left: auto; display: flex; align-items: center; gap: 20px; font-size: 13.5px; }
+  .top nav a { color: var(--text-2); }
+  .top nav a:hover { color: var(--text); text-decoration: none; }
+  @media (max-width: 720px) { .top nav { display: none; } }
+
+  /* ---------- buttons ---------- */
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    height: 42px; padding: 0 20px; border-radius: 10px;
+    font-size: 14.5px; font-weight: 600; border: 1px solid transparent;
+    cursor: pointer; transition: .16s; white-space: nowrap;
+  }
+  .btn-primary { background: var(--green); color: #08120d; }
+  .btn-primary:hover { background: #72dfa9; text-decoration: none; }
+  .btn-ghost { border-color: var(--line-2); color: var(--text); background: transparent; }
+  .btn-ghost:hover { border-color: var(--text-3); background: var(--panel); text-decoration: none; }
+  .btn-sm { height: 34px; padding: 0 14px; font-size: 13px; }
+
+  /* ---------- hero ---------- */
+  .hero { padding: 72px 0 48px; text-align: center; }
+  .tag {
+    display: inline-flex; align-items: center; gap: 7px;
+    padding: 5px 12px; border-radius: 999px;
+    background: var(--green-dim); border: 1px solid var(--green-line);
+    color: var(--green); font-size: 12.5px; font-weight: 600; letter-spacing: .02em;
+  }
+  .hero h1 {
+    margin: 22px 0 0; font-size: clamp(30px, 5.4vw, 52px); line-height: 1.16;
+    letter-spacing: -.02em; font-weight: 800;
+  }
+  .hero h1 em { font-style: normal; color: var(--green); }
+  .hero p.lead {
+    margin: 20px auto 0; max-width: 660px;
+    font-size: 17px; color: var(--text-2); line-height: 1.7;
+  }
+  .hero .cta { margin-top: 32px; display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .hero .meta { margin-top: 16px; font-size: 12.5px; color: var(--text-3); }
+  .hero .meta code { font-family: var(--mono); font-size: 11.5px; color: var(--text-2); }
+
+  .shot-frame {
+    margin: 46px auto 0; max-width: 980px;
+    border: 1px solid var(--line-2); border-radius: var(--radius);
+    background: var(--panel); padding: 6px;
+    box-shadow: 0 24px 70px -20px rgba(0, 0, 0, .8);
+  }
+  .shot-frame img { display: block; width: 100%; border-radius: 9px; }
+
+  /* ---------- sections ---------- */
+  section { padding: 64px 0; border-top: 1px solid var(--line); }
+  section h2 { margin: 0 0 8px; font-size: 26px; letter-spacing: -.01em; }
+  section .sub { margin: 0 0 34px; color: var(--text-2); font-size: 15px; }
+
+  .grid { display: grid; gap: 14px; }
+  .g2 { grid-template-columns: repeat(2, 1fr); }
+  .g3 { grid-template-columns: repeat(3, 1fr); }
+  @media (max-width: 860px) { .g3 { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 620px) { .g2, .g3 { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 20px 20px 18px;
+  }
+  .card h3 { margin: 0 0 7px; font-size: 15.5px; display: flex; align-items: center; gap: 8px; }
+  .card h3 span.ico { color: var(--green); font-family: var(--mono); font-size: 13px; }
+  .card p { margin: 0; color: var(--text-2); font-size: 13.8px; line-height: 1.65; }
+  .card code { font-family: var(--mono); font-size: 12.5px; color: var(--green); background: var(--green-dim); padding: 1px 5px; border-radius: 4px; }
+
+  /* ---------- table ---------- */
+  .tbl { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .tbl th, .tbl td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--line); }
+  .tbl th { color: var(--text-3); font-weight: 600; font-size: 12.5px; letter-spacing: .04em; text-transform: uppercase; }
+  .tbl td.y { color: var(--green); font-weight: 600; }
+  .tbl td.n { color: var(--text-3); }
+  .tbl tr:last-child td { border-bottom: none; }
+  .tbl-wrap { border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--panel); }
+
+  /* ---------- price ---------- */
+  .plans { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  @media (max-width: 900px) { .plans { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 520px) { .plans { grid-template-columns: 1fr; } }
+  .plan {
+    background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 20px 18px; position: relative; display: flex; flex-direction: column;
+  }
+  .plan.best { border-color: var(--green-line); background: linear-gradient(180deg, var(--green-dim), var(--panel) 60%); }
+  .plan .badge {
+    position: absolute; top: -9px; left: 18px;
+    background: var(--green); color: #08120d; font-size: 11px; font-weight: 700;
+    padding: 2px 8px; border-radius: 999px; letter-spacing: .04em;
+  }
+  .plan .name { font-size: 13.5px; color: var(--text-2); font-weight: 600; }
+  .plan .price { margin: 8px 0 2px; font-size: 30px; font-weight: 800; letter-spacing: -.02em; }
+  .plan .price small { font-size: 13px; font-weight: 500; color: var(--text-3); margin-left: 3px; }
+  .plan .per { font-size: 12.5px; color: var(--text-3); }
+  .plan ul { margin: 14px 0 0; padding: 0; list-style: none; font-size: 13.3px; color: var(--text-2); }
+  .plan ul li { padding: 3px 0 3px 18px; position: relative; }
+  .plan ul li::before { content: '·'; position: absolute; left: 6px; color: var(--green); font-weight: 700; }
+  .free-note { margin-top: 18px; font-size: 13.5px; color: var(--text-2); }
+
+  /* ---------- steps ---------- */
+  .steps { counter-reset: s; display: grid; gap: 14px; }
+  .step { display: flex; gap: 16px; align-items: flex-start; }
+  .step .n {
+    counter-increment: s; flex: none; width: 28px; height: 28px; border-radius: 8px;
+    background: var(--green-dim); border: 1px solid var(--green-line); color: var(--green);
+    display: grid; place-items: center; font-size: 13px; font-weight: 700; font-family: var(--mono);
+  }
+  .step .n::before { content: counter(s); }
+  .step h3 { margin: 3px 0 4px; font-size: 15px; }
+  .step p { margin: 0; color: var(--text-2); font-size: 13.8px; }
+  pre {
+    margin: 10px 0 0; padding: 12px 14px; background: #0a0d10; border: 1px solid var(--line);
+    border-radius: 9px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; color: #b9c4d1;
+  }
+  pre b { color: var(--green); font-weight: 600; }
+
+  /* ---------- shots ---------- */
+  .shots { display: grid; grid-template-columns: repeat(2, 1fr); gap: 14px; }
+  @media (max-width: 620px) { .shots { grid-template-columns: 1fr; } }
+  .shots figure { margin: 0; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--panel); }
+  .shots img { display: block; width: 100%; }
+  .shots figcaption { padding: 9px 14px; font-size: 12.5px; color: var(--text-3); border-top: 1px solid var(--line); }
+
+  /* ---------- faq ---------- */
+  details {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 11px;
+    padding: 14px 18px; margin-bottom: 10px;
+  }
+  details summary { cursor: pointer; font-weight: 600; font-size: 14.5px; }
+  details p { margin: 10px 0 0; color: var(--text-2); font-size: 13.8px; }
+
+  footer { padding: 44px 0 60px; border-top: 1px solid var(--line); color: var(--text-3); font-size: 13px; }
+  footer .wrap { display: flex; gap: 20px; flex-wrap: wrap; align-items: center; }
+  footer a { color: var(--text-2); }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <div class="brand"><img src="icon.png" alt="" />XIOM</div>
+    <nav>
+      <a href="#what">它做什么</a>
+      <a href="#plans">免费与 Pro</a>
+      <a href="#price">价格</a>
+      <a href="#start">上手</a>
+      <a href="#faq">常见问题</a>
+      <a class="btn btn-primary btn-sm" href="#download">下载</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero" style="border-top:none">
+    <div class="wrap">
+      <span class="tag">Windows · 本地运行 · 免费版功能完整</span>
+      <h1>一个地址，<em>接住所有模型</em></h1>
+      <p class="lead">
+        XIOM 是一个跑在你自己电脑上的 AI 网关。把 DeepSeek、Claude、GPT、Gemini、通义、Kimi……
+        几十家上游聚合成一个 OpenAI 兼容地址，Codex、Cline、Cursor、DSH 这些客户端直接填进去就能用——
+        改模型不用改代码，换厂商不用换工具。
+      </p>
+      <div class="cta" id="download">
+        <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">下载 Windows 版</a>
+        <a class="btn btn-ghost" href="https://github.com/junagent/xiom">看源码（MIT）</a>
+      </div>
+      <div class="meta">
+        安装包 ~124 MB · 便携版免安装<br />
+        一个地址：<code>http://127.0.0.1:8326/v1</code>
+      </div>
+
+      <div class="shot-frame">
+        <img src="shots/main-dark.png" alt="XIOM 主界面" />
+      </div>
+    </div>
+  </section>
+
+  <section id="what">
+    <div class="wrap">
+      <h2>为什么会有这个东西</h2>
+      <p class="sub">因为每换一次模型，就要改一遍配置的人，不止你一个。</p>
+      <div class="grid g3">
+        <div class="card">
+          <h3><span class="ico">01</span>一处配置，处处可用</h3>
+          <p>本地起一个 <code>/v1</code> 地址，所有客户端只认这一个。想换模型，改 XIOM 里的一行，客户端一行都不用动。</p>
+        </div>
+        <div class="card">
+          <h3><span class="ico">02</span>协议不是问题</h3>
+          <p>Chat Completions、Responses、Anthropic Messages、Embeddings、Models——同一端口全都在，客户端说什么方言它都听懂。</p>
+        </div>
+        <div class="card">
+          <h3><span class="ico">03</span>多账号自己调度</h3>
+          <p>几个账号轮流、按优先级、按剩余额度、按过期时间——五种策略任选，一个跑满自动换下一个。</p>
+        </div>
+        <div class="card">
+          <h3><span class="ico">04</span>链式路由兜底</h3>
+          <p>规则从上往下匹配，命中即停；链内成员按顺序试。首选挂了不是报错，是静默切下一个。</p>
+        </div>
+        <div class="card">
+          <h3><span class="ico">05</span>账本看得见</h3>
+          <p>每次调用都记账：谁用的（按密钥归属）、哪个模型、多少 token、成功还是失败。一天一个文件，保留 30 天。</p>
+        </div>
+        <div class="card">
+          <h3><span class="ico">06</span>改坏了能退回去</h3>
+          <p>配置每 2 分钟自动快照，回滚前先存一份 pre-restore——回滚本身也能再回滚。误删同样能救。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>它不是代理，是本机服务</h2>
+      <p class="sub">数据流向很清楚：客户端 → 你自己的电脑 → 上游。中间没有别人的服务器。</p>
+      <div class="grid g2">
+        <div class="card">
+          <h3><span class="ico">→</span>请求走你本机的 8326</h3>
+          <p>网关只监听 <code>127.0.0.1</code>，默认不对局域网开放。密钥、账号凭据存在本地，用系统加密（safeStorage）落盘。</p>
+        </div>
+        <div class="card">
+          <h3><span class="ico">→</span>没有第三方中转</h3>
+          <p>XIOM 没有云端账号体系，不需要注册，不上传对话内容。账本只记调用元数据，不存正文。</p>
+        </div>
+        <div class="card">
+          <h3><span class="ico">→</span>诊断包先脱敏</h3>
+          <p>出问题时导出的诊断包，密钥会被替换成占位符。发给别人排查，不会顺手把密钥一起发出去。</p>
+        </div>
+        <div class="card">
+          <h3><span class="ico">→</span>源码公开，MIT</h3>
+          <p>构建脚本、ASAR 清单、SHA256 全在仓库里。你可以自己从源码构建，逐文件比对发布包。</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <div class="wrap">
+      <h2>界面</h2>
+      <p class="sub">自绘的顶栏、七个页面、跟着系统主题切换。没有网页套壳的悬浮感。</p>
+      <div class="shots">
+        <figure><img src="shots/main-light.png" alt="浅色主题" /><figcaption>浅色（护眼绿）主题，顶栏一起跟随</figcaption></figure>
+        <figure><img src="shots/upstreams.png" alt="上游管理" /><figcaption>上游与聚合渠道：一条组合 = 一组渠道 + 一个调度策略</figcaption></figure>
+        <figure><img src="shots/selfcheck.png" alt="自检" /><figcaption>八项自检：源、网关、端口、密钥、池、直连、模型、授权</figcaption></figure>
+        <figure><img src="shots/main-dark.png" alt="深色主题" /><figcaption>默认深色主题</figcaption></figure>
+      </div>
+    </div>
+  </section>
+
+  <section id="plans">
+    <div class="wrap">
+      <h2>免费版是完整软件，不是试用版</h2>
+      <p class="sub">
+        网关、路由、账号池、账本、快照、诊断——免费版全都有，功能不打折、不弹窗、不限期。
+        Pro 只解锁「一台机器给一个团队用」这类规模化能力。
+      </p>
+      <div class="tbl-wrap">
+        <table class="tbl">
+          <thead>
+            <tr><th>能力</th><th>免费版</th><th>Pro</th></tr>
+          </thead>
+          <tbody>
+            <tr><td>网关协议矩阵 / 模型路由 / 链式规则</td><td class="y">✓</td><td class="y">✓</td></tr>
+            <tr><td>账号池 / 用量账本 / 配置快照回滚 / 诊断包</td><td class="y">✓</td><td class="y">✓</td></tr>
+            <tr><td>上游数量</td><td class="n">3 个</td><td class="y">不限</td></tr>
+            <tr><td>附加网关密钥</td><td class="n">3 条</td><td class="y">不限</td></tr>
+            <tr><td>局域网共享（网关绑 0.0.0.0）</td><td class="n">—</td><td class="y">✓</td></tr>
+            <tr><td>路由链条数</td><td class="n">基础</td><td class="y">不限</td></tr>
+            <tr><td>账本导出时间范围</td><td class="n">30 天</td><td class="y">不限</td></tr>
+            <tr><td>渠道预热（启动即测活）</td><td class="n">—</td><td class="y">✓</td></tr>
+            <tr><td>优先支持</td><td class="n">—</td><td class="y">✓</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="free-note">
+        一个人自己用，免费版就够了——3 个上游、3 条密钥，本机随便调。
+      </p>
+    </div>
+  </section>
+
+  <section id="price">
+    <div class="wrap">
+      <h2>Pro 价格</h2>
+      <p class="sub">离线卡密授权：一串字符，粘贴即激活。不注册、不联网验证、断网也能用。7 天无理由退款。</p>
+      <div class="plans">
+        <div class="plan">
+          <div class="name">月付</div>
+          <div class="price">¥49<small>/月</small></div>
+          <div class="per">31 天</div>
+          <ul><li>7 项 Pro 能力</li><li>适合先试一个月</li></ul>
+        </div>
+        <div class="plan best">
+          <span class="badge">最划算</span>
+          <div class="name">年付</div>
+          <div class="price">¥399<small>/年</small></div>
+          <div class="per">折合 ¥33 / 月</div>
+          <ul><li>7 项 Pro 能力</li><li>省下 ¥189</li></ul>
+        </div>
+        <div class="plan">
+          <div class="name">买断</div>
+          <div class="price">¥699</div>
+          <div class="per">10 年有效</div>
+          <ul><li>7 项 Pro 能力</li><li>一次性，不再续费</li></ul>
+        </div>
+        <div class="plan">
+          <div class="name">团队</div>
+          <div class="price">¥1499<small>/年</small></div>
+          <div class="per">5 个席位</div>
+          <ul><li>7 项 Pro 能力</li><li>可绑定指定机器</li></ul>
+        </div>
+      </div>
+      <p class="free-note">
+        购买方式与激活步骤见 <a href="https://github.com/junagent/xiom/blob/main/购买与激活.md">购买与激活</a>。
+        卡密与机器指纹绑定是可选项——不绑定的卡换电脑也能用。
+      </p>
+    </div>
+  </section>
+
+  <section id="start">
+    <div class="wrap">
+      <h2>三步上手</h2>
+      <p class="sub">下载、接一个上游、把地址填进你的客户端。</p>
+      <div class="steps">
+        <div class="step">
+          <div class="n"></div>
+          <div>
+            <h3>装好，看着它起来</h3>
+            <p>安装版双击安装；便携版解压即用（配置跟着 <code>XIOM-data</code> 目录走，可以放 U 盘）。</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="n"></div>
+          <div>
+            <h3>接一个上游</h3>
+            <p>「登录通道」里点登录，浏览器授权完自动接上；或者「聚合渠道」里填一家厂商的 Key。一个就够开始。</p>
+          </div>
+        </div>
+        <div class="step">
+          <div class="n"></div>
+          <div>
+            <h3>把地址填进客户端</h3>
+            <p>Base URL 填本地地址，模型名照抄 <code>/v1/models</code> 里列出来的任意一个。</p>
+            <pre>Base URL:  <b>http://127.0.0.1:8326/v1</b>
+API Key:   （网关页里那串，或自己设）
+Model:     从 /v1/models 里挑一个</pre>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="faq">
+    <div class="wrap">
+      <h2>常见问题</h2>
+      <p class="sub"></p>
+
+      <details>
+        <summary>免费版会过期吗？会突然收费吗？</summary>
+        <p>不会。免费版是完整的软件，功能不阉割、不限期、不弹升级窗。Pro 只是多几项团队能力，不买不影响你现在用的任何东西。</p>
+      </details>
+
+      <details>
+        <summary>授权需要联网验证吗？</summary>
+        <p>不需要。卡密是一段自带签名的字符串，产品里只有公钥。断网、内网、飞行模式都能激活和验证——它不会偷偷回连任何服务器。</p>
+      </details>
+
+      <details>
+        <summary>换电脑了怎么办？</summary>
+        <p>没绑定机器的卡，直接在新电脑上粘贴同一串卡密即可。绑定了机器的卡，把新机器的指纹发过来换签一张。</p>
+      </details>
+
+      <details>
+        <summary>我的 Key 会被上传吗？</summary>
+        <p>不会。凭据存在本机，用系统加密落盘。诊断包里密钥会被替换成占位符。项目没有云端账号体系，也没有任何回传通道。</p>
+      </details>
+
+      <details>
+        <summary>支持哪些客户端？</summary>
+        <p>凡是能填自定义 Base URL 的都能用：Codex、Cline、Cursor、Continue、Cherry Studio、DSH、各种 OpenAI SDK 脚本……协议对口就行。</p>
+      </details>
+
+      <details>
+        <summary>会不会被上游封号？</summary>
+        <p>XIOM 只做本地聚合与调度，不做任何绕过。账号怎么用、用多少，取决于你和上游之间的约定——这部分请自己把握。</p>
+      </details>
+
+      <details>
+        <summary>怎么确认下载的文件没被动过？</summary>
+        <p>每个 Release 都附 <code>SHA256SUMS.txt</code>（安装包哈希）和 <code>ASAR-MANIFEST.txt</code>（asar 内每个文件的哈希 + 整树摘要）。自己从源码构建，跑一遍 <code>npm run checksums</code> 就能逐项比对。</p>
+      </details>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>XIOM · MIT License</span>
+    <a href="https://github.com/junagent/xiom">GitHub</a>
+    <a href="https://github.com/junagent/xiom/releases">所有版本</a>
+    <a href="https://github.com/junagent/xiom/blob/main/购买与激活.md">购买与激活</a>
+    <a href="https://github.com/junagent/xiom/blob/main/XIOM-功能与边界.md">功能与边界</a>
+    <span style="margin-left:auto">第三方模型服务由其各自提供方运营，与本项目无隶属关系。</span>
+  </div>
+</footer>
+
+</body>
+</html>
