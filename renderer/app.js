@@ -1165,5 +1165,288 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   credPoll()
   setInterval(credPoll, 60000)
   new MutationObserver(() => { if (credBox !== null) credShow() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
+
+  // ---- E) 通用上游面板 ---------------------------------------------------------------
+  // 池子只能服务「有账号的人」。这个面板负责另一半：使用者把任意 OpenAI 兼容端点（官方 API、
+  // OpenRouter、本地 vLLM / LM Studio）登记进来，网关按「别名/模型」路由。别名只在 XIOM 内部
+  // 生效，上游看到的始终是它自己的模型名；密钥在这里只以加密形式落盘（和网关主密钥同规格）。
+  let upBox = null
+  let upData = null
+  let upNote = ''
+  let upDraft = null
+  let upKeyEdit = null
+  const upOnKey = (e) => { if (e.key === 'Escape') upClose() }
+  const upClose = () => { if (upBox !== null) { upBox.remove(); upBox = null; document.removeEventListener('keydown', upOnKey) } }
+  const upCall = (body) => fetch('/xiom/upstreams', body === undefined
+    ? { method: 'GET', credentials: 'same-origin', headers: uiHeaders() }
+    : { method: 'POST', credentials: 'same-origin', headers: Object.assign({ 'content-type': 'application/json' }, uiHeaders()), body: JSON.stringify(body) })
+  const upField = (label, value, placeholder, onChange, mono) => {
+    const c = snapColors()
+    const wrap = snapEl('div', 'display:flex;flex-direction:column;gap:2px;flex:1;min-width:0')
+    wrap.appendChild(snapEl('div', 'font:10.5px/1.6 system-ui,sans-serif;color:' + c.dim, label))
+    const input = snapEl('input', 'height:24px;padding:0 7px;box-sizing:border-box;border-radius:6px;border:1px solid ' + c.line +
+      ';background:' + c.btn + ';color:' + c.fg + ';font:' + (mono === true ? '11.5px/1.4 ui-monospace,Consolas,monospace' : '11.5px/1.4 system-ui,sans-serif'))
+    input.type = 'text'
+    input.value = value
+    input.placeholder = placeholder
+    input.addEventListener('input', () => onChange(input.value))
+    wrap.appendChild(input)
+    return wrap
+  }
+  const upDescribe = (e) => {
+    const lc = e.lastCheck ?? null
+    if (lc === null) return '还没检查过'
+    if (lc.ok === true) return '上次检查 ' + snapWhen(lc.at) + ' 连通' + (lc.ms > 0 ? '（' + String(lc.ms) + 'ms）' : '') + (lc.note !== '' && lc.note !== undefined ? ' · ' + String(lc.note) : '')
+    return '上次检查 ' + snapWhen(lc.at) + ' 失败：' + String(lc.error || '原因未知')
+  }
+  const upShow = (note) => {
+    if (note !== undefined) upNote = note
+    if (upBox === null) return
+    const c = snapColors()
+    upBox.innerHTML = ''
+    upBox.style.cssText = 'position:fixed;top:calc(var(--xiom-caption) + 10px);right:14px;z-index:2147482000;' +
+      'width:492px;max-width:calc(100vw - 28px);max-height:calc(100vh - var(--xiom-caption) - 64px);overflow:auto;' +
+      'border:1px solid ' + c.line + ';border-radius:12px;padding:13px 14px 11px;background:' + c.bg + ';color:' + c.fg + ';' +
+      'font:12.5px/1.5 system-ui,sans-serif;box-shadow:0 22px 54px rgba(0,0,0,.5);-webkit-app-region:no-drag'
+    const head = snapEl('div', 'display:flex;align-items:center;gap:8px')
+    head.appendChild(snapEl('div', 'font:600 13px/1.4 system-ui,sans-serif', '通用上游'))
+    head.appendChild(snapEl('div', 'flex:1'))
+    head.appendChild(snapButton(upDraft === null ? '添加' : '取消添加', upDraft === null, () => { upDraft = upDraft === null ? { name: '', alias: '', baseUrl: '', key: '' } : null; upShow('') }))
+    const x = snapEl('button', 'cursor:pointer;border:0;background:none;font-size:16px;line-height:1;padding:0 2px;color:' + c.dim, '×')
+    x.type = 'button'
+    x.setAttribute('aria-label', '关闭上游面板')
+    x.addEventListener('click', upClose)
+    head.appendChild(x)
+    upBox.appendChild(head)
+    upBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:3px 0 9px',
+      '登记任意 OpenAI 兼容端点（官方 API、OpenRouter、本地 vLLM / LM Studio 都行）。登记后按「别名/模型」调用，例如 openai/gpt-4o-mini —— 别名只在 XIOM 内部生效，上游看到的是它自己的模型名。'))
+    if (upNote !== '') upBox.appendChild(snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line + ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif;word-break:break-all', upNote))
+    const sum = upData === null ? null : (upData.summary ?? null)
+    if (sum !== null) {
+      const live = (upData.upstreams ?? []).filter((e) => e.enabled === true && (e.models ?? []).length > 0)
+      upBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin-bottom:8px',
+        String(sum.total) + ' 个已登记 · ' + String(live.length) + ' 个可用 · 共 ' + String(sum.models) + ' 个模型'))
+    }
+    if (upDraft !== null) {
+      const form = snapEl('div', 'border:1px solid ' + c.line + ';border-radius:10px;background:' + c.chip + ';padding:9px 10px;margin-bottom:10px;display:flex;flex-direction:column;gap:7px')
+      const r1 = snapEl('div', 'display:flex;gap:8px')
+      r1.appendChild(upField('名称（随便起）', upDraft.name, '例如 OpenAI 官方', (v) => { upDraft.name = v }))
+      r1.appendChild(upField('别名（调用前缀）', upDraft.alias, '例如 openai', (v) => { upDraft.alias = v.toLowerCase() }, true))
+      form.appendChild(r1)
+      form.appendChild(upField('地址', upDraft.baseUrl, 'https://api.openai.com 或 http://127.0.0.1:1234', (v) => { upDraft.baseUrl = v }, true))
+      form.appendChild(upField('密钥（可空：本地模型通常不需要）', upDraft.key, 'sk-…', (v) => { upDraft.key = v }, true))
+      const save = snapButton('保存并连接', true, upSave)
+      form.appendChild(save)
+      upBox.appendChild(form)
+    }
+    const rows = upData === null ? [] : (upData.upstreams ?? [])
+    if (rows.length === 0) {
+      upBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';padding:10px 0;color:' + c.dim + ';font:12px/1.6 system-ui,sans-serif',
+        '还没有登记任何上游。这不影响账号池 —— 两条路可以同时用：池子的渠道照旧写「渠道:模型」，这里登记的写「别名/模型」。'))
+    }
+    for (const e of rows) {
+      const box = snapEl('div', 'border-top:1px solid ' + c.line + ';padding:9px 0 6px')
+      const row = snapEl('div', 'display:flex;align-items:center;gap:7px')
+      row.appendChild(snapEl('div', 'font:600 12.5px/1.5 system-ui,sans-serif', String(e.name)))
+      row.appendChild(snapEl('div', 'border-radius:999px;padding:0 7px;border:1px solid ' + c.line + ';background:' + c.chip + ';color:' + c.accent + ';font:10.5px/1.7 ui-monospace,Consolas,monospace', String(e.alias) + '/…'))
+      if (e.enabled !== true) row.appendChild(snapEl('div', 'border-radius:999px;padding:0 6px;background:' + c.chip + ';color:' + c.danger + ';font:10.5px/1.7 system-ui,sans-serif', '已停用'))
+      if (e.hasKey !== true) row.appendChild(snapEl('div', 'border-radius:999px;padding:0 6px;background:' + c.chip + ';color:' + c.dim + ';font:10.5px/1.7 system-ui,sans-serif', '无密钥'))
+      row.appendChild(snapEl('div', 'flex:1'))
+      box.appendChild(row)
+      box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.5 ui-monospace,Consolas,monospace;word-break:break-all', String(e.baseUrl)))
+      const modelList = e.models ?? []
+      box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.55 system-ui,sans-serif',
+        (modelList.length === 0 ? '没读到模型' : String(modelList.length) + ' 个模型：' + modelList.slice(0, 3).join('、') + (modelList.length > 3 ? ' 等' : '')) + ' · ' + upDescribe(e)))
+      const acts = snapEl('div', 'display:flex;gap:6px;margin-top:5px;flex-wrap:wrap')
+      acts.appendChild(snapButton('测试', false, () => upAct(e.id, 'test', '正在用 ' + (modelList[0] ?? '第一个模型') + ' 试一次…')))
+      acts.appendChild(snapButton('刷新模型', false, () => upAct(e.id, 'refresh', '正在重新读取模型列表…')))
+      acts.appendChild(snapButton(e.enabled === true ? '停用' : '启用', false, () => upAct(e.id, 'enabled', '正在改状态…', e.enabled !== true)))
+      acts.appendChild(snapButton('改密钥', false, () => { upKeyEdit = { id: e.id, value: '' }; upShow('') }))
+      acts.appendChild(snapButton('删除', false, () => upRemove(e)))
+      box.appendChild(acts)
+      if (upKeyEdit !== null && upKeyEdit.id === e.id) {
+        const kr = snapEl('div', 'display:flex;gap:6px;margin-top:6px;align-items:flex-end')
+        kr.appendChild(upField('新密钥（留空保存＝清掉密钥）', upKeyEdit.value, 'sk-…', (v) => { upKeyEdit.value = v }, true))
+        kr.appendChild(snapButton('保存', true, () => upSaveKey(e.id)))
+        box.appendChild(kr)
+      }
+      upBox.appendChild(box)
+    }
+    if (upData !== null) upBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:6px;padding-top:7px;color:' + c.dim + ';font:10.5px/1.6 ui-monospace,Consolas,monospace;word-break:break-all', String(upData.file ?? '')))
+  }
+  const upLoad = (note) => upCall().then((r) => r.json())
+    .then((d) => { if (d.ok !== true) return upShow('读取失败：' + String(d.error ?? '未知错误')); upData = d; upShow(note === undefined ? '' : note) })
+    .catch((e) => upShow('读取失败：' + String(e && e.message || e)))
+  const upSave = () => {
+    if (upDraft === null) return
+    upShow('正在保存并连接上游…')
+    upCall(Object.assign({ action: 'add' }, upDraft)).then((r) => r.json()).then((d) => {
+      if (d.ok !== true) return upShow('保存失败：' + String(d.error ?? '未知错误'))
+      upData = d
+      upDraft = null
+      const added = d.upstream ?? null
+      const n = added === null ? 0 : (added.models ?? []).length
+      const ok = added !== null && added.lastCheck !== null && added.lastCheck !== undefined && added.lastCheck.ok === true
+      upShow('已添加「' + String(added === null ? '' : added.name) + '」。' + (ok
+        ? ('读到 ' + String(n) + ' 个模型，现在可以用 ' + String(added.alias) + '/模型名 调用。')
+        : '但还没连上 —— 看下面那行的原因，改完点「测试」。'))
+    }).catch((e) => upShow('保存失败：' + String(e && e.message || e)))
+  }
+  const upSaveKey = (id) => {
+    if (upKeyEdit === null) return
+    const value = upKeyEdit.value
+    upShow('正在保存密钥…')
+    upCall({ action: 'update', id: id, key: value }).then((r) => r.json()).then((d) => {
+      if (d.ok !== true) return upShow('保存失败：' + String(d.error ?? '未知错误'))
+      upData = d
+      upKeyEdit = null
+      upShow(value === '' ? '密钥已清掉。' : '密钥已更新（只在磁盘上以加密形式保存）。点「测试」确认能连上。')
+    }).catch((e) => upShow('保存失败：' + String(e && e.message || e)))
+  }
+  const upAct = (id, action, pending, enabled) => {
+    upShow(pending)
+    const body = { action: action, id: id }
+    if (enabled !== undefined) body.enabled = enabled
+    upCall(body).then((r) => r.json()).then((d) => {
+      if (d.ok !== true) return upShow('操作失败：' + String(d.error ?? '未知错误'))
+      upData = d
+      const chk = d.check ?? null
+      if (chk === null) return upShow(action === 'remove' ? '已删除。' : '已更新。')
+      upShow(chk.ok === true
+        ? ('连通' + (chk.ms > 0 ? '（' + String(chk.ms) + 'ms）' : '') + (chk.note !== '' && chk.note !== undefined ? '：' + String(chk.note) : '。'))
+        : ('没连上：' + String(chk.error || '原因未知')))
+    }).catch((e) => upShow('操作失败：' + String(e && e.message || e)))
+  }
+  const upRemove = (entry) => {
+    if (window.confirm('删掉上游「' + String(entry.name) + '」？它下面的模型会立刻从 /v1/models 里消失。') !== true) return
+    upAct(entry.id, 'remove', '正在删除…')
+  }
+  const upOpen = () => {
+    if (upBox !== null) return upClose()
+    checkClose()
+    upBox = snapEl('div', '')
+    upBox.id = 'xiom-up-panel'
+    upNote = '正在读取…'
+    upData = null
+    upShow()
+    document.body.appendChild(upBox)
+    document.addEventListener('keydown', upOnKey)
+    upLoad('')
+  }
+  const upTrigger = document.getElementById('xiom-up')
+  if (upTrigger !== null) upTrigger.addEventListener('click', (e) => { e.preventDefault(); upOpen() })
+  new MutationObserver(() => { if (upBox !== null) upShow() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
+
+  // ---- F) 自检面板：装完第一件事 -------------------------------------------------------
+  // 六项：模型来源、网关监听、调用密钥、账号池连通、通用上游、模型目录。每项失败都带一个
+  // 能直接点过去的按钮 —— 陌生人不该靠猜哪一页能修。
+  let checkBox = null
+  let checkData = null
+  let checkNote = ''
+  const checkOnKey = (e) => { if (e.key === 'Escape') checkClose() }
+  const checkClose = () => { if (checkBox !== null) { checkBox.remove(); checkBox = null; document.removeEventListener('keydown', checkOnKey) } }
+  const checkTab = (label) => {
+    const shells = Array.from(document.querySelectorAll('nav, aside'))
+    const roots = shells.length > 0 ? shells : [document.body]
+    const nodes = roots.flatMap((r) => Array.from(r.querySelectorAll('button, a, [role="tab"], [role="button"], li')))
+    const exact = nodes.find((n) => (n.textContent || '').trim() === label)
+    const target = exact ?? nodes.find((n) => (n.textContent || '').indexOf(label) !== -1)
+    if (target === undefined) return false
+    target.click()
+    return true
+  }
+  const checkFix = (fix) => {
+    if (fix === null || fix === undefined) return
+    const kind = String(fix.kind ?? '')
+    const label = String(fix.tab ?? '')
+    if (kind === 'panel') { checkClose(); return upOpen() }
+    const moved = checkTab(label)
+    checkClose()
+    if (moved !== true) checkOpen('没找到「' + label + '」这一页，请从左侧栏手动打开。')
+  }
+  const checkDot = (ok, skipped) => 'width:7px;height:7px;border-radius:999px;flex:none;margin-top:6px;background:' + (skipped === true ? snapColors().dim : (ok === true ? snapColors().accent : snapColors().danger))
+  const checkShow = () => {
+    if (checkBox === null) return
+    const c = snapColors()
+    checkBox.innerHTML = ''
+    checkBox.style.cssText = 'position:fixed;top:calc(var(--xiom-caption) + 10px);right:14px;z-index:2147482000;' +
+      'width:466px;max-width:calc(100vw - 28px);max-height:calc(100vh - var(--xiom-caption) - 64px);overflow:auto;' +
+      'border:1px solid ' + c.line + ';border-radius:12px;padding:13px 14px 11px;background:' + c.bg + ';color:' + c.fg + ';' +
+      'font:12.5px/1.5 system-ui,sans-serif;box-shadow:0 22px 54px rgba(0,0,0,.5);-webkit-app-region:no-drag'
+    const head = snapEl('div', 'display:flex;align-items:center;gap:8px')
+    head.appendChild(snapEl('div', 'font:600 13px/1.4 system-ui,sans-serif', '自检'))
+    if (checkData !== null) head.appendChild(snapEl('div', 'border-radius:999px;padding:0 7px;border:1px solid ' + c.line + ';background:' + c.chip + ';color:' + (checkData.ok === true ? c.accent : c.danger) + ';font:10.5px/1.7 system-ui,sans-serif', checkData.ok === true ? '全部通过' : '有待处理'))
+    head.appendChild(snapEl('div', 'flex:1'))
+    head.appendChild(snapButton('重新检查', true, () => checkLoad('正在检查…')))
+    const x = snapEl('button', 'cursor:pointer;border:0;background:none;font-size:16px;line-height:1;padding:0 2px;color:' + c.dim, '×')
+    x.type = 'button'
+    x.setAttribute('aria-label', '关闭自检面板')
+    x.addEventListener('click', checkClose)
+    head.appendChild(x)
+    checkBox.appendChild(head)
+    checkBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:3px 0 9px',
+      '装完先跑这一遍：模型来源、网关监听、调用密钥、账号池连通、通用上游、模型目录。哪项红就点那项右边的按钮。'))
+    if (checkNote !== '') checkBox.appendChild(snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line + ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif', checkNote))
+    if (checkData !== null) {
+      for (const row of (checkData.checks ?? [])) {
+        const line = snapEl('div', 'display:flex;gap:8px;border-top:1px solid ' + c.line + ';padding:8px 0 6px')
+        line.appendChild(snapEl('div', checkDot(row.ok, row.skipped)))
+        const body = snapEl('div', 'flex:1;min-width:0')
+        body.appendChild(snapEl('div', 'font:600 12px/1.5 system-ui,sans-serif', String(row.title ?? '')))
+        body.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.55 system-ui,sans-serif;word-break:break-word', String(row.detail ?? '')))
+        line.appendChild(body)
+        if (row.fix !== null && row.fix !== undefined) {
+          const btn = snapButton(String(row.fix.label ?? '去处理'), false, () => checkFix(row.fix))
+          btn.style.flex = 'none'
+          btn.style.alignSelf = 'center'
+          line.appendChild(btn)
+        }
+        checkBox.appendChild(line)
+      }
+      const sum = checkData.summary ?? null
+      if (sum !== null) {
+        const up = sum.upstreams ?? null
+        checkBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:6px;padding-top:7px;color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif',
+          '账号 ' + String(sum.accounts ?? 0) + '（有效 ' + String(sum.accountsLive ?? 0) + '）· 上游 ' + String(up === null ? 0 : up.total) + ' 个（模型 ' + String(up === null ? 0 : up.models) + '）· 网关 ' + (sum.gateway === true ? '在监听' : '没在监听') + ' · 密钥 ' + String(sum.keys ?? 0) + ' 个'))
+      }
+      checkBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-top:5px', '客户端地址：http://127.0.0.1:8326/v1（密钥在「网关」页生成，OpenAI / Responses / Anthropic 三种协议都吃）'))
+    }
+  }
+  const checkLoad = (note) => {
+    if (note !== undefined) checkNote = note
+    checkShow()
+    fetch('/xiom/selfcheck', { credentials: 'same-origin' }).then((r) => r.json())
+      .then((d) => { checkData = d; checkNote = ''; checkShow() })
+      .catch((e) => { checkNote = '自检失败：' + String(e && e.message || e); checkShow() })
+  }
+  const checkOpen = (note) => {
+    if (checkBox !== null) return checkClose()
+    upClose()
+    checkBox = snapEl('div', '')
+    checkBox.id = 'xiom-check-panel'
+    checkData = null
+    checkNote = note === undefined ? '正在检查…' : note
+    checkShow()
+    document.body.appendChild(checkBox)
+    document.addEventListener('keydown', checkOnKey)
+    checkLoad()
+  }
+  const checkTrigger = document.getElementById('xiom-check')
+  if (checkTrigger !== null) checkTrigger.addEventListener('click', (e) => { e.preventDefault(); checkOpen() })
+  new MutationObserver(() => { if (checkBox !== null) checkShow() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
+  /* First run only: a stranger whose install has neither a logged-in channel nor an upstream gets
+     one nudge with the two ways out, instead of an empty model list and no explanation. */
+  const xiomFirstRun = () => {
+    let welcomed = null
+    try { welcomed = window.localStorage.getItem('xiom.welcome') } catch { welcomed = '1' }
+    if (welcomed !== null) return
+    fetch('/xiom/selfcheck', { credentials: 'same-origin' }).then((r) => r.json()).then((d) => {
+      try { window.localStorage.setItem('xiom.welcome', '1') } catch {}
+      const source = (d.checks ?? []).find((row) => row.id === 'source')
+      if (source === undefined || source.ok === true) return
+      checkOpen('先花一分钟把第 1 项解决：现在既没有登录过的渠道账号，也没有添加通用上游，网关没有模型可转发。两条路选一条 —— 点右边那个按钮，或者顶栏「上游」自己填一个 API 地址。')
+    }).catch(() => {})
+  }
+  setTimeout(xiomFirstRun, 2000)
   window.__xdpool = { plugin, slots, settingsScope }
 })()

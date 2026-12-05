@@ -76,6 +76,7 @@
       "repair-accounts.mjs",
       "gateway.mjs",
       "snapshot.mjs",
+    "upstreams.mjs",
       "usage.mjs",
       "catalog.mjs",
       "accounts.mjs",

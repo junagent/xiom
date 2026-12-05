@@ -1,0 +1,339 @@
+/** XIOM — 通用上游（直连）注册表。
+ *
+ * 到 P1 之前 XIOM 只有一个上游：池子自己的 OpenAI 兼容中继。开源版要能被"没有池子账号"的人
+ * 用起来，所以这里允许用户登记任意 OpenAI 兼容端点（官方 API、OpenRouter、自建 vLLM、LM Studio
+ * 等），由网关按模型别名前缀路由。它们与池子并存：池子的模型照旧用 `渠道:模型`，直连上游的
+ * 模型写成 `别名/模型`（例如 `openai/gpt-4o-mini`）。
+ *
+ * 密钥落盘的规矩和网关主密钥一致：只用宿主注入的 seal()（safeStorage/DPAPI）加密后存
+ * `dpapi:v1:<base64>`，明文只在内存里；读不出来的密文视为没有密钥，不静默降级成明文。
+ * 纯 Node，不 import electron —— 宿主把加解密与日志注入进来，这样它可以被单测。
+ */
+import { readFileSync, writeFileSync, mkdirSync, existsSync, renameSync } from 'node:fs'
+import { dirname } from 'node:path'
+import { createHash } from 'node:crypto'
+import { request as httpRequest } from 'node:http'
+import { request as httpsRequest } from 'node:https'
+
+const ENC_PREFIX = 'dpapi:v1:'
+const ALIAS_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/
+const VERSION = 1
+
+const text = (value, max = 300) => (typeof value === 'string' ? value.trim().slice(0, max) : '')
+
+/** Trim a user-typed endpoint into a base we can append `/v1/...` to. */
+export function normaliseBase(raw) {
+  const value = text(raw, 400).replace(/\s+/g, '')
+  if (value === '') return ''
+  let url = null
+  try { url = new URL(value) } catch { return '' }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+  let path = url.pathname.replace(/\/+$/, '')
+  path = path.replace(/\/v1$/i, '')
+  return url.origin + path
+}
+
+const idOf = (seed) => 'u_' + createHash('sha256').update(String(seed)).digest('hex').slice(0, 10)
+
+export function createUpstreams(options = {}) {
+  const file = String(options.file ?? '')
+  const seal = typeof options.seal === 'function' ? options.seal : () => ''
+  const unseal = typeof options.unseal === 'function' ? options.unseal : () => ''
+  const log = typeof options.log === 'function' ? options.log : () => {}
+  /* id -> plaintext key. Decrypted once at load; never written anywhere except through seal(). */
+  const secrets = new Map()
+  let doc = { version: VERSION, upstreams: [] }
+
+  const load = () => {
+    secrets.clear()
+    if (file === '' || !existsSync(file)) { doc = { version: VERSION, upstreams: [] }; return doc }
+    try {
+      const parsed = JSON.parse(readFileSync(file, 'utf8'))
+      const list = Array.isArray(parsed?.upstreams) ? parsed.upstreams : []
+      doc = {
+        version: VERSION,
+        upstreams: list
+          .filter((u) => typeof u?.id === 'string' && u.id !== '')
+          .map((u) => ({
+            id: u.id,
+            name: text(u.name, 60) || u.id,
+            alias: text(u.alias, 40).toLowerCase(),
+            baseUrl: normaliseBase(u.baseUrl),
+            keyEnc: typeof u.keyEnc === 'string' ? u.keyEnc : '',
+            models: Array.isArray(u.models) ? u.models.map((m) => text(m, 200)).filter((m) => m !== '') : [],
+            enabled: u.enabled !== false,
+            createdAt: Number(u.createdAt) || 0,
+            lastCheck: u.lastCheck && typeof u.lastCheck === 'object' ? u.lastCheck : null,
+          })),
+      }
+      for (const entry of doc.upstreams) {
+        if (entry.keyEnc.startsWith(ENC_PREFIX)) {
+          try { secrets.set(entry.id, unseal(entry.keyEnc.slice(ENC_PREFIX.length))) }
+          catch (e) { log('上游 ' + entry.alias + ' 的密钥无法解密：' + String(e?.message ?? e)) }
+        }
+      }
+    } catch (e) {
+      log('上游配置读取失败，按空表处理：' + String(e?.message ?? e))
+      doc = { version: VERSION, upstreams: [] }
+    }
+    return doc
+  }
+
+  const save = () => {
+    if (file === '') return
+    mkdirSync(dirname(file), { recursive: true })
+    const tmp = file + '.tmp'
+    writeFileSync(tmp, JSON.stringify(doc, null, 2))
+    renameSync(tmp, file)
+  }
+
+  const keyOf = (entry) => secrets.get(entry.id) ?? ''
+  const wrapKey = (plain) => {
+    if (plain === '') return ''
+    const enc = seal(plain)
+    if (typeof enc !== 'string' || enc === '') {
+      /* Refusing to store is the honest failure: a plaintext key on disk is exactly what the
+         gateway key migration removed. The caller reports it instead of leaking it. */
+      throw new Error('这个系统上无法加密保存密钥（safeStorage 不可用）')
+    }
+    return ENC_PREFIX + enc
+  }
+
+  const find = (id) => doc.upstreams.find((u) => u.id === id) ?? null
+  const byAlias = (alias) => doc.upstreams.find((u) => u.alias === alias) ?? null
+
+  /** What the UI may see: never the key itself, only whether one is stored. */
+  const view = (entry) => ({
+    id: entry.id,
+    name: entry.name,
+    alias: entry.alias,
+    baseUrl: entry.baseUrl,
+    enabled: entry.enabled,
+    models: entry.models.slice(),
+    hasKey: keyOf(entry) !== '',
+    createdAt: entry.createdAt,
+    lastCheck: entry.lastCheck,
+  })
+
+  const list = () => doc.upstreams.map(view)
+
+  /** alias/model -> { base, key, model, alias } ; null when the model is not ours to route. */
+  const resolve = (model) => {
+    if (typeof model !== 'string' || model === '') return null
+    const cut = model.indexOf('/')
+    if (cut <= 0) return null
+    const alias = model.slice(0, cut).toLowerCase()
+    const entry = byAlias(alias)
+    if (entry === null || !entry.enabled || entry.baseUrl === '') return null
+    const real = model.slice(cut + 1)
+    if (real === '') return null
+    return { base: entry.baseUrl, key: keyOf(entry), model: real, alias: entry.alias, id: entry.id }
+  }
+
+  /** Every model the direct upstreams advertise, in /v1/models shape. */
+  const models = () => {
+    const out = []
+    for (const entry of doc.upstreams) {
+      if (!entry.enabled || entry.baseUrl === '') continue
+      for (const model of entry.models) {
+        out.push({
+          id: entry.alias + '/' + model,
+          object: 'model',
+          created: Math.floor(entry.createdAt / 1000) || 0,
+          owned_by: entry.alias,
+          xiom_direct: { upstream: entry.id, name: entry.name, model },
+        })
+      }
+    }
+    return out
+  }
+
+  const call = (method, url, headers, body, timeoutMs = 15000) => new Promise((resolve) => {
+    let target = null
+    try { target = new URL(url) } catch { resolve({ code: 0, text: '', error: '地址无效' }); return }
+    const lib = target.protocol === 'https:' ? httpsRequest : httpRequest
+    const started = Date.now()
+    let settled = false
+    const finish = (result) => { if (settled) return; settled = true; resolve({ ...result, ms: Date.now() - started }) }
+    let req = null
+    try {
+      req = lib({ hostname: target.hostname, port: target.port, path: target.pathname + target.search, method, headers }, (res) => {
+        const chunks = []
+        res.on('data', (c) => chunks.push(c))
+        res.on('end', () => finish({ code: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8'), error: '' }))
+        res.on('error', (e) => finish({ code: 0, text: '', error: String(e?.message ?? e) }))
+      })
+    } catch (e) { finish({ code: 0, text: '', error: String(e?.message ?? e) }); return }
+    req.setTimeout(timeoutMs, () => { try { req.destroy(new Error('超时 ' + Math.round(timeoutMs / 1000) + 's')) } catch {} })
+    req.on('error', (e) => finish({ code: 0, text: '', error: String(e?.message ?? e) }))
+    if (typeof body === 'string' && body !== '') req.end(body)
+    else req.end()
+  })
+
+  const headersFor = (key) => {
+    const headers = { accept: 'application/json' }
+    if (key !== '') headers.authorization = 'Bearer ' + key
+    return headers
+  }
+
+  /** Ask the endpoint what it serves. Returns the id list (does not persist). */
+  const discover = async (id) => {
+    const entry = find(id)
+    if (entry === null) throw new Error('没有这个上游')
+    const key = keyOf(entry)
+    const answer = await call('GET', entry.baseUrl + '/v1/models', headersFor(key))
+    if (answer.code === 0) throw new Error(answer.error || '连不上')
+    if (answer.code >= 400) {
+      let detail = ''
+      try { detail = String(JSON.parse(answer.text)?.error?.message ?? '').slice(0, 160) } catch {}
+      throw new Error('HTTP ' + answer.code + (detail === '' ? '' : '：' + detail))
+    }
+    let parsed = null
+    try { parsed = JSON.parse(answer.text) } catch { throw new Error('返回的不是 JSON') }
+    const rows = Array.isArray(parsed?.data) ? parsed.data : (Array.isArray(parsed) ? parsed : [])
+    const ids = rows.map((row) => text(typeof row === 'string' ? row : row?.id, 200)).filter((m) => m !== '')
+    return { models: [...new Set(ids)], ms: answer.ms }
+  }
+
+  const test = async (id) => {
+    const entry = find(id)
+    if (entry === null) throw new Error('没有这个上游')
+    const key = keyOf(entry)
+    const model = entry.models[0] ?? ''
+    if (model === '') {
+      const found = await discover(id)
+      return { ok: true, ms: found.ms, models: found.models.length, sample: '', note: '已连上，读取到 ' + found.models.length + ' 个模型' }
+    }
+    const payload = JSON.stringify({ model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8, stream: false })
+    const headers = { ...headersFor(key), 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }
+    const answer = await call('POST', entry.baseUrl + '/v1/chat/completions', headers, payload, 30000)
+    if (answer.code === 0) return { ok: false, ms: answer.ms, models: entry.models.length, sample: '', error: answer.error || '连不上' }
+    if (answer.code >= 400) {
+      let detail = ''
+      try { detail = String(JSON.parse(answer.text)?.error?.message ?? '').slice(0, 160) } catch {}
+      return { ok: false, ms: answer.ms, models: entry.models.length, sample: '', error: 'HTTP ' + answer.code + (detail === '' ? '' : '：' + detail) }
+    }
+    let sample = ''
+    try {
+      const parsed = JSON.parse(answer.text)
+      const message = parsed?.choices?.[0]?.message ?? {}
+      sample = text(typeof message.content === 'string' ? message.content : '', 60)
+    } catch {}
+    return { ok: true, ms: answer.ms, models: entry.models.length, sample, note: '连通，' + model + ' 已应答' }
+  }
+
+  const stamp = (entry, result) => {
+    entry.lastCheck = { at: Date.now(), ok: result?.ok === true, ms: Number(result?.ms) || 0, error: text(result?.error, 200), note: text(result?.note, 200) }
+  }
+
+  const add = async (input = {}) => {
+    const baseUrl = normaliseBase(input.baseUrl)
+    if (baseUrl === '') throw new Error('填一个 http(s):// 开头的地址')
+    const alias = text(input.alias, 40).toLowerCase()
+    if (!ALIAS_RE.test(alias)) throw new Error('别名只能用 a-z 0-9 - _，以字母或数字开头，最长 32')
+    if (byAlias(alias) !== null) throw new Error('别名 ' + alias + ' 已经用过')
+    const name = text(input.name, 60) || alias
+    const key = text(input.key, 400)
+    const entry = {
+      id: idOf(alias + '|' + Date.now() + '|' + Math.random()), name, alias, baseUrl,
+      keyEnc: key === '' ? '' : wrapKey(key), models: [], enabled: true, createdAt: Date.now(), lastCheck: null,
+    }
+    if (key !== '') secrets.set(entry.id, key)
+    const supplied = Array.isArray(input.models) ? input.models : text(input.models, 2000).split(/[\n,]/)
+    entry.models = [...new Set(supplied.map((m) => text(m, 200)).filter((m) => m !== ''))]
+    doc.upstreams.push(entry)
+    try {
+      if (entry.models.length === 0) {
+        const found = await discover(entry.id)
+        entry.models = found.models
+        stamp(entry, { ok: true, ms: found.ms, note: '已连通，读取到 ' + found.models.length + ' 个模型' })
+      } else {
+        const checked = await test(entry.id)
+        stamp(entry, checked)
+      }
+    } catch (e) {
+      /* A wrong key or a typo'd host must not lose the row: the user fixes it in place. */
+      stamp(entry, { ok: false, error: String(e?.message ?? e) })
+    }
+    save()
+    return view(entry)
+  }
+
+  const update = async (id, patch = {}) => {
+    const entry = find(id)
+    if (entry === null) throw new Error('没有这个上游')
+    if (patch.name !== undefined) entry.name = text(patch.name, 60) || entry.name
+    if (patch.alias !== undefined) {
+      const alias = text(patch.alias, 40).toLowerCase()
+      if (!ALIAS_RE.test(alias)) throw new Error('别名只能用 a-z 0-9 - _，以字母或数字开头，最长 32')
+      const other = byAlias(alias)
+      if (other !== null && other.id !== entry.id) throw new Error('别名 ' + alias + ' 已经用过')
+      entry.alias = alias
+    }
+    if (patch.baseUrl !== undefined) {
+      const baseUrl = normaliseBase(patch.baseUrl)
+      if (baseUrl === '') throw new Error('填一个 http(s):// 开头的地址')
+      entry.baseUrl = baseUrl
+    }
+    if (patch.enabled !== undefined) entry.enabled = patch.enabled !== false
+    if (typeof patch.key === 'string' && patch.key !== '') {
+      entry.keyEnc = wrapKey(text(patch.key, 400))
+      secrets.set(entry.id, text(patch.key, 400))
+    }
+    if (patch.clearKey === true) { entry.keyEnc = ''; secrets.delete(entry.id) }
+    if (patch.models !== undefined) {
+      const list = Array.isArray(patch.models) ? patch.models : text(patch.models, 2000).split(/[\n,]/)
+      entry.models = [...new Set(list.map((m) => text(m, 200)).filter((m) => m !== ''))]
+    }
+    save()
+    return view(entry)
+  }
+
+  const remove = (id) => {
+    const before = doc.upstreams.length
+    doc.upstreams = doc.upstreams.filter((u) => u.id !== id)
+    secrets.delete(id)
+    if (doc.upstreams.length === before) throw new Error('没有这个上游')
+    save()
+    return true
+  }
+
+  const setEnabled = (id, on) => update(id, { enabled: on !== false })
+
+  /** Refresh the model list from the endpoint and remember the result. */
+  const refresh = async (id) => {
+    const entry = find(id)
+    if (entry === null) throw new Error('没有这个上游')
+    try {
+      const found = await discover(id)
+      entry.models = found.models
+      const checked = entry.models.length === 0 ? { ok: false, error: '端点没有列出任何模型' } : { ok: true, ms: found.ms, note: '读取到 ' + found.models.length + ' 个模型' }
+      stamp(entry, checked)
+      save()
+      return { upstream: view(entry), check: entry.lastCheck }
+    } catch (e) {
+      stamp(entry, { ok: false, error: String(e?.message ?? e) })
+      save()
+      throw e
+    }
+  }
+
+  const check = async (id) => {
+    const entry = find(id)
+    if (entry === null) throw new Error('没有这个上游')
+    const result = await test(id)
+    stamp(entry, result)
+    save()
+    return { upstream: view(entry), check: entry.lastCheck, detail: result }
+  }
+
+  /** A one-line summary for the self-check panel and the tray. */
+  const summary = () => {
+    const total = doc.upstreams.length
+    const usable = doc.upstreams.filter((u) => u.enabled && u.baseUrl !== '' && u.models.length > 0).length
+    return { total, usable, models: models().length }
+  }
+
+  load()
+  return { file, load, list, view: (id) => { const e = find(id); return e === null ? null : view(e) }, add, update, remove, setEnabled, refresh, check, discover, resolve, models, summary }
+}

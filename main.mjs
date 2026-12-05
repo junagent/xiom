@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { randomBytes, createHash } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
 import { createServer } from 'node:net'
+import { request as httpRequest } from 'node:http'
 import { startBackend, enableRelay } from './backend.mjs'
 import { createGateway } from './gateway.mjs'
 import { createSnapshots, defaultFiles } from './snapshot.mjs'
@@ -13,6 +14,7 @@ import { createUsage } from './usage.mjs'
 import { createCatalog } from './catalog.mjs'
 import { createCapabilities, packRpc } from './capabilities.mjs'
 import { createAccounts } from './accounts.mjs'
+import { createUpstreams } from './upstreams.mjs'
 import { renderModels, syncProfile, readTable, driftOf } from './dsh-models.mjs'
 
 const HERE = dirname(fileURLToPath(import.meta.url))
@@ -203,6 +205,8 @@ let gateway = null
 // the per-channel usage table cannot be rebuilt once a plugin write replaces them.
 let snapshots = null
 let snapshotTimer = null
+/* 通用上游（直连）：用户自己登记的 OpenAI 兼容端点，让 XIOM 在没有账号池的情况下也能转发。 */
+let upstreams = null
 /* ① the call ledger (per-day JSONL) and ② the model catalogue (learned capabilities). Both are
    sidecars in the XIOM data dir: the pool owns settings.json and rewrites it wholesale. */
 let usage = null
@@ -313,6 +317,19 @@ async function boot() {
   try { snapshots.create('boot') } catch (e) { console.warn('[xiom] boot snapshot failed', e?.message) }
   snapshotTimer = setInterval(() => { try { snapshots.auto() } catch {} }, 120000)
   if (typeof snapshotTimer.unref === 'function') snapshotTimer.unref()
+
+  // ---- 通用上游（直连） -------------------------------------------------------------------
+  // Until now the pool was the only upstream: a fresh install with no logged-in channel had nothing
+  // to route to. This sidecar lets the user register any OpenAI-compatible endpoint (official API,
+  // OpenRouter, a local vLLM / LM Studio). The gateway routes model ids written as 别名/模型
+  // (see routeFor in gateway.mjs). Keys use the same rule as the gateway key: safeStorage on disk,
+  // plaintext only in this process's memory, and a store that cannot seal refuses to save.
+  upstreams = createUpstreams({
+    file: join(dataDir, 'upstreams.json'),
+    seal: (plain) => (sealAvailable() ? safeStorage.encryptString(plain).toString('base64') : ''),
+    unseal: (b64) => safeStorage.decryptString(Buffer.from(b64, 'base64')),
+    log: (line) => console.warn('[xiom] ' + line),
+  })
 
   // ---- ① 用量账本 + ② 模型能力目录 ------------------------------------------------------
   // The pool's 渠道明细 page keeps the last 2000 calls in memory and forgets them on restart, so it
@@ -434,6 +451,119 @@ async function boot() {
     json(res, 200, { theme, overlay: captionOverlay(), surface: captionLight ? SURFACE_LIGHT : SURFACE, window: !!(win && !win.isDestroyed()) })
   }})
 
+  // ---- 通用上游（直连）控制面 -------------------------------------------------------------
+  // The panel that owns this lives in the caption strip (renderer/app.js), not in the pool's React
+  // tree: the pool has no concept of an upstream that is not itself.
+  ws.register({ kind: 'exact', path: '/xiom/upstreams', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (upstreams === null) return json(res, 503, { error: '上游注册表还没就绪' })
+    if (req.method === 'GET') return json(res, 200, { ok: true, file: upstreams.file, summary: upstreams.summary(), upstreams: upstreams.list() })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = []
+    for await (const c of req) chunks.push(c)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    const action = String(patch.action ?? '').trim()
+    const id = String(patch.id ?? '').trim()
+    try {
+      if (action === 'add') {
+        const entry = await upstreams.add(patch)
+        return json(res, 200, { ok: true, upstream: entry, summary: upstreams.summary(), upstreams: upstreams.list() })
+      }
+      if (action === 'update') {
+        const entry = await upstreams.update(id, patch)
+        return json(res, 200, { ok: true, upstream: entry, summary: upstreams.summary(), upstreams: upstreams.list() })
+      }
+      if (action === 'remove') {
+        upstreams.remove(id)
+        return json(res, 200, { ok: true, summary: upstreams.summary(), upstreams: upstreams.list() })
+      }
+      if (action === 'enabled') {
+        const entry = upstreams.setEnabled(id, patch.enabled !== false)
+        return json(res, 200, { ok: true, upstream: entry, summary: upstreams.summary(), upstreams: upstreams.list() })
+      }
+      if (action === 'refresh') {
+        const answer = await upstreams.refresh(id)
+        return json(res, 200, { ok: true, ...answer, summary: upstreams.summary(), upstreams: upstreams.list() })
+      }
+      if (action === 'test') {
+        const answer = await upstreams.check(id)
+        return json(res, 200, { ok: true, ...answer, summary: upstreams.summary(), upstreams: upstreams.list() })
+      }
+      return json(res, 400, { error: 'unknown action: ' + action })
+    } catch (e) { return json(res, 400, { error: String(e?.message ?? e) }) }
+  }})
+
+  // ---- 冷启动自检 -------------------------------------------------------------------------
+  // What a stranger needs after installing: is anything configured at all, is the gate listening,
+  // is there a key, can the upstream answer, and does the model list have anything in it. Each
+  // failing row carries the page that fixes it.
+  const poolModelsNow = async () => {
+    const port = (relay && relay.port) || RELAY_PORT
+    const headers = { accept: 'application/json' }
+    if (relay && relay.key) headers.authorization = 'Bearer ' + relay.key
+    const answer = await new Promise((resolve) => {
+      let call = null
+      try {
+        call = httpRequest({ hostname: '127.0.0.1', port, path: '/v1/models', method: 'GET', headers }, (up) => {
+          const chunks = []
+          up.on('data', (c) => chunks.push(c))
+          up.on('end', () => resolve({ code: up.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8'), error: '' }))
+        })
+      } catch (e) { resolve({ code: 0, text: '', error: String(e?.message ?? e) }); return }
+      call.on('error', (e) => resolve({ code: 0, text: '', error: String(e?.message ?? e) }))
+      call.setTimeout(8000, () => { try { call.destroy(new Error('timeout')) } catch {} })
+      call.end()
+    })
+    if (answer.code === 0) return { ok: false, note: '连不上池子中继：' + (answer.error || '未知原因'), count: 0 }
+    if (answer.code >= 400) return { ok: false, note: '池子中继回了 HTTP ' + answer.code, count: 0 }
+    let count = 0
+    try { const parsed = JSON.parse(answer.text); count = Array.isArray(parsed?.data) ? parsed.data.length : 0 } catch { return { ok: false, note: '中继返回的不是 JSON', count: 0 } }
+    return { ok: true, note: '中继列出 ' + count + ' 个模型', count }
+  }
+  ws.register({ kind: 'exact', path: '/xiom/selfcheck', handler: async (req, res) => {
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    const checks = []
+    const push = (row) => checks.push({ ok: false, skipped: false, fix: null, ...row })
+    let accountSnap = null
+    try { accountSnap = accounts === null ? null : accounts.snapshot() } catch {}
+    const total = accountSnap?.counts?.total ?? 0
+    const live = accountSnap?.counts?.ok ?? 0
+    const up = upstreams === null ? { total: 0, usable: 0, models: 0 } : upstreams.summary()
+    const gwOn = gateway !== null && gateway.state.enabled === true && gateway.state.error === ''
+    const extraKeys = (keysDoc?.keys ?? []).filter((k) => k?.enabled !== false).length
+    const hasKey = gateway !== null && (gateway.state.key !== '' || extraKeys > 0)
+    push({ id: 'source', title: '模型来源', ok: total > 0 || up.usable > 0,
+      detail: total > 0
+        ? ('账号池 ' + total + ' 个账号（' + live + ' 个有效期正常）' + (up.usable > 0 ? '，另加 ' + up.usable + ' 个通用上游' : ''))
+        : (up.usable > 0 ? ('没有账号池账号，用 ' + up.usable + ' 个通用上游提供模型') : '既没有登录过的渠道账号，也没有添加通用上游 —— 网关现在没有模型可转发'),
+      fix: total > 0 || up.usable > 0 ? null : { kind: 'tab', tab: '登录通道', label: '去登录通道' } })
+    push({ id: 'gateway', title: '网关监听', ok: gwOn,
+      detail: gateway === null ? '网关还没起来' : (gwOn ? ('http://' + gateway.state.host + ':' + gateway.state.port) : (gateway.state.enabled ? ('已开启但没在监听：' + (gateway.state.error || '原因未知')) : '网关是关闭状态，客户端会全部拿到 503')),
+      fix: gwOn ? null : { kind: 'tab', tab: '网关', label: '去网关页' } })
+    push({ id: 'key', title: '调用密钥', ok: hasKey,
+      detail: hasKey ? ('主密钥已设置' + (extraKeys > 0 ? '，另有 ' + extraKeys + ' 个附加密钥' : '')) : '没有任何可用的网关密钥，客户端会全部拿到 401',
+      fix: hasKey ? null : { kind: 'tab', tab: '网关', label: '去网关页生成密钥' } })
+    if (total > 0) {
+      const pool = await poolModelsNow()
+      push({ id: 'pool', title: '账号池连通', ok: pool.ok, detail: pool.note,
+        fix: pool.ok ? null : { kind: 'tab', tab: '账号池', label: '去账号池看看' } })
+    } else push({ id: 'pool', title: '账号池连通', ok: true, skipped: true, detail: '跳过：没有使用账号池' })
+    if (up.total > 0) {
+      const broken = upstreams.list().filter((u) => u.enabled && u.lastCheck !== null && u.lastCheck.ok !== true)
+      push({ id: 'direct', title: '通用上游', ok: up.usable > 0 && broken.length === 0,
+        detail: up.usable === 0 ? (up.total + ' 个已登记，但没有一个能提供模型') : (up.usable + ' 个可用，共 ' + up.models + ' 个模型' + (broken.length > 0 ? '；' + broken.length + ' 个上次检查失败' : '')),
+        fix: up.usable > 0 && broken.length === 0 ? null : { kind: 'panel', label: '打开上游面板' } })
+    } else push({ id: 'direct', title: '通用上游', ok: true, skipped: true, detail: '跳过：没有登记通用上游' })
+    const directModels = up.models
+    push({ id: 'models', title: '模型目录', ok: total === 0 && directModels === 0 ? false : true,
+      detail: directModels > 0 ? ('通用上游提供 ' + directModels + ' 个模型' + (total > 0 ? '，账号池另有可用渠道' : '')) : (total > 0 ? '账号池会按渠道列出模型' : '还没有任何模型'),
+      fix: total === 0 && directModels === 0 ? { kind: 'panel', label: '打开上游面板' } : null })
+    const failed = checks.filter((c) => c.ok !== true && c.skipped !== true)
+    return json(res, 200, { ok: failed.length === 0, at: Date.now(), checks,
+      summary: { accounts: total, accountsLive: live, upstreams: up, gateway: gwOn, keys: extraKeys + (gateway !== null && gateway.state.key !== '' ? 1 : 0) } })
+  }})
+
   // 1) The pool's own OpenAI shim, behind XIOM, on a private port.
   let relay = null
   try {
@@ -474,6 +604,11 @@ async function boot() {
     /* Read-only view of the credential store: /v1/models marks a channel 'dead' when every one of
        its accounts is expired, which is both honest and stops ?healthy=1 recommending it. */
     deadProviders: () => accounts?.deadProviders() ?? new Set(),
+    /* Direct upstreams: endpoints the user registered by hand (upstreams.mjs). A model is
+       addressed as 别名/模型, so one gateway serves pool channels and hand-added APIs at once. */
+    directUpstream: (model) => (upstreams === null ? null : upstreams.resolve(model)),
+    directModels: () => (upstreams === null ? [] : upstreams.models()),
+    directSummary: () => (upstreams === null ? null : upstreams.summary()),
     log: (line) => console.log('[xiom] ' + line),
   })
   secrets.add(gatewayKey)

@@ -178,6 +178,18 @@ export function createGateway(options) {
   // request path is appended exactly once.
   const { getKey, log = () => {} } = options
   const upstreamBase = String(options.upstreamBase ?? '').replace(/\/v1\/?$/, '')
+  /* Direct upstreams (upstreams.mjs): endpoints that are not the pool. A model addressed as
+     `别名/模型` is routed there and the alias is stripped before it reaches the endpoint, so one
+     gateway can serve pool channels and hand-registered APIs side by side. Anything else keeps
+     the old behaviour: the pool relay, with the relay's own key. */
+  const routeFor = (model) => {
+    let direct = null
+    try { direct = options.directUpstream?.(model) ?? null } catch { direct = null }
+    if (direct !== null && typeof direct.base === 'string' && direct.base !== '') {
+      return { base: String(direct.base).replace(/\/v1\/?$/, ''), key: String(direct.key ?? ''), model: String(direct.model ?? model), alias: String(direct.alias ?? '') }
+    }
+    return { base: upstreamBase, key: options.upstreamKey?.() ?? '', model, alias: '' }
+  }
   const state = {
     enabled: true, host: '127.0.0.1', port: 8326, key: '', error: '',
     stats: { requests: 0, failed: 0, aborted: 0, inputTokens: 0, outputTokens: 0 },
@@ -569,27 +581,34 @@ export function createGateway(options) {
 
   /** Forward one request to the pool relay, streaming the answer back untouched. */
   function proxy(req, res, buffered) {
-    const url = new URL(upstreamBase + req.url)
+    let model = ''
+    let streaming = false
+    let payload = buffered
+    let parsedBody = null
+    if (buffered !== undefined) {
+      try {
+        parsedBody = JSON.parse(buffered)
+        if (typeof parsedBody.model === 'string') model = parsedBody.model
+        streaming = parsedBody.stream === true
+      } catch { /* a body we cannot read is forwarded as-is; the upstream will answer 400 */ }
+    }
+    const route = routeFor(model)
+    if (route.alias !== '' && parsedBody !== null && route.model !== model) payload = JSON.stringify({ ...parsedBody, model: route.model })
+    const url = new URL(route.base + req.url)
     const headers = { ...req.headers, host: url.host }
     delete headers.authorization
     delete headers['x-api-key']
-    let model = ''
-    let streaming = false
-    if (buffered !== undefined) {
-      headers['content-length'] = String(Buffer.byteLength(buffered))
+    if (payload !== undefined) {
+      headers['content-length'] = String(Buffer.byteLength(payload))
       delete headers['transfer-encoding']
-      try {
-        const parsed = JSON.parse(buffered)
-        if (typeof parsed.model === 'string') model = parsed.model
-        streaming = parsed.stream === true
-      } catch { /* a body we cannot read is forwarded as-is; the upstream will answer 400 */ }
+    }
+    if (buffered !== undefined) {
       const trace = traceOf(res)
       trace.model = model
-      trace.channel = model.includes(':') ? model.slice(0, model.indexOf(':')) : ''
+      trace.channel = route.alias !== '' ? route.alias : (model.includes(':') ? model.slice(0, model.indexOf(':')) : '')
       trace.stream = streaming
     }
-    const upstreamKey = options.upstreamKey?.() ?? ''
-    if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
+    if (route.key !== '') headers.authorization = 'Bearer ' + route.key
     const started = Date.now()
     let firstByteMs = null
     let firstByteTimer = null
@@ -745,7 +764,7 @@ export function createGateway(options) {
       settle(false, message, 504)
       if (!res.headersSent) { state.stats.failed += 1; openaiError(res, 502, message, 'upstream_error') }
     })
-    if (buffered !== undefined) out.end(buffered)
+    if (payload !== undefined) out.end(payload)
     else req.pipe(out)
   }
 
@@ -819,10 +838,14 @@ export function createGateway(options) {
       traceOf(res).channel = traceOf(res).model.includes(':') ? traceOf(res).model.slice(0, traceOf(res).model.indexOf(':')) : ''
       if (problem !== '') { state.stats.failed += 1; return openaiError(res, 400, problem, 'invalid_request_error') }
       /* dimensions/encoding_format pass through untouched: they mean the same upstream. */
-      const payload = JSON.stringify({ ...body, stream: undefined })
-      const url = new URL((embeddingsTarget?.base ?? upstreamBase) + '/v1/embeddings')
+      /* Three sources, in order: a direct upstream named by the model alias, the explicit vectors
+         endpoint (embeddings.json), then the pool relay, which has no vector route. */
+      const embedRoute = routeFor(typeof body.model === 'string' ? body.model : '')
+      const embedOverride = embedRoute.alias !== '' ? { base: embedRoute.base, key: embedRoute.key } : embeddingsTarget
+      const payload = JSON.stringify({ ...body, ...(embedRoute.alias !== '' && embedRoute.model !== body.model ? { model: embedRoute.model } : {}), stream: undefined })
+      const url = new URL((embedOverride?.base ?? upstreamBase) + '/v1/embeddings')
       const headers = { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }
-      const upstreamKey = embeddingsTarget !== null ? embeddingsTarget.key : (options.upstreamKey?.() ?? '')
+      const upstreamKey = embedOverride !== null ? embedOverride.key : (options.upstreamKey?.() ?? '')
       if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
       const answer = await new Promise((resolve) => {
         const out = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
@@ -839,9 +862,9 @@ export function createGateway(options) {
       }
       let detail = answer.text.slice(0, 400)
       try { detail = JSON.parse(answer.text)?.error?.message ?? detail } catch {}
-      if (embeddingsTarget !== null) {
+      if (embedOverride !== null) {
         state.stats.failed += 1
-        return openaiError(res, answer.status, '向量上游 ' + embeddingsTarget.base + ' 拒绝了请求：' + detail, 'upstream_error')
+        return openaiError(res, answer.status, '向量上游 ' + embedOverride.base + ' 拒绝了请求：' + detail, 'upstream_error')
       }
       if (/not a path this relay forwards|relay_no_route|unsupported/i.test(detail)) {
         state.stats.failed += 1
@@ -963,11 +986,11 @@ export function createGateway(options) {
         markModelFail(onceModel, String(value?.message ?? value))
         reject(value)
       }
-      const url = new URL(upstreamBase + '/v1/chat/completions')
-      const payload = Buffer.from(JSON.stringify(body))
+      const onceRoute = routeFor(onceModel)
+      const url = new URL(onceRoute.base + '/v1/chat/completions')
+      const payload = Buffer.from(JSON.stringify(onceRoute.alias === '' || onceRoute.model === onceModel ? body : { ...body, model: onceRoute.model }))
       const headers = { 'content-type': 'application/json', 'content-length': payload.length, accept: 'text/event-stream, application/json' }
-      const upstreamKey = options.upstreamKey?.() ?? ''
-      if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
+      if (onceRoute.key !== '') headers.authorization = 'Bearer ' + onceRoute.key
       const req = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
         const chunks = []
         up.on('data', (c) => {
@@ -1053,11 +1076,11 @@ export function createGateway(options) {
         trace.channel = body.model.includes(':') ? body.model.slice(0, body.model.indexOf(':')) : ''
       }
     }
-    const url = new URL(upstreamBase + '/v1/chat/completions')
-    const payload = Buffer.from(JSON.stringify({ ...body, stream: true }))
+    const streamRoute = routeFor(streamModel)
+    const url = new URL(streamRoute.base + '/v1/chat/completions')
+    const payload = Buffer.from(JSON.stringify({ ...body, ...(streamRoute.alias !== '' && streamRoute.model !== streamModel ? { model: streamRoute.model } : {}), stream: true }))
     const headers = { 'content-type': 'application/json', 'content-length': payload.length, accept: 'text/event-stream' }
-    const upstreamKey = options.upstreamKey?.() ?? ''
-    if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
+    if (streamRoute.key !== '') headers.authorization = 'Bearer ' + streamRoute.key
     let upstreamAnswer = null
     if (clientRes) {
       clientRes.on('close', () => {
@@ -1691,15 +1714,25 @@ export function createGateway(options) {
       call.setTimeout(TOTAL_TIMEOUT_MS, () => call.destroy(new Error('upstream idle timeout')))
       call.end()
     })
+    /* A direct-only install has no pool to ask. The pool's refusal is not the gateway's answer,
+       so it degrades to an empty list instead of failing a request the direct upstream can serve. */
+    const directModels = Array.isArray(options.directModels?.()) ? options.directModels() : []
+    let parsed = null
     if (answer.code >= 400) {
       state.stats.failed += 1
-      res.writeHead(answer.code, { 'content-type': 'application/json' })
-      return res.end(answer.payload)
-    }
-    let parsed = null
-    try { parsed = JSON.parse(answer.payload.toString('utf8')) } catch {
-      res.writeHead(answer.code, { 'content-type': 'application/json' })
-      return res.end(answer.payload)
+      if (directModels.length === 0) {
+        res.writeHead(answer.code, { 'content-type': 'application/json' })
+        return res.end(answer.payload)
+      }
+      parsed = { object: 'list', data: [], xiomPoolError: reasonText(answer.payload.toString('utf8')) || ('HTTP ' + answer.code) }
+    } else {
+      try { parsed = JSON.parse(answer.payload.toString('utf8')) } catch {
+        if (directModels.length === 0) {
+          res.writeHead(answer.code, { 'content-type': 'application/json' })
+          return res.end(answer.payload)
+        }
+        parsed = { object: 'list', data: [] }
+      }
     }
     const list = Array.isArray(parsed?.data) ? parsed.data : []
     const showAll = ['1', 'true', 'yes'].includes(String(asked.searchParams.get('all') ?? '').toLowerCase())
@@ -1735,6 +1768,20 @@ export function createGateway(options) {
         lastOkAt: meta?.lastOkAt ?? 0,
       } }
     })
+    /* Direct upstreams list their models as `别名/模型`; their state is our own measurement. */
+    for (const entry of directModels) {
+      const id = typeof entry?.id === 'string' ? entry.id : ''
+      const h = id === '' ? undefined : modelHealth.get(id)
+      const meta = options.catalog?.get(id) ?? null
+      annotated.push({ ...entry, xiom: {
+        state: h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok'),
+        coolingForMs: coolingLeft(id), channel: '', channelCoolingForMs: 0, credential: 'ok',
+        lastTtfbMs: h?.ttfb ?? meta?.ttfbMs ?? null, failures: h?.fails ?? meta?.failCount ?? 0,
+        alias: meta?.alias ?? '', favorite: meta?.favorite === true, hidden: meta?.hidden === true,
+        supportsTools: meta?.supportsTools ?? null, reasoningOnly: meta?.reasoningOnly === true,
+        lastOkAt: meta?.lastOkAt ?? 0, direct: true,
+      } })
+    }
     const visible = showAll ? annotated : annotated.filter((e) => e.xiom.hidden !== true)
     const data = healthyOnly ? visible.filter((e) => e.xiom.state !== 'cooling' && e.xiom.state !== 'failing' && e.xiom.state !== 'dead') : visible
     return json(res, 200, { ...parsed, data, xiom: {
@@ -1746,6 +1793,7 @@ export function createGateway(options) {
       dead: annotated.filter((e) => e.xiom.state === 'dead').length,
       deadProviders: [...deadCredential],
       filter: healthyOnly ? 'healthy' : 'all',
+      direct: directModels.length,
       channels: channelReport(),
     } })
   }
@@ -1767,8 +1815,9 @@ export function createGateway(options) {
     })
     try {
       const parsed = JSON.parse(answer)
-      return (Array.isArray(parsed?.data) ? parsed.data : []).map((entry) => String(entry?.id ?? '')).filter((id) => id !== '')
-    } catch { return [] }
+      const ids = (Array.isArray(parsed?.data) ? parsed.data : []).map((entry) => String(entry?.id ?? '')).filter((id) => id !== '')
+      return ids.concat((options.directModels?.() ?? []).map((entry) => String(entry?.id ?? '')).filter((id) => id !== ''))
+    } catch { return (options.directModels?.() ?? []).map((entry) => String(entry?.id ?? '')).filter((id) => id !== '') }
   }
 
   /**
@@ -1780,11 +1829,11 @@ export function createGateway(options) {
   function probeOne(model, timeoutMs) {
     return new Promise((resolve) => {
       const started = Date.now()
-      const payload = JSON.stringify({ model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8, temperature: 0, stream: false })
-      const url = new URL(upstreamBase + '/v1/chat/completions')
+      const probeRoute = routeFor(model)
+      const payload = JSON.stringify({ model: probeRoute.model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8, temperature: 0, stream: false })
+      const url = new URL(probeRoute.base + '/v1/chat/completions')
       const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload), accept: 'application/json' }
-      const upstreamKey = options.upstreamKey?.() ?? ''
-      if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
+      if (probeRoute.key !== '') headers.authorization = 'Bearer ' + probeRoute.key
       let settled = false
       let ttfbMs = null
       const finish = (ok, error) => {
@@ -1916,6 +1965,7 @@ export function createGateway(options) {
     if (applyCors(req, res)) return
     if (path === '/health') return json(res, 200, { ok: true, models: '/v1/models', responses: '/v1/responses', messages: '/v1/messages', store: '/v1/responses/{id}', embeddings: '/v1/embeddings', modelHealth: '/v1/models?healthy=1', timeouts: { firstByteMs: FIRST_BYTE_TIMEOUT_MS, streamIdleMs: STREAM_IDLE_TIMEOUT_MS, nonStreamMs: NONSTREAM_TIMEOUT_MS, totalMs: TOTAL_TIMEOUT_MS },
       channels: channelReport(), channelLimits: { failLimit: CHANNEL_FAIL_LIMIT, cooldownMs: CHANNEL_COOLDOWN_MS },
+      direct: options.directSummary?.() ?? null,
       listen: { host: state.host, port: state.port }, lan: state.host === '0.0.0.0' ? (options.lanAddresses?.() ?? []) : [], limits: { keys: keyring().filter((k) => k?.enabled !== false).length + (state.key === '' ? 0 : 1), maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } })
     if (!state.enabled) { state.stats.failed += 1; return openaiError(res, 503, 'the XIOM gateway is switched off', 'service_unavailable') }
     const identity = identify(req)
