@@ -828,13 +828,30 @@
   /* ---- 等卡：付完款自动出卡。买家不用自己翻到「找回卡密」区手动查。 ---- */
   var waitTimer = null
   var waitTries = 0
-  var WAIT_MAX = 180 /* 5 秒 x 180 = 15 分钟 */
+  /* WAIT-LIMIT-24H: 卖家是手工确认到账的（个人静态收款码没有付款回调）。
+     15 分钟就停止轮询，等于把「作者 20 分钟后才确认」的买家扔在页面上自己猜，
+     而页面别处写的是「最迟 24 小时」—— 自己跟自己矛盾，而且先崩的是信任。
+     现在：前 2 分钟每 5 秒一次（付款最快的情况立刻出卡），之后每 30 秒一次，最长 24 小时。 */
+  var WAIT_LIMIT_MS = 24 * 3600 * 1000 /* 24 小时 */
+  var WAIT_FAST_TRIES = 24 /* 24 次 x 5 秒 = 2 分钟 */
+  var waitStartTs = 0
 
   function stopWait() {
     if (waitTimer !== null) { clearTimeout(waitTimer); waitTimer = null }
   }
 
   function waitSay(text, cls) { say(document.getElementById('waitMsg'), text, cls) }
+
+  /* 已经等了多久 —— 间隔会从 5 秒变成 30 秒，所以不能再用「次数 x 5」。 */
+  function waitElapsed() {
+    var ms = Date.now() - waitStartTs
+    if (!(ms > 0)) return '不到 1 分钟'
+    var min = Math.floor(ms / 60000)
+    if (min < 1) return '不到 1 分钟'
+    if (min < 60) return min + ' 分钟'
+    var h = Math.floor(min / 60)
+    return h + ' 小时 ' + (min % 60) + ' 分钟'
+  }
 
   function startWait(base, id, contact) {
     var box = document.getElementById('waitBox')
@@ -843,6 +860,7 @@
     if (!box || !card) return
     stopWait()
     waitTries = 0
+    waitStartTs = Date.now()
     box.style.display = 'block'
     card.style.display = 'none'
     if (copyBtn) copyBtn.style.display = 'none'
@@ -872,24 +890,24 @@
             return
           }
           if (res.s === 200 && res.d && res.d.ok === true) {
-            waitSay('已登记，正在等你付款…（已等 ' + (waitTries * 5) + ' 秒）付完由作者确认到账，确认后这里自动出卡。', '')
+            waitSay('已登记，正在等你付款…（已等 ' + waitElapsed() + '）付完由作者确认到账，确认后这里自动出卡，不用在这里盯着。', '')
           } else {
-            waitSay('正在查询…（已等 ' + (waitTries * 5) + ' 秒）', '')
+            waitSay('正在查询…（已等 ' + waitElapsed() + '）', '')
           }
-          if (waitTries >= WAIT_MAX) {
+          if (Date.now() - waitStartTs >= WAIT_LIMIT_MS) {
             stopWait()
-            waitSay('等了 15 分钟还没确认到账。已经付过款的话，稍后用下面的「找回卡密」再查一次；也可以把订单号 ' + id + ' 直接发给作者。', 'warn')
+            waitSay('已经等了 ' + waitElapsed() + ' 还没确认到账。付过款就不会丢：把订单号 ' + id + ' 发给作者，或者过一会儿用下面的「找回卡密」再查一次。', 'warn')
             return
           }
-          waitTimer = setTimeout(tick, 5000)
+          waitTimer = setTimeout(tick, waitTries <= WAIT_FAST_TRIES ? 5000 : 30000)
         })
         .catch(function () {
-          if (waitTries >= WAIT_MAX) {
+          if (Date.now() - waitStartTs >= WAIT_LIMIT_MS) {
             stopWait()
             waitSay('连不上售卖台。稍后用下面的「找回卡密」再查一次。', 'warn')
             return
           }
-          waitTimer = setTimeout(tick, 5000)
+          waitTimer = setTimeout(tick, waitTries <= WAIT_FAST_TRIES ? 5000 : 30000)
         })
     }
 
