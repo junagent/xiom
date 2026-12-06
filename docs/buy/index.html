@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>购买 XIOM Pro —— 离线卡密，粘贴即激活</title>
+<meta name="description" content="XIOM Pro 四档价格：月付 49、年付 399、买断 699、团队 1499。离线卡密授权，断网可用，7 天无理由退款。" />
+<link rel="icon" href="../icon.png" />
+<style>
+  :root {
+    --bg: #0d1013; --bg-2: #12161a; --panel: #161b20;
+    --line: #242b33; --line-2: #2f3843;
+    --text: #e6e9ee; --text-2: #9aa4b1; --text-3: #6b7683;
+    --green: #5fd39a; --green-dim: rgba(95,211,154,.12); --green-line: rgba(95,211,154,.28);
+    --amber: #e5b567;
+    --radius: 14px;
+    --mono: ui-monospace, SFMono-Regular, 'Cascadia Code', Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 15px/1.65 system-ui, -apple-system, 'Segoe UI', 'Microsoft YaHei', sans-serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  a { color: var(--green); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .wrap { max-width: 940px; margin: 0 auto; padding: 0 22px; }
+
+  header.top { position: sticky; top: 0; z-index: 50; background: rgba(13,16,19,.86); backdrop-filter: blur(10px); border-bottom: 1px solid var(--line); }
+  header.top .wrap { display: flex; align-items: center; gap: 12px; height: 56px; }
+  .brand { display: flex; align-items: center; gap: 9px; font-weight: 700; letter-spacing: .16em; font-size: 14px; color: var(--text); }
+  .brand img { width: 20px; height: 20px; }
+  header.top nav { margin-left: auto; display: flex; align-items: center; gap: 20px; font-size: 13.5px; }
+  header.top nav a { color: var(--text-2); }
+  header.top nav a:hover { color: var(--text); text-decoration: none; }
+  @media (max-width: 720px) { header.top nav a.hide { display: none; } }
+
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; height: 42px; padding: 0 20px; border-radius: 10px; font-size: 14.5px; font-weight: 600; border: 1px solid transparent; cursor: pointer; transition: .16s; white-space: nowrap; font-family: inherit; }
+  .btn-primary { background: var(--green); color: #08120d; }
+  .btn-primary:hover { background: #72dfa9; text-decoration: none; }
+  .btn-ghost { border-color: var(--line-2); color: var(--text); background: transparent; }
+  .btn-ghost:hover { border-color: var(--text-3); background: var(--panel); text-decoration: none; }
+  .btn-sm { height: 34px; padding: 0 14px; font-size: 13px; }
+
+  .hero { padding: 56px 0 30px; text-align: center; }
+  .tag { display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px; border-radius: 999px; background: var(--green-dim); border: 1px solid var(--green-line); color: var(--green); font-size: 12.5px; font-weight: 600; }
+  .hero h1 { margin: 20px 0 0; font-size: clamp(26px, 4.6vw, 40px); line-height: 1.2; letter-spacing: -.02em; font-weight: 800; }
+  .hero h1 em { font-style: normal; color: var(--green); }
+  .hero p.lead { margin: 16px auto 0; max-width: 620px; font-size: 16px; color: var(--text-2); line-height: 1.7; }
+
+  section { padding: 48px 0; border-top: 1px solid var(--line); }
+  section h2 { margin: 0 0 8px; font-size: 23px; letter-spacing: -.01em; }
+  section .sub { margin: 0 0 26px; color: var(--text-2); font-size: 14.5px; }
+
+  .plans { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  @media (max-width: 880px) { .plans { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 520px) { .plans { grid-template-columns: 1fr; } }
+  .plan { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 20px 18px; position: relative; display: flex; flex-direction: column; }
+  .plan.best { border-color: var(--green-line); background: linear-gradient(180deg, var(--green-dim), var(--panel) 60%); }
+  .plan .badge { position: absolute; top: -9px; left: 18px; background: var(--green); color: #08120d; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 999px; letter-spacing: .04em; }
+  .plan .name { font-size: 13.5px; color: var(--text-2); font-weight: 600; }
+  .plan .price { margin: 8px 0 2px; font-size: 30px; font-weight: 800; letter-spacing: -.02em; }
+  .plan .price small { font-size: 13px; font-weight: 500; color: var(--text-3); margin-left: 3px; }
+  .plan .per { font-size: 12.5px; color: var(--text-3); }
+  .plan ul { margin: 14px 0 18px; padding: 0; list-style: none; font-size: 13.3px; color: var(--text-2); flex: 1; }
+  .plan ul li { padding: 3px 0 3px 18px; position: relative; }
+  .plan ul li::before { content: '·'; position: absolute; left: 6px; color: var(--green); font-weight: 700; }
+  .plan .btn { width: 100%; height: 38px; font-size: 13.5px; }
+
+  .tbl { width: 100%; border-collapse: collapse; font-size: 14px; }
+  .tbl th, .tbl td { padding: 10px 13px; text-align: left; border-bottom: 1px solid var(--line); }
+  .tbl th { color: var(--text-3); font-weight: 600; font-size: 12.5px; letter-spacing: .04em; text-transform: uppercase; }
+  .tbl td.y { color: var(--green); font-weight: 600; }
+  .tbl td.n { color: var(--text-3); }
+  .tbl tr:last-child td { border-bottom: none; }
+  .tbl-wrap { border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; background: var(--panel); }
+
+  .steps { counter-reset: s; }
+  .step { position: relative; padding: 0 0 26px 46px; }
+  .step:last-child { padding-bottom: 0; }
+  .step::before { counter-increment: s; content: counter(s); position: absolute; left: 0; top: 0; width: 28px; height: 28px; border-radius: 50%; background: var(--green-dim); border: 1px solid var(--green-line); color: var(--green); font-weight: 700; font-size: 13px; display: flex; align-items: center; justify-content: center; }
+  .step:not(:last-child)::after { content: ''; position: absolute; left: 13.5px; top: 32px; bottom: 6px; width: 1px; background: var(--line-2); }
+  .step h3 { margin: 2px 0 6px; font-size: 15px; }
+  .step p { margin: 0; color: var(--text-2); font-size: 13.8px; }
+  .step code { font-family: var(--mono); font-size: 12.5px; color: var(--green); background: var(--green-dim); padding: 1px 5px; border-radius: 4px; }
+
+  .box { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 18px 20px; }
+  .box h3 { margin: 0 0 10px; font-size: 15px; }
+  .box p { margin: 0 0 10px; color: var(--text-2); font-size: 13.8px; }
+  .box p:last-child { margin-bottom: 0; }
+
+  .field { margin: 0 0 12px; }
+  .field label { display: block; font-size: 12.5px; color: var(--text-3); margin-bottom: 5px; font-weight: 600; }
+  .field input, .field select, .field textarea {
+    width: 100%; background: var(--bg-2); border: 1px solid var(--line-2); border-radius: 9px;
+    color: var(--text); font: inherit; font-size: 13.5px; padding: 9px 11px; outline: none;
+  }
+  .field input:focus, .field select:focus, .field textarea:focus { border-color: var(--green-line); }
+  .field textarea { resize: vertical; min-height: 92px; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 560px) { .row { grid-template-columns: 1fr; } }
+  .hint { font-size: 12.3px; color: var(--text-3); margin-top: 6px; line-height: 1.55; }
+  .out { margin-top: 14px; font-size: 13px; }
+  .out.ok { color: var(--green); }
+  .out.warn { color: var(--amber); }
+
+  details { border-bottom: 1px solid var(--line); padding: 13px 0; }
+  details:last-of-type { border-bottom: none; }
+  summary { cursor: pointer; font-weight: 600; font-size: 14.5px; list-style: none; }
+  summary::-webkit-details-marker { display: none; }
+  summary::before { content: '+'; color: var(--green); font-family: var(--mono); margin-right: 9px; font-weight: 700; }
+  details[open] summary::before { content: '-'; }
+  details p { margin: 10px 0 0 22px; color: var(--text-2); font-size: 13.8px; line-height: 1.7; }
+  details code { font-family: var(--mono); font-size: 12.5px; color: var(--green); background: var(--green-dim); padding: 1px 5px; border-radius: 4px; }
+
+  footer { border-top: 1px solid var(--line); padding: 26px 0 40px; font-size: 12.7px; color: var(--text-3); }
+  footer .wrap { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
+  footer a { color: var(--text-2); }
+</style>
+</head>
+<body>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="../index.html" style="color:var(--text)"><img src="../icon.png" alt="" />XIOM</a>
+    <nav>
+      <a href="../index.html">介绍</a>
+      <a href="#plans" class="hide">价格</a>
+      <a href="#how" class="hide">怎么拿卡</a>
+      <a href="#order">下单</a>
+      <a href="#faq" class="hide">常见问题</a>
+      <a class="btn btn-primary btn-sm" href="https://github.com/junagent/xiom/releases/latest">下载</a>
+    </nav>
+  </div>
+</header>
+
+<main>
+  <section class="hero" style="border-top:none;padding-top:64px">
+    <div class="wrap">
+      <span class="tag">离线卡密 · 断网可用 · 7 天无理由退款</span>
+      <h1>买 Pro，拿到一串<em>粘贴就激活</em>的卡密</h1>
+      <p class="lead">
+        免费版已经能一直用，不限期、不阉割。Pro 加的是团队与规模化那七项：
+        局域网共享、上游与密钥不设上限、路由链不限条数、账本保留十年并每天自动出报表、渠道预热。
+      </p>
+    </div>
+  </section>
+
+  <section id="plans" style="border-top:none;padding-top:0">
+    <div class="wrap">
+      <div class="plans">
+        <div class="plan">
+          <div class="name">Pro 月付</div>
+          <div class="price">&yen;49<small>/月</small></div>
+          <div class="per">31 天</div>
+          <ul><li>7 项 Pro 能力</li><li>先试一个月</li><li>随时停，不续费</li></ul>
+          <button class="btn btn-ghost" data-plan="monthly">选这个</button>
+        </div>
+        <div class="plan best">
+          <span class="badge">最划算</span>
+          <div class="name">Pro 年付</div>
+          <div class="price">&yen;399<small>/年</small></div>
+          <div class="per">折合 &yen;33 / 月，省 &yen;189</div>
+          <ul><li>7 项 Pro 能力</li><li>够用一整年</li><li>多数人买这个</li></ul>
+          <button class="btn btn-primary" data-plan="yearly">选这个</button>
+        </div>
+        <div class="plan">
+          <div class="name">Pro 买断</div>
+          <div class="price">&yen;699</div>
+          <div class="per">10 年有效</div>
+          <ul><li>7 项 Pro 能力</li><li>一次性，不再续费</li><li>含一年更新</li></ul>
+          <button class="btn btn-ghost" data-plan="perpetual">选这个</button>
+        </div>
+        <div class="plan">
+          <div class="name">团队版</div>
+          <div class="price">&yen;1499<small>/年</small></div>
+          <div class="per">5 个席位</div>
+          <ul><li>7 项 Pro 能力</li><li>5 台机器各自一张卡</li><li>可绑定指定机器</li></ul>
+          <button class="btn btn-ghost" data-plan="team">选这个</button>
+        </div>
+      </div>
+      <p class="hint" style="text-align:center;margin-top:16px">
+        所有档位都是<strong style="color:var(--green)">离线授权</strong>：卡密在你本机验签，不连服务器、不采集信息、断网也能用。
+        卡密丢了凭订单号能找回。
+      </p>
+    </div>
+  </section>
+
+  <section id="how">
+    <div class="wrap">
+      <h2>怎么拿到卡密</h2>
+      <p class="sub">三步，全程不需要注册任何账号。</p>
+      <div class="steps">
+        <div class="step">
+          <h3>在下面「下单」里选档位，填一个联系方式</h3>
+          <p>邮箱或微信号都行。这串只用来给你发卡和售后找回，不做别的事。机器指纹可以留空 —— 留空就是<strong>不绑机</strong>，你自己几台电脑都能用同一张卡。</p>
+        </div>
+        <div class="step">
+          <h3>点「复制订单信息」，然后去付款</h3>
+          <p>复制出来的那段里带一个订单号 <code>XIOM-ORD-XXXXXX-XXX</code>。付款时把它粘进<strong>备注</strong>里 —— 有备注就能自动对上，没有备注要等人工核对。</p>
+        </div>
+        <div class="step">
+          <h3>回来点「查我的卡」</h3>
+          <p>付完回到这页，用订单号 + 联系方式取卡密。拿到后打开 XIOM，点顶栏右上角的「免费版」胶囊，粘贴 → 验证 → 激活，胶囊变成 <code>Pro · 还有 N 天</code> 就成功了。</p>
+        </div>
+      </div>
+      <div class="box" style="margin-top:26px">
+        <h3>付完多久能拿到？</h3>
+        <p>有备注的订单通常<strong>几十秒内</strong>自动出卡（作者机器上跑的售卖台收到平台回调就签发）。凌晨或作者不在线时按人工处理，最迟 24 小时内。</p>
+        <p>超过 24 小时没收到，直接在 <a href="https://github.com/junagent/xiom/issues/new">GitHub issue</a> 里贴订单号，或回你付款的那条消息。</p>
+      </div>
+    </div>
+  </section>
+
+  <section id="order">
+    <div class="wrap">
+      <h2>下单</h2>
+      <p class="sub">先填信息生成订单号，再拿去付款。</p>
+      <div class="box">
+        <div class="row">
+          <div class="field">
+            <label>档位</label>
+            <select id="plan">
+              <option value="monthly">Pro 月付 &yen;49 / 31 天</option>
+              <option value="yearly" selected>Pro 年付 &yen;399 / 366 天（最划算）</option>
+              <option value="perpetual">Pro 买断 &yen;699 / 10 年</option>
+              <option value="team">团队版 &yen;1499 / 366 天 / 5 席位</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>联系方式（邮箱或微信号，用来发卡和找回）</label>
+            <input id="contact" type="text" placeholder="you@example.com" autocomplete="off" />
+          </div>
+        </div>
+        <div class="field">
+          <label>机器指纹（可留空 —— 留空则不绑机，换电脑也能用）</label>
+          <input id="machine" type="text" placeholder="16 位十六进制，例如 2cce0248128c08d7" autocomplete="off" />
+          <div class="hint">在 XIOM 里点顶栏「免费版」胶囊，「当前状态」里能看到这串。团队版建议填，防止一卡多机。</div>
+        </div>
+        <div class="field">
+          <label>订单信息（点下面的按钮生成，然后整段复制）</label>
+          <textarea id="payload" readonly placeholder="先选档位、填联系方式，再点「生成订单信息」"></textarea>
+        </div>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:4px">
+          <button class="btn btn-primary" id="gen">生成订单信息</button>
+          <button class="btn btn-ghost" id="copy">复制</button>
+          <a class="btn btn-ghost" id="payAfdian" href="https://afdian.com/a/xiom" target="_blank" rel="noopener">去爱发电付款</a>
+          <a class="btn btn-ghost" id="payMbd" href="https://mbd.pub/o/xiom" target="_blank" rel="noopener">去面包多付款</a>
+        </div>
+        <div class="out" id="out"></div>
+        <p class="hint" style="margin-top:14px">
+          付款链接打不开，说明该渠道还没开通 —— 用 <a href="https://github.com/junagent/xiom/issues/new?title=%E8%B4%AD%E4%B9%B0%20Pro%EF%BC%88%E8%AF%B7%E5%9C%A8%E6%AD%A4%E5%A1%AB%E5%86%99%E6%A1%A3%E4%BD%8D%E4%B8%8E%E8%81%94%E7%B3%BB%E6%96%B9%E5%BC%8F%EF%BC%89&body=%E6%A1%A3%E4%BD%8D%EF%BC%9A%0A%E8%81%94%E7%B3%BB%E6%96%B9%E5%BC%8F%EF%BC%9A%0A%E6%9C%BA%E5%99%A8%E6%8C%87%E7%BA%B9%EF%BC%88%E5%8F%AF%E9%80%89%EF%BC%89%EF%BC%9A%0A" target="_blank" rel="noopener">GitHub issue</a> 联系作者走人工通道。
+        </p>
+      </div>
+
+      <div class="box" style="margin-top:18px">
+        <h3>已经付过了？找回卡密</h3>
+        <p>填订单号和下单时留的联系方式，两样都对才给卡 —— 单靠订单号不安全，单靠邮箱也可能撞库。</p>
+        <div class="row">
+          <div class="field" style="margin-bottom:0">
+            <label>订单号</label>
+            <input id="qOrder" type="text" placeholder="XIOM-ORD-XXXXXX-XXX" autocomplete="off" />
+          </div>
+          <div class="field" style="margin-bottom:0">
+            <label>联系方式</label>
+            <input id="qContact" type="text" placeholder="下单时填的那个" autocomplete="off" />
+          </div>
+        </div>
+        <div style="margin-top:12px"><button class="btn btn-ghost btn-sm" id="lookup">查我的卡</button></div>
+        <div class="out" id="qOut"></div>
+        <textarea id="qCard" readonly style="display:none;margin-top:12px;width:100%;min-height:92px;background:var(--bg-2);border:1px solid var(--line-2);border-radius:9px;color:var(--green);font-family:var(--mono);font-size:12px;padding:10px;line-height:1.5"></textarea>
+      </div>
+    </div>
+  </section>
+
+  <section id="pro">
+    <div class="wrap">
+      <h2>免费版 vs Pro</h2>
+      <p class="sub">免费版是完整可用的软件，不是试用版。Pro 只放开这七项。</p>
+      <div class="tbl-wrap">
+        <table class="tbl">
+          <thead><tr><th>能力</th><th>免费版</th><th>Pro</th></tr></thead>
+          <tbody>
+            <tr><td>局域网共享（一台机器给全组用）</td><td class="n">只能本机 127.0.0.1</td><td class="y">任意网卡，全组共用</td></tr>
+            <tr><td>自建上游数量</td><td class="n">3 个</td><td class="y">不限</td></tr>
+            <tr><td>网关密钥数量</td><td class="n">主密钥 + 3 条附加</td><td class="y">不限</td></tr>
+            <tr><td>路由链条数</td><td class="n">1 条</td><td class="y">不限</td></tr>
+            <tr><td>用量账本</td><td class="n">保留 30 天，可导 CSV</td><td class="y">保留 10 年，每天自动存一份报表，可导出</td></tr>
+            <tr><td>渠道预热与自动恢复</td><td class="n">—</td><td class="y">启动即测活，之后每 30 分钟补一次</td></tr>
+            <tr><td>优先支持</td><td class="n">公开 issue</td><td class="y">私有通道 / 远程协助</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="hint" style="margin-top:14px">
+        路由链从 2 条起被拦住时，原本的规则不会消失 —— 会先整份备份成 <code style="font-family:var(--mono);color:var(--green)">aggregate.json.over-limit.bak</code>，买了 Pro 或退回旧版本都能原样找回。
+      </p>
+    </div>
+  </section>
+
+  <section id="faq">
+    <div class="wrap">
+      <h2>常见问题</h2>
+      <div style="margin-top:8px">
+        <details>
+          <summary>买了之后换电脑怎么办？</summary>
+          <p>不绑机的卡直接在新机器上粘一次就行，同一张卡你自己几台机器都能用。绑了机器指纹的卡需要改绑，每个档位每年可免费改绑 2 次，把新指纹发过来即可。</p>
+        </details>
+        <details>
+          <summary>断网了还能用吗？会连你们的服务器吗？</summary>
+          <p>能。卡密是 Ed25519 签名的字符串，产品里只有公钥，验签全部在你本机完成。不联网、不上报、不采集机器信息 —— 也没有「授权服务器」可以被关停。</p>
+        </details>
+        <details>
+          <summary>卡密丢了 / 重装了系统？</summary>
+          <p>用订单号 + 下单时留的联系方式在上面「找回卡密」里取回。授权文件本身在 <code>%APPDATA%\XIOM\xiom\license.key</code>（便携版是 <code>XIOM-data\xiom\license.key</code>），备份这个文件也行。</p>
+        </details>
+        <details>
+          <summary>能开发票 / 对公转账吗？</summary>
+          <p>团队版可以走对公，请在 <a href="https://github.com/junagent/xiom/issues/new">issue</a> 里说明需求。个人档位暂时只走平台上的一次性付款。</p>
+        </details>
+        <details>
+          <summary>不满意能退吗？</summary>
+          <p>7 天内原路全额退，不需要理由，附订单号即可。买错档位也可以直接补差价换。</p>
+        </details>
+        <details>
+          <summary>这个软件和上游厂商是什么关系？</summary>
+          <p>没有关系。XIOM 是独立软件，不在任何上游项目的官方发行渠道里。账号和 API Key 由使用者自己提供，怎么用、用多少，取决于你和上游之间的约定。</p>
+        </details>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>XIOM · MIT License</span>
+    <a href="../index.html">介绍页</a>
+    <a href="https://github.com/junagent/xiom">GitHub</a>
+    <a href="https://github.com/junagent/xiom/releases/latest">下载</a>
+    <a href="https://github.com/junagent/xiom/blob/main/购买与激活.md">购买与激活说明</a>
+  </div>
+</footer>
+
+<script>
+(function () {
+  var PRICE = { monthly: 49, yearly: 399, perpetual: 699, team: 1499 }
+  var LABEL = { monthly: 'Pro 月付', yearly: 'Pro 年付', perpetual: 'Pro 买断', team: '团队版' }
+  var DAYS = { monthly: 31, yearly: 366, perpetual: 3650, team: 366 }
+
+  var planEl = document.getElementById('plan')
+  var contactEl = document.getElementById('contact')
+  var machineEl = document.getElementById('machine')
+  var payloadEl = document.getElementById('payload')
+  var outEl = document.getElementById('out')
+  var qOut = document.getElementById('qOut')
+  var qCard = document.getElementById('qCard')
+
+  function say(el, text, cls) {
+    el.textContent = text
+    el.className = 'out' + (cls ? ' ' + cls : '')
+  }
+
+  document.querySelectorAll('[data-plan]').forEach(function (b) {
+    b.addEventListener('click', function () {
+      planEl.value = b.getAttribute('data-plan')
+      document.getElementById('order').scrollIntoView({ behavior: 'smooth' })
+      contactEl.focus()
+    })
+  })
+
+  function orderId() {
+    var abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
+    var pick = function (n) {
+      var s = ''
+      for (var i = 0; i < n; i += 1) s += abc[Math.floor(Math.random() * abc.length)]
+      return s
+    }
+    return 'XIOM-ORD-' + pick(6) + '-' + pick(3)
+  }
+
+  var current = ''
+
+  document.getElementById('gen').addEventListener('click', function () {
+    var contact = contactEl.value.trim()
+    if (contact === '') { say(outEl, '先填一个联系方式，不然发不了卡。', 'warn'); contactEl.focus(); return }
+    var plan = planEl.value
+    var id = orderId()
+    current = id
+    payloadEl.value = [
+      '档位：' + LABEL[plan] + '（¥' + PRICE[plan] + ' / ' + DAYS[plan] + ' 天）',
+      '订单号：' + id,
+      '联系方式：' + contact,
+      '机器指纹：' + (machineEl.value.trim() === '' ? '不绑定' : machineEl.value.trim()),
+      '',
+      '付款时请把上面这个订单号填进备注 —— 有备注几秒自动出卡。',
+    ].join('\n')
+    say(outEl, '订单信息已生成。复制后去付款，备注里填 ' + id + '。')
+  })
+
+  document.getElementById('copy').addEventListener('click', function () {
+    if (payloadEl.value === '') { say(outEl, '先点「生成订单信息」。', 'warn'); return }
+    var done = function () { say(outEl, '已复制。粘进付款备注里，然后回来点「查我的卡」。', 'ok') }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(payloadEl.value).then(done, function () { payloadEl.select(); document.execCommand('copy'); done() })
+    } else {
+      payloadEl.select(); document.execCommand('copy'); done()
+    }
+  })
+
+  document.getElementById('lookup').addEventListener('click', function () {
+    var order = document.getElementById('qOrder').value.trim().toUpperCase()
+    var contact = document.getElementById('qContact').value.trim()
+    if (order === '' || contact === '') { say(qOut, '订单号和联系方式都要填。', 'warn'); return }
+    say(qOut, '正在查…')
+    qCard.style.display = 'none'
+    fetch('../order-lookup.json', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null })
+      .then(function (cfg) {
+        var base = cfg && cfg.shopUrl ? String(cfg.shopUrl).replace(/\/+$/, '') : ''
+        if (base === '') {
+          say(qOut, '自动查询当前未开启。请把订单号 ' + order + ' 发到 GitHub issue，作者会手工把卡密发给你。', 'warn')
+          return
+        }
+        var u = base + '/api/lookup?order=' + encodeURIComponent(order) + '&contact=' + encodeURIComponent(contact)
+        return fetch(u, { cache: 'no-store' }).then(function (r) { return r.json().then(function (d) { return { s: r.status, d: d } }) })
+          .then(function (res) {
+            if (res.s !== 200 || res.d.ok !== true) {
+              say(qOut, '没查到：' + (res.d && res.d.error ? res.d.error : '订单号或联系方式不对'), 'warn')
+              return
+            }
+            if (res.d.status !== 'paid') {
+              say(qOut, '订单 ' + order + ' 还没确认到账。付过款的话请稍等，或把付款截图发到 issue。', 'warn')
+              return
+            }
+            qCard.value = String(res.d.card || '')
+            qCard.style.display = 'block'
+            say(qOut, '卡已取到，整段复制，粘进 XIOM 的授权面板。', 'ok')
+          })
+      })
+      .catch(function () {
+        say(qOut, '查询失败（网络或售卖台离线）。请把订单号 ' + order + ' 发到 GitHub issue。', 'warn')
+      })
+  })
+})()
+</script>
+</body>
+</html>

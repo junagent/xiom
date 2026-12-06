@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/junagent/xiom/actions/workflows/ci.yml/badge.svg)](https://github.com/junagent/xiom/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-416D08.svg)](LICENSE) [![Release](https://img.shields.io/github/v/release/junagent/xiom?color=416D08)](https://github.com/junagent/xiom/releases/latest)
 
-**[下载最新版本](https://github.com/junagent/xiom/releases/latest)** · **[官网 / 介绍页](https://junagent.github.io/xiom/)** · [功能与边界说明](XIOM-功能与边界.md) · [购买与激活](购买与激活.md) · [更新记录](CHANGELOG.md)
+**[下载最新版本](https://github.com/junagent/xiom/releases/latest)** · **[官网 / 介绍页](https://junagent.github.io/xiom/)** · [功能与边界说明](XIOM-功能与边界.md) · **[购买 Pro](https://junagent.github.io/xiom/buy/)** · [购买与激活](购买与激活.md) · [更新记录](CHANGELOG.md)
 
 **把你在各家平台上能用的模型，变成一个本机的 OpenAI / Anthropic 兼容端点。**
 
