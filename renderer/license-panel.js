@@ -379,9 +379,12 @@
       return
     }
     const days = Number(d.daysLeft) || 0
-    chip.textContent = days > 0 ? ('Pro · 还有 ' + days + ' 天') : 'Pro 已到期'
-    chip.className = days > 14 ? 'pro' : ''
-    chip.title = String(d.planLabel ?? 'Pro') + (d.expiresAt ? '，有效期至 ' + String(d.expiresAt).slice(0, 10) : '') + '。点这里管理授权'
+    // 试用档位别写成「Pro」—— 否则试用用户会以为自己白拿了永久 Pro，到期那天才是真掉预期。
+    const trial = d.plan === 'trial'
+    const head = trial ? '试用' : 'Pro'
+    chip.textContent = days > 0 ? (head + ' · 还有 ' + days + ' 天') : (head + ' 已到期')
+    chip.className = days > 14 && !trial ? 'pro' : ''
+    chip.title = String(d.planLabel ?? 'Pro') + (d.expiresAt ? '，有效期至 ' + String(d.expiresAt).slice(0, 10) : '') + (trial ? '。到期后自动退回免费版，不会扣费' : '') + '。点这里管理授权'
   }
 
   const open = () => {
