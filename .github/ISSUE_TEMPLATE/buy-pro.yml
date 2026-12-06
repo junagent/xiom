@@ -1,0 +1,61 @@
+name: 买 Pro（填这个表就行）
+description: 想买 Pro 卡密？填完这张表，作者会回你付款方式，付完当场发卡。
+title: "[买 Pro] "
+labels: ["buy-pro"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **说明**：这是人工通道。填完提交后，作者会在这条 issue 里回你付款方式（支付宝 / 微信收款码），你付款时**把这条 issue 的编号写进备注**，付完作者把卡密回在这里。
+
+        价格：月付 ¥49 / 年付 ¥399 / 买断 ¥699 / 团队 ¥1499（5 席位）。
+        年付最划算（折合 ¥33/月）。**7 天无理由退款**。
+
+        > 想先白用 14 天再决定？不用在这里排队 —— 装好 XIOM，点右上角授权胶囊，面板里填个邮箱就能直接领，立刻生效。
+
+  - type: dropdown
+    id: plan
+    attributes:
+      label: 要哪个档位
+      options:
+        - 月付 ¥49（31 天）
+        - 年付 ¥399（366 天）—— 最划算
+        - 买断 ¥699（10 年）
+        - 团队版 ¥1499（366 天 · 5 席位）
+    validations:
+      required: true
+
+  - type: input
+    id: contact
+    attributes:
+      label: 联系方式
+      description: 邮箱或微信号，用来发卡和到期提醒。只填给作者看，不会公开在页面上。
+      placeholder: you@example.com 或 微信号
+    validations:
+      required: true
+
+  - type: input
+    id: machine
+    attributes:
+      label: 机器指纹（可选，想绑机就填）
+      description: XIOM 里点右上角授权胶囊，面板上写着「机器指纹」，复制过来。留空就是不绑机，换电脑也能用。
+      placeholder: 例如 2cce0248128c08d7
+    validations:
+      required: false
+
+  - type: textarea
+    id: scene
+    attributes:
+      label: 你打算用它做什么（可选，但很有用）
+      description: 一句话就行。作者会根据用途告诉你该用哪条链、哪个上游最省。
+      placeholder: 比如「给公司三个同事共用一套账号」或「Cursor 里接自己的 DeepSeek key」
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: ack
+    attributes:
+      label: 确认
+      options:
+        - label: 我知道卡密是一串离线签名文本，粘进 XIOM 就生效，不需要联网验证。
+          required: true
