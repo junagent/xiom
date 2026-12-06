@@ -311,7 +311,7 @@
           <p class="hint" style="margin:10px 0 0" id="payHint"></p>
         </div>
         <p class="hint" style="margin-top:14px">
-          只显示当前真正开通的渠道。<strong>一个渠道都没开</strong>时，走 <a href="https://github.com/junagent/xiom/issues/1" target="_blank" rel="noopener">人工通道</a>：在那条 issue 里写下档位和联系方式，作者回你付款方式，付完当场发卡。
+          付款方式按当前实际可用的显示。<strong>没有平台渠道时走人工下单</strong>：点「提交订单」把订单号和联系方式发过来，作者回你支付宝 / 微信收款方式，付完当场发卡（通常几分钟）。<a href="https://github.com/junagent/xiom/issues/1" target="_blank" rel="noopener">看说明</a>
         </p>
       </div>
 
@@ -572,7 +572,7 @@
         if (opened.length > 0) {
           note.innerHTML = '可用付款渠道：<strong>' + opened.join(' / ') + '</strong>。也可以走人工通道。'
         } else {
-          note.innerHTML = '平台渠道尚未开通。生成订单后点 <strong>提交订单（人工通道）</strong> —— 订单号、档位、联系方式会自动填进一个 GitHub issue，作者在那个 issue 里回你付款方式。<a href="https://github.com/junagent/xiom/issues/1" target="_blank" rel="noopener">说明</a>'
+          note.innerHTML = '当前走<strong>人工下单</strong>：生成订单后点「提交订单」，订单号、档位、联系方式会自动填进一个工单，作者在工单里回你付款方式（支付宝 / 微信），<strong>付完当场发卡</strong>，通常几分钟内。<a href="https://github.com/junagent/xiom/issues/1" target="_blank" rel="noopener">看说明</a>'
         }
       })
       .catch(function () {
