@@ -16,6 +16,8 @@ XIOM 是一个 Windows 桌面应用：它把本机已登录的账号和你怎么
 ## 三分钟跑起来
 
 1. **装**：下 `XIOM Setup <版本>.exe`（安装版）或 `XIOM-Portable-<版本>.exe`（免安装，数据跟着 exe 走，放 U 盘也能用）。
+> **装的时候 Windows 弹「未知发布者」？** 这是正常的：安装包没有买商业代码签名证书（个人项目负担不起），所以 Windows 会对无签名 exe 一律提示。点「更多信息」→「仍要运行」。不放心就用 [SHA256SUMS.txt](https://github.com/junagent/xiom/releases/latest) 比对哈希，或者直接从源码 `npm run dist` 自己打一个。
+
 2. **给模型来源**，两条路随便走一条，也可以都走：
    - **自带账号**：左侧「登录通道」→ 选一家厂商扫码/网页登录 → 回「账号池」点「刷新」，模型就出来了。
    - **自带 API Key**：顶栏「上游」→「添加」→ 填别名 + baseURL + Key（例如别名 `openai`、地址 `https://api.openai.com/v1`）→ 模型形如 `openai/gpt-4o-mini`。

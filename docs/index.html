@@ -218,7 +218,9 @@
       </div>
       <div class="meta">
         安装包 ~124 MB · 便携版免安装<br />
-        一个地址：<code>http://127.0.0.1:8326/v1</code>
+        一个地址：<code>http://127.0.0.1:8326/v1</code><br />
+        <span style="color:var(--amber)">首次运行会弹「未知发布者」—— 个人项目没有买代码签名证书。点「更多信息 → 仍要运行」即可，
+        <a href="#faq">原因与校验方法</a>。</span>
       </div>
 
       <div class="shot-frame" style="max-width:900px;margin-top:38px;padding:0;background:#000">
@@ -439,6 +441,17 @@ Model:     从 /v1/models 里挑一个</pre>
       <details>
         <summary>会不会被上游封号？</summary>
         <p>XIOM 只做本地聚合与调度，不做任何绕过。账号怎么用、用多少，取决于你和上游之间的约定——这部分请自己把握。</p>
+      </details>
+
+      <details>
+        <summary>装的时候 Windows 弹「未知发布者」/ SmartScreen 拦截，是病毒吗？</summary>
+        <p>不是。XIOM 是开源项目，安装包<b>没有买商业代码签名证书</b>（一张 OV 证书一年几千块，个人项目承担不起），所以 Windows 一定会对「没有数字签名的 exe」弹提示：</p>
+        <ul>
+          <li>安装时出现<b>「Windows 已保护你的电脑」</b>蓝框 → 点「更多信息」→「仍要运行」。</li>
+          <li>如果被 SmartScreen 拦成「不常见的应用」→ 点「更多信息」→「仍要运行」。</li>
+          <li>浏览器下载时提示「不常下载」→ 保留文件即可（Chrome 里是三个点 →「保留」）。</li>
+        </ul>
+        <p>觉得不放心就别信我，信哈希：每个 Release 都附 <code>SHA256SUMS.txt</code>，自己算一遍比对；或者直接从源码 <code>npm run dist</code> 自己打一个 —— 这条路完全不经过我。</p>
       </details>
 
       <details>
