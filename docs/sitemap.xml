@@ -15,43 +15,79 @@
   <url>
     <loc>https://junagent.github.io/xiom/guide/</loc>
     <lastmod>2026-12-06</lastmod>
-    <changefreq>undefined</changefreq>
+    <changefreq>weekly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
     <loc>https://junagent.github.io/xiom/guide/openai-compatible/</loc>
     <lastmod>2026-12-06</lastmod>
-    <changefreq>undefined</changefreq>
+    <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
     <loc>https://junagent.github.io/xiom/guide/multi-model-gateway/</loc>
     <lastmod>2026-12-06</lastmod>
-    <changefreq>undefined</changefreq>
+    <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
     <loc>https://junagent.github.io/xiom/guide/claude-code/</loc>
     <lastmod>2026-12-06</lastmod>
-    <changefreq>undefined</changefreq>
+    <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
     <loc>https://junagent.github.io/xiom/guide/cherry-studio/</loc>
     <lastmod>2026-12-06</lastmod>
-    <changefreq>undefined</changefreq>
+    <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
     <loc>https://junagent.github.io/xiom/guide/codex-cli/</loc>
     <lastmod>2026-12-06</lastmod>
-    <changefreq>undefined</changefreq>
+    <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
     <loc>https://junagent.github.io/xiom/guide/local-gateway-safety/</loc>
     <lastmod>2026-12-06</lastmod>
-    <changefreq>undefined</changefreq>
+    <changefreq>monthly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/cursor/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/cline/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/open-webui/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/gateway-comparison/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/ollama-with-gateway/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/troubleshooting/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
 </urlset>

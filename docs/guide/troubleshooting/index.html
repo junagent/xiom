@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>AI 网关常见故障排查手册：401 / 404 / 429 / 502 / 空回复</title>
+<meta name="description" content="把「客户端连不上网关」拆成八种具体故障，每种给出判断依据和修法。从 401 密钥错误到流式输出卡死，按现象查表。" />
+<link rel="canonical" href="https://junagent.github.io/xiom/guide/troubleshooting/" />
+<meta property="og:type" content="article" />
+<meta property="og:url" content="https://junagent.github.io/xiom/guide/troubleshooting/" />
+<meta property="og:site_name" content="XIOM" />
+<meta property="og:title" content="AI 网关常见故障排查手册：401 / 404 / 429 / 502 / 空回复" />
+<meta property="og:description" content="把「客户端连不上网关」拆成八种具体故障，每种给出判断依据和修法。从 401 密钥错误到流式输出卡死，按现象查表。" />
+<meta property="og:image" content="https://junagent.github.io/xiom/shots/main-dark.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<link rel="icon" href="../../icon.png" />
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "AI 网关常见故障排查手册：401 / 404 / 429 / 502 / 空回复",
+  "description": "把「客户端连不上网关」拆成八种具体故障，每种给出判断依据和修法。从 401 密钥错误到流式输出卡死，按现象查表。",
+  "inLanguage": "zh-CN",
+  "datePublished": "2026-12-06",
+  "dateModified": "2026-12-06",
+  "author": {
+    "@type": "Organization",
+    "name": "XIOM"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "name": "XIOM"
+  },
+  "mainEntityOfPage": "https://junagent.github.io/xiom/guide/troubleshooting/"
+}
+</script>
+<style>
+:root{--bg:#0d1013;--bg-2:#12161a;--panel:#161b20;--line:#242b33;--text:#e6e9ee;--text-2:#9aa4b1;--text-3:#6b7683;--green:#5fd39a;--green-dim:rgba(95,211,154,.12);--green-line:rgba(95,211,154,.28);--amber:#e5b567;--radius:14px;--mono:ui-monospace,SFMono-Regular,'Cascadia Code',Consolas,monospace}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.75 system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--green);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:820px;margin:0 auto;padding:0 22px}
+header.top{position:sticky;top:0;z-index:50;background:rgba(13,16,19,.88);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+header.top .wrap{max-width:960px;display:flex;align-items:center;gap:18px;height:56px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.5px;color:var(--text)}
+.brand img{width:22px;height:22px;border-radius:6px}
+header nav{display:flex;gap:16px;margin-left:auto;align-items:center;font-size:13.5px;color:var(--text-2);flex-wrap:wrap}
+header nav a{color:var(--text-2)}header nav a:hover{color:var(--text)}
+.btn{display:inline-block;padding:8px 15px;border-radius:9px;font-size:13.5px;font-weight:600;border:1px solid transparent;transition:.15s}
+.btn-primary{background:var(--green);color:#08130d}.btn-primary:hover{filter:brightness(1.08);text-decoration:none}
+.btn-ghost{border-color:var(--line-2,#2f3843);color:var(--text)}
+main{padding:46px 0 70px}
+h1{font-size:31px;line-height:1.3;margin:0 0 14px;letter-spacing:-.4px}
+h2{font-size:21px;margin:38px 0 12px;padding-top:6px;border-top:1px solid var(--line)}
+h2:first-of-type{border-top:none;margin-top:26px}
+h3{font-size:16.5px;margin:24px 0 8px;color:var(--green)}
+p{margin:0 0 14px;color:#d3d9e0}
+ul,ol{margin:0 0 16px;padding-left:22px;color:#d3d9e0}
+li{margin:5px 0}
+code{font-family:var(--mono);font-size:13.5px;background:rgba(255,255,255,.06);padding:1.5px 5px;border-radius:5px;color:#c9e8d9}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:14px 16px;overflow-x:auto;margin:0 0 18px}
+pre code{background:none;padding:0;font-size:13px;line-height:1.6;color:#cfd8e3}
+.lead{font-size:17px;color:var(--text-2);margin-bottom:26px}
+.note{border-left:3px solid var(--green);background:var(--green-dim);padding:12px 16px;border-radius:0 9px 9px 0;margin:0 0 20px;font-size:14.5px;color:#cfe6dc}
+.warn{border-left:3px solid var(--amber);background:rgba(229,181,103,.1);padding:12px 16px;border-radius:0 9px 9px 0;margin:0 0 20px;font-size:14.5px;color:#e8d5b0}
+table{width:100%;border-collapse:collapse;margin:0 0 20px;font-size:14px}
+th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--text-3);font-weight:600;font-size:12.5px;text-transform:uppercase;letter-spacing:.4px}
+td{color:#d3d9e0}
+.cta{margin:40px 0 0;padding:22px;border:1px solid var(--green-line);background:var(--green-dim);border-radius:var(--radius)}
+.cta h3{margin:0 0 8px;color:var(--text);font-size:17px}
+.cta p{margin:0 0 14px;font-size:14.5px;color:var(--text-2)}
+footer{border-top:1px solid var(--line);padding:26px 0;color:var(--text-3);font-size:13px}
+footer .wrap{max-width:960px;display:flex;gap:16px;flex-wrap:wrap;align-items:center}
+footer a{color:var(--text-2)}
+.cards{display:grid;grid-template-columns:1fr;gap:14px;margin:0 0 24px}
+.card{display:block;padding:18px 20px;border:1px solid var(--line);border-radius:var(--radius);background:var(--bg-2);transition:.15s}
+.card:hover{border-color:var(--green-line);text-decoration:none}
+.card b{display:block;color:var(--text);font-size:16px;margin-bottom:5px}
+.card span{color:var(--text-2);font-size:14px}
+@media(min-width:700px){.cards{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="../../index.html"><img src="../../icon.png" alt="">XIOM</a>
+  <nav>
+    <a href="../../index.html">介绍</a>
+    <a href="../">指南</a>
+    <a href="../../buy/">买 Pro</a>
+    <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">下载</a>
+  </nav>
+</div></header>
+<main><div class="wrap">
+<h1>网关故障排查手册</h1>
+<p class="lead">大部分「连不上」其实只有八种原因。按现象查表，比反复改配置快得多。</p>
+<h2>先做一件事：绕过客户端</h2>
+<pre><code>curl -i http://127.0.0.1:8326/v1/models -H "Authorization: Bearer 你的密钥"</code></pre>
+<p>这条能返回模型列表，问题一定在客户端配置上；返回错误码，问题在网关或上游。这一步能把排查范围砍一半，别跳过。</p>
+
+<h2>按状态码查</h2>
+<h3>401 Unauthorized / invalid_api_key</h3>
+<table>
+<thead><tr><th>原因</th><th>修法</th></tr></thead>
+<tbody>
+<tr><td>key 首尾带了空格或换行</td><td>重新复制，别从聊天记录里粘</td></tr>
+<tr><td>客户端自动加了 <code>Bearer </code>，你又手写了一遍</td><td>只填裸 key</td></tr>
+<tr><td>用了 <code>ANTHROPIC_API_KEY</code> 但值是一个网关的 key</td><td>某些客户端会对它做格式校验，改用 <code>ANTHROPIC_AUTH_TOKEN</code></td></tr>
+<tr><td>key 被删了 / 换了主密钥</td><td>网关页面重新生成，更新所有客户端</td></tr>
+</tbody>
+</table>
+
+<h3>404 Not Found</h3>
+<table>
+<thead><tr><th>现象</th><th>原因</th></tr></thead>
+<tbody>
+<tr><td><code>404 page not found</code></td><td>baseURL 少了 <code>/v1</code></td></tr>
+<tr><td>路径里出现 <code>/v1/v1/</code></td><td>baseURL 多了 <code>/v1</code>（Claude Code 最容易犯，它自己会拼 <code>/v1</code>）</td></tr>
+<tr><td>只对 <code>/responses</code> 404</td><td>网关没实现 Responses 协议，Codex CLI 用不了</td></tr>
+<tr><td>只对 <code>/messages</code> 404</td><td>网关没实现 Anthropic 协议，Claude Code 用不了</td></tr>
+</tbody>
+</table>
+
+<h3>429 Too Many Requests</h3>
+<p>三层限流，要分清是哪一层：</p>
+<ol>
+  <li><b>上游限的</b>：你的账号在那个平台达到 rpm/tpm 上限。等一会儿，或者加账号。</li>
+  <li><b>网关限的</b>：你给这条密钥设的 rpm 或并发到了。调高或者换一条密钥。</li>
+  <li><b>客户端自己限的</b>：少见，但某些插件有内置节流。</li>
+</ol>
+<p>看响应体：网关自己返回的通常带明确文字（「密钥 rpm 超限」之类）；上游返回的会透传原始错误（如 <code>rate_limit_exceeded</code>）。</p>
+
+<h3>502 / 503 / 504</h3>
+<table>
+<thead><tr><th>码</th><th>含义</th><th>修法</th></tr></thead>
+<tbody>
+<tr><td>502</td><td>上游返回了非预期内容（比如一个 HTML 错误页）</td><td>看网关日志里上游的原始响应，通常是上游挂了或在维护</td></tr>
+<tr><td>503</td><td>网关自己没有可用渠道（全被熔断）</td><td>等冷却，或手动探活一次</td></tr>
+<tr><td>504</td><td>上游超时</td><td>调大网关的超时，或换一个更快的上游</td></tr>
+</tbody>
+</table>
+
+<h2>没有错误码的故障</h2>
+<h3>回复是空的</h3>
+<ol>
+  <li>先关掉流式试一次。关流式有内容、开流式没内容 → 流式实现有问题。</li>
+  <li>看 <code>finish_reason</code>：<code>length</code> 说明被 <code>max_tokens</code> 截断了，而且截在第 0 个 token（<code>max_tokens</code> 设太小或没传）。</li>
+  <li>模型是推理模型（reasoning），内容全在 <code>reasoning_content</code> 里，<code>content</code> 为空。客户端如果只读 <code>content</code> 就显示空白。</li>
+</ol>
+
+<h3>流式输出卡很久然后一次性全出来</h3>
+<p>中间层没做真正的逐块转发。判断方法：看服务端日志里的首字延迟（TTFB）。如果 TTFB 接近总耗时，就是假流式。这在长回答上体感极差，而且会撞客户端超时。</p>
+
+<h3>agent 一直思考但什么都不做</h3>
+<p>工具调用链路的问题，不是网关连不通。按顺序查：</p>
+<ol>
+  <li>这个模型支不支持工具调用？（很多小模型和免费模型不支持，会静默忽略 <code>tools</code>）</li>
+  <li>网关有没有把 <code>tools</code> 透传给上游？</li>
+  <li>流式下 <code>tool_calls</code> 的 <code>arguments</code> 是分片到达的，有没有按 index 拼接？</li>
+  <li><code>role: "tool"</code> 的结果消息有没有带 <code>tool_call_id</code>？</li>
+</ol>
+
+<h3>间歇性失败，重试就好</h3>
+<p>典型是某个渠道在抖。看网关的熔断日志：如果某个渠道反复 <code>markFail</code>，说明它不稳定，应该降权或者摘掉。持续间歇失败但没有任何熔断记录，说明失败发生在客户端和网关之间（网络、端口占用、进程重启）。</p>
+
+<h2>一张总表</h2>
+<table>
+<thead><tr><th>现象</th><th>先查</th></tr></thead>
+<tbody>
+<tr><td>连不上 / connection refused</td><td>网关进程在不在、端口对不对、有没有绑在别的地址</td></tr>
+<tr><td>401</td><td>key 的空白字符、有没有重复加 Bearer</td></tr>
+<tr><td>404</td><td>baseURL 的 <code>/v1</code> 多了还是少了</td></tr>
+<tr><td>429</td><td>三层限流哪一层</td></tr>
+<tr><td>5xx</td><td>上游状态，看网关日志里的原始响应</td></tr>
+<tr><td>空回复</td><td>关流式对比、看 finish_reason、看 reasoning 字段</td></tr>
+<tr><td>假流式</td><td>看 TTFB</td></tr>
+<tr><td>agent 不干活</td><td>模型支不支持工具调用</td></tr>
+</tbody>
+</table>
+<div class="cta">
+  <h3>XIOM 就是为这件事做的</h3>
+  <p>Windows 上装一个，把本机已登录的账号和你自己的 API Key 汇成一个 <code>127.0.0.1:8326/v1</code> 的 OpenAI / Anthropic 兼容地址，任何客户端填进去就能用。免费版功能完整，不限期。</p>
+  <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">下载 XIOM</a>
+  &nbsp;<a class="btn btn-ghost" href="../../index.html">看它做什么</a>
+</div>
+</div></main>
+<footer><div class="wrap">
+  <span>XIOM · MIT · Windows 本地 AI 网关</span>
+  <a href="../../index.html">介绍</a>
+  <a href="../">指南</a>
+  <a href="../../buy/">购买</a>
+  <a href="https://github.com/junagent/xiom">GitHub</a>
+</div></footer>
+</body>
+</html>
