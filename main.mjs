@@ -575,6 +575,10 @@ async function boot() {
       body: JSON.stringify({ contact: who, machine: machineId }),
     })
     const card = String(r.body?.card ?? '')
+    if (r.body?.expired === true) {
+      /* 已经试过 14 天了：别塞回一张过期卡，直接把「到期了、买哪档、免费版还能用」说清楚。 */
+      return { ok: false, expired: true, error: String(r.body?.error ?? '这台机器的试用已经结束了') }
+    }
     if (r.status !== 200 || card === '') {
       return { ok: false, error: String(r.body?.error ?? '发卡服务没应答（' + r.status + '），稍后再试或去购买页领') }
     }
