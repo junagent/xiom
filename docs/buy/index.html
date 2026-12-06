@@ -526,6 +526,12 @@
   /* 两条静态码都拿：买家手机里可能只有其中一个 App。
      都没配就退回 /qr.png 那张旧的，再没有就不显示扫码区。 */
   function loadQr() {
+    /* LOCAL_QR_FALLBACK: 先画本地那份，隧道通了再覆盖。
+       这两张图在 docs/qr/，跟着 Pages 走 —— 隧道挂了（今天断过两次）也还能付钱。 */
+    var la = document.getElementById('payQr')
+    var lw = document.getElementById('payQrWechat')
+    if (la) la.src = '../qr/alipay.jpg'
+    if (lw) lw.src = '../qr/wechat.jpg'
     shopUrl().then(function (base) {
       if (base === '') return
       fetch(base + '/api/config', { cache: 'no-store' })
@@ -538,8 +544,8 @@
           if (!qrAlipay && !qrWechat && cfg.qrUrl) qrAlipay = base + cfg.qrUrl + '?t=' + t
           var a = document.getElementById('payQr')
           var w = document.getElementById('payQrWechat')
-          if (a && qrAlipay) a.src = qrAlipay
-          if (w && qrWechat) w.src = qrWechat
+          if (a && qrAlipay) { a.onerror = function () { a.onerror = null; a.src = '../qr/alipay.jpg' }; a.src = qrAlipay }
+          if (w && qrWechat) { w.onerror = function () { w.onerror = null; w.src = '../qr/wechat.jpg' }; w.src = qrWechat }
           if (w && !qrWechat) { var f = w.parentNode; if (f) f.style.display = 'none' }
         })
         .catch(function () {})
