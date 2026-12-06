@@ -211,8 +211,13 @@
         r.appendChild(el('div', 'color:' + c.dim + ';font:10.5px/1.6 system-ui,sans-serif;flex:1', '／' + String(o.unit) + ' · ' + String(o.note)))
         buy.appendChild(r)
       }
-      buy.appendChild(el('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-top:5px',
-        '下单方式见随包附带的「购买与激活」说明；付款后收到一串卡密，粘到上面即可。'))
+      const go = el('div', 'display:flex;gap:7px;align-items:center;margin-top:7px')
+      go.appendChild(btn('打开购买页', true, () => {
+        try { window.open('https://junagent.github.io/xiom/buy/', '_blank') } catch (e) { /* 由主进程 openExternal 兜 */ }
+      }))
+      go.appendChild(el('div', 'color:' + c.dim + ';font:10.5px/1.6 system-ui,sans-serif;flex:1',
+        '自助下单、找回卡密都在那一页。付款后把卡密粘贴到上面即可。'))
+      buy.appendChild(go)
       box.appendChild(buy)
     }
 
