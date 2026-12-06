@@ -186,7 +186,7 @@ export function readmeText(stamp = '') {
     '  README.txt       这一份',
     '  manifest.json    版本、平台、时间、本次收集到的文件清单',
     '  health.json      网关自报状态（模型数、通道、超时、并发）',
-    '  selfcheck.json   六项自检结果',
+    '  selfcheck.json   八项自检结果',
     '  settings.json    宿主设置（脱敏）',
     '  keys.json        附加密钥清单（脱敏，sha256 前缀保留）',
     '  upstreams.json   通用上游登记（脱敏）',

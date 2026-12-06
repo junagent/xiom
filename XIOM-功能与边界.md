@@ -73,7 +73,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 
 ### 3.2 自检（装完第一件事）
 
-顶栏「自检」一次查六项，每项失败都带一个能直接点过去的按钮：
+顶栏「自检」一次查八项，每项失败都带一个能直接点过去的按钮：
 
 | 检查项 | 通过条件 | 失败时去哪 |
 | --- | --- | --- |
@@ -95,7 +95,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 | --- | --- |
 | `manifest.json` | 产品名/版本、系统、Electron 与 Node 版本、生成时间、打包了哪些文件 |
 | `README.txt` | 这份包是什么、里面**没有**明文密钥、建议先自己解压看一眼 |
-| `health.json` / `selfcheck.json` | 网关 `/health` 与自检六项的原始结果（上游不可达时也照实记录） |
+| `health.json` / `selfcheck.json` | 网关 `/health` 与自检八项的原始结果（上游不可达时也照实记录） |
 | `settings.json` / `keys.json` / `upstreams.json` / `catalog.json` / `context.json` | 本机配置的**脱敏**副本 |
 | `ledger.json` | 最近 200 条用量记录 |
 | `logs/*.log` | 最近 7 天日志的尾部（每个文件最多 400 KB） |

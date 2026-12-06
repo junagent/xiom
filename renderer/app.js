@@ -1402,7 +1402,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   new MutationObserver(() => { if (upBox !== null) upShow() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
 
   // ---- F) 自检面板：装完第一件事 -------------------------------------------------------
-  // 六项：模型来源、网关监听、调用密钥、账号池连通、通用上游、模型目录。每项失败都带一个
+  // 八项：模型来源、网关监听、监听端口、调用密钥、账号池连通、通用上游、模型目录、Pro 授权。每项失败都带一个
   // 能直接点过去的按钮 —— 陌生人不该靠猜哪一页能修。
   let checkBox = null
   let checkData = null
