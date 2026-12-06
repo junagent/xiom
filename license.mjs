@@ -31,6 +31,7 @@ export const FEATURES = Object.freeze({
 
 export const PLANS = Object.freeze({
   free:       { label: '免费版', price: 0,    days: 0,    features: [] },
+  trial:      { label: '试用版（14 天）', price: 0,    days: 14,   features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM] },
   monthly:    { label: 'Pro 月付', price: 4900, days: 31,  features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES] },
   yearly:     { label: 'Pro 年付', price: 39900, days: 366, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM, FEATURES.PRIORITY_SUPPORT] },
   perpetual:  { label: 'Pro 买断（含一年更新）', price: 69900, days: 3650, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM] },
