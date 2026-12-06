@@ -276,6 +276,10 @@
 .paybtns a b { display: block; font-size: 15px; color: var(--text-1); margin-bottom: 3px; }
 .paybtns a span { font-size: 12.5px; color: var(--text-3); }
 .paybtns a.alipay { border-color: rgba(22, 119, 255, .45); }
+/* PAY-AMOUNT: 要付的数字必须在扫码那一屏上，不能让买家自己记或者翻回去看。 */
+.payamount { margin: 0 0 14px; padding: 12px 14px; border: 1px solid rgba(255, 176, 32, .45); border-radius: 10px; background: rgba(255, 176, 32, .08); }
+.payamount b { font-size: 20px; color: var(--text-1); }
+.payamount span { display: block; margin-top: 4px; font-size: 12.5px; color: var(--text-2); line-height: 1.6; }
 /* MOBILE-PAY-FIX: 手机上二维码不藏起来 —— 它还能「长按存相册 → 扫一扫选相册」，
    也能给坐在电脑前的另一个人扫。只把尺寸收一收，别撑出屏幕。 */
 @media (max-width: 720px) {
@@ -508,6 +512,7 @@
         </div>
         <div id="payBox" style="display:none;margin-top:20px;border-top:1px solid var(--line);padding-top:18px">
           <h3 style="margin:0 0 8px;font-size:15px">扫码付款</h3>
+          <div class="payamount" id="payAmount" style="display:none"></div>
           <p class="hint" style="margin:0 0 12px">微信或支付宝扫这个码。<strong>付款金额要和所选档位一致</strong>，并在备注里填上面生成的订单号。付完回来点「查我的卡」。</p>
           <div class="paybtns" id="payBtns"></div>
           <div class="qr2">
@@ -631,9 +636,14 @@
     el.className = 'out' + (cls ? ' ' + cls : '')
   }
 
+
+  planEl.addEventListener('change', function () {
+    currentPlan = planEl.value /* PAY-AMOUNT: 手改下拉框也要同步 */
+  })
   document.querySelectorAll('[data-plan]').forEach(function (b) {
     b.addEventListener('click', function () {
       planEl.value = b.getAttribute('data-plan')
+      currentPlan = planEl.value /* PAY-AMOUNT */
       document.getElementById('order').scrollIntoView({ behavior: 'smooth' })
       contactEl.focus()
     })
@@ -650,6 +660,7 @@
   }
 
   var current = ''
+  var currentPlan = '' /* PAY-AMOUNT: 记住最后选的档位，付款区要显示对应金额 */
   var shopBase = null
 
   function trimSlash(u) {
@@ -774,6 +785,20 @@
     })
   }
 
+
+  /* PAY-AMOUNT: 把「付多少、买的哪档、备注填什么」写在收款码正上方。 */
+  function paintAmount(plan, id) {
+    var box = document.getElementById('payAmount')
+    if (!box) return
+    var p = plan || currentPlan || planEl.value
+    var ref = id || current || ''
+    if (!p || PRICE[p] === undefined) { box.style.display = 'none'; return }
+    box.innerHTML = '应付 <b>&yen;' + PRICE[p] + '</b>'
+      + '<span>' + LABEL[p] + ' · ' + DAYS[p] + ' 天' + (ref === '' ? '' : ' · 付款备注里填 <strong>' + ref + '</strong>') + '</span>'
+      /* PAY-AMOUNT-REF: 没有订单号时不说「备注里填 ___」，空话比不说更糟。 */
+      + '<span>个人收款码不能带金额，请手动填 <strong>' + PRICE[p] + '</strong> —— 金额对不上要人工核对，出卡会慢。</span>'
+    box.style.display = 'block'
+  }
   function showQr(src) {
     var box = document.getElementById('payBox')
     var hint = document.getElementById('payHint')
@@ -785,7 +810,9 @@
     if (w && !qrWechat) { var f = w.parentNode; if (f) f.style.display = 'none' }
     if (!qrAlipay && !qrWechat && !src) return
     paintMobile()
-    if (hint) hint.textContent = '扫码后手动填金额，备注里务必写订单号 ' + (current || '') + ' —— 作者确认到账后这页会自动出卡。'
+    paintAmount(currentPlan, current) /* PAY-AMOUNT */
+    if (hint) hint.textContent = '扫码后手动填 ' + (PRICE[currentPlan] !== undefined ? '¥' + PRICE[currentPlan] : '金额')
+      + '，备注里务必写订单号 ' + (current || '') + ' —— 作者确认到账后这页会自动出卡。'
     box.style.display = 'block'
   }
 
@@ -1011,7 +1038,9 @@
     var machine = machineEl.value.trim()
     var id = orderId()
     current = id
+    currentPlan = plan /* PAY-AMOUNT */
     buildPayload(plan, id, contact, machine)
+    paintAmount(plan, id) /* PAY-AMOUNT */
     /* 一键下单：把订单塞进 GitHub issue 的标题与正文，买家不用复制粘贴。 */
     var pm = document.getElementById('payManual')
     if (pm) { pm.href = issueUrl(plan, id, contact, machine) }
