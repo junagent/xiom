@@ -6,11 +6,13 @@ body:
   - type: markdown
     attributes:
       value: |
-        **说明**：这是人工通道。填完提交后，作者会在这条 issue 里回你付款方式（支付宝 / 微信收款码），你付款时**把这条 issue 的编号写进备注**，付完作者把卡密回在这里。
+        **说明**：这是人工通道。填完提交后，作者会在这条 issue 里回你付款方式（支付宝 / 微信收款码），你付款时**把这条 issue 的编号写进备注**，付完在下面补上付款信息，作者把卡密回在这里。
 
         价格：月付 ¥49 / 年付 ¥399 / 买断 ¥699 / 团队 ¥1499（5 席位）。
         年付最划算（折合 ¥33/月）。**7 天无理由退款**。
 
+        > ⚠️ 注意：这里填的所有内容都是**公开可见**的，不要填密码、不要填完整手机号。联系方式建议只填邮箱；微信号如需公开请自行决定，付完也可以只在备注里写订单号后四位。
+        >
         > 想先白用 14 天再决定？不用在这里排队 —— 装好 XIOM，点右上角授权胶囊，面板里填个邮箱就能直接领，立刻生效。
 
   - type: dropdown
@@ -29,8 +31,8 @@ body:
     id: contact
     attributes:
       label: 联系方式
-      description: 邮箱或微信号，用来发卡和到期提醒。只填给作者看，不会公开在页面上。
-      placeholder: you@example.com 或 微信号
+      description: 邮箱优先，用来发卡和到期提醒。GitHub issue 是公开的，请勿填写密码或完整手机号。
+      placeholder: you@example.com
     validations:
       required: true
 
@@ -52,10 +54,52 @@ body:
     validations:
       required: false
 
+  - type: dropdown
+    id: pay_method
+    attributes:
+      label: 付款方式（付完再回来改这条）
+      description: 还没付就选「还没付」。付完后编辑这条 issue 或在评论里补上。
+      options:
+        - 还没付
+        - 支付宝
+        - 微信
+        - 爱发电
+    validations:
+      required: false
+
+  - type: input
+    id: pay_time
+    attributes:
+      label: 付款时间（付完再填）
+      description: 例如 2026-12-06 21:30。没付就留空。
+      placeholder: 2026-12-06 21:30
+    validations:
+      required: false
+
+  - type: input
+    id: pay_amount
+    attributes:
+      label: 付款金额（付完再填）
+      description: 必须和所选档位一致，例如 ¥399。
+      placeholder: ¥399
+    validations:
+      required: false
+
+  - type: input
+    id: order_no
+    attributes:
+      label: 订单号 / 转账备注（付完再填）
+      description: 付款时备注里写的 issue 编号，或支付宝/微信订单号后四位。不要贴完整订单截图。
+      placeholder: 例如 issue #12，或订单号后四位 1234
+    validations:
+      required: false
+
   - type: checkboxes
     id: ack
     attributes:
       label: 确认
       options:
         - label: 我知道卡密是一串离线签名文本，粘进 XIOM 就生效，不需要联网验证。
+          required: true
+        - label: 我知道这条 issue 是公开的，我填的联系方式会被所有人看到。
           required: true

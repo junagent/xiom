@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 自助购买页（先看这里）
+    url: https://junagent.github.io/xiom/buy/
+    about: 四档价格、试用 14 天、付款方式都在这里
+  - name: 买 Pro 人工通道说明
+    url: https://github.com/junagent/xiom/issues/1
+    about: 自助页打不开时，看这里怎么人工下单
