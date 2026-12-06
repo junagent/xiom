@@ -32,3 +32,4 @@ audit/downloads2/
 audit/*
 !audit/lib.mjs
 !audit/wmclose.ps1
+rel-upload.txt
