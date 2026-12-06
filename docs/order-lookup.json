@@ -1,5 +1,5 @@
 {
-  "shopUrl": "https://substantial-pontiac-burst-hip.trycloudflare.com",
-  "updatedAt": "2026-12-06T00:35:02.274Z",
+  "shopUrl": "https://smoking-types-honey-chance.trycloudflare.com",
+  "updatedAt": "2026-12-06T00:39:57.560Z",
   "note": "这是售卖台的公网地址（cloudflared 快速隧道，重启会变）。变了下一次跑 node publish.mjs --push 顶掉它。"
 }
