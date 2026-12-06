@@ -795,7 +795,8 @@
           .then(function (r) { return r.json().then(function (d) { return { s: r.status, d: d } }) })
           .then(function (res) {
             if (res.s === 200 && res.d.ok === true) {
-              say(outEl, '订单 ' + id + ' 已登记，你已经下单成功了 —— 不用再做什么。作者会通过 ' + contact + ' 把收款方式发给你，付完当场发卡。想更快就走下面直接付（有账号的话），备注填 ' + id + '。', 'ok')
+              /* REGISTER-CTA: 收款码就在同一页，别再叫买家去等邮件 —— 那等于让他关掉页面。 */
+              say(outEl, '订单 ' + id + ' 已登记成功 —— 下一步就是付钱：往上滑到收款码，扫码付款，备注里填 ' + id + '。付完作者确认到账，这一页会自动出卡。', 'ok')
               startWait(base, id, contact)
             } else {
               say(outEl, '订单信息已生成（登记没成功：' + (res.d && res.d.error ? res.d.error : res.s) + '）。照常去付款，备注里填 ' + id + '，出卡可能稍慢。')
