@@ -257,7 +257,7 @@
         </div>
         <div class="step">
           <h3>点「复制订单信息」，然后去付款</h3>
-          <p>复制出来的那段里带一个订单号 <code>XIOM-ORD-XXXXXX-XXX</code>。付款时把它粘进<strong>备注</strong>里 —— 有备注就能自动对上，没有备注要等人工核对。</p>
+          <p>复制出来的那段里带一个订单号 <code>XIOM-ORD-XXXXXX-XXX</code>。付款时把它粘进<strong>备注</strong>里 —— 这样作者一眼就能对上是哪一单。没填也能按金额核对，但会慢一些。</p>
         </div>
         <div class="step">
           <h3>回来点「查我的卡」</h3>
@@ -266,7 +266,7 @@
       </div>
       <div class="box" style="margin-top:26px">
         <h3>付完多久能拿到？</h3>
-        <p>有备注的订单通常<strong>几十秒内</strong>自动出卡（作者机器上跑的售卖台收到平台回调就签发）。凌晨或作者不在线时按人工处理，最迟 24 小时内。</p>
+        <p>现在的收款方式是<strong>支付宝 / 微信个人收款码</strong>，这类码没有付款回调，所以到账由作者<strong>手工确认</strong>：工作时间内通常 <strong>10 分钟内</strong>，最迟 24 小时。确认的那一刻，你开着的那一页会自动出卡，不用刷新。</p>
         <p>超过 24 小时没收到，直接在 <a href="https://github.com/junagent/xiom/issues/new">GitHub issue</a> 里贴订单号，或回你付款的那条消息。</p>
       </div>
     </div>
@@ -556,7 +556,7 @@
     if (w && qrWechat) w.src = qrWechat
     if (w && !qrWechat) { var f = w.parentNode; if (f) f.style.display = 'none' }
     if (!qrAlipay && !qrWechat && !src) return
-    if (hint) hint.textContent = '扫码后手动填金额，备注里务必写订单号 ' + (current || '') + ' —— 有备注几十秒自动出卡。'
+    if (hint) hint.textContent = '扫码后手动填金额，备注里务必写订单号 ' + (current || '') + ' —— 作者确认到账后这页会自动出卡。'
     box.style.display = 'block'
   }
 
@@ -682,7 +682,7 @@
       '联系方式：' + contact,
       '机器指纹：' + (machine === '' ? '不绑定' : machine),
       '',
-      '付款时请把上面这个订单号填进备注 —— 有备注几秒自动出卡。',
+      '付款时请把上面这个订单号填进备注 —— 方便作者立刻对上这笔账。',
     ].join('\n')
   }
 
@@ -707,7 +707,7 @@
     box.style.display = 'block'
     card.style.display = 'none'
     if (copyBtn) copyBtn.style.display = 'none'
-    waitSay('订单 ' + id + ' 已提交。付完款这里会自动出卡，页面不用刷新。', 'ok')
+    waitSay('订单 ' + id + ' 已提交。付完款后作者确认到账，这里会自动出卡，页面不用刷新。', 'ok')
 
     function tick() {
       waitTries += 1
@@ -733,7 +733,7 @@
             return
           }
           if (res.s === 200 && res.d && res.d.ok === true) {
-            waitSay('已登记，正在等你付款…（已等 ' + (waitTries * 5) + ' 秒）付完自动出卡，不用刷新。', '')
+            waitSay('已登记，正在等你付款…（已等 ' + (waitTries * 5) + ' 秒）付完由作者确认到账，确认后这里自动出卡。', '')
           } else {
             waitSay('正在查询…（已等 ' + (waitTries * 5) + ' 秒）', '')
           }
