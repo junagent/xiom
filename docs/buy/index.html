@@ -678,6 +678,11 @@
   var payLinkAlipay = ''
   var payLinkWechat = ''
 
+  /* WX-BROWSER: 微信内置浏览器（MicroMessenger）会拦支付宝域名。 */
+  function isWeChat() {
+    try { return /MicroMessenger/i.test(navigator.userAgent) } catch (e) { return false }
+  }
+
   function isPhone() {
     try {
       if (/Android|iPhone|iPad|iPod|HarmonyOS|Mobile/i.test(navigator.userAgent)) return true
@@ -693,22 +698,48 @@
     if (!box) return
     var key = payLinkAlipay + '|' + payLinkWechat
     if (box.getAttribute('data-mkey') === key) return
+    var wx = isWeChat()
     var rows = [
       { name: '支付宝', cls: 'alipay', link: payLinkAlipay, img: '../qr/alipay.jpg' },
       { name: '微信', cls: 'wechat', link: payLinkWechat, img: '../qr/wechat.jpg' }
     ]
+    /* 微信里先用微信付：那条路一定通。支付宝排在后面并说明原因。 */
+    if (wx) rows.reverse()
     var html = ''
-    rows.forEach(function (r) {
-      if (r.link) {
+    rows.forEach(function (r, i) {
+      var blocked = wx && r.cls === 'alipay'
+      if (r.link && !blocked) {
         html += '<a class="' + r.cls + '" href="' + r.link + '"><b>用' + r.name + '付</b><span>点一下直接打开' + r.name + '，不用扫码</span></a>'
+      } else if (r.link && blocked) {
+        html += '<a class="' + r.cls + '" href="javascript:void 0" data-copy="' + r.link + '"><b>用支付宝付</b><span>微信里打不开支付宝：点这里复制链接，粘到手机浏览器里打开</span></a>'
       } else {
         html += '<a class="' + r.cls + '" href="' + r.img + '"><b>保存' + r.name + '收款码</b><span>长按图片存到相册，再到' + r.name + '「扫一扫 → 相册」里选它</span></a>'
       }
     })
+    if (wx) {
+      html += '<p class="hint" style="margin:6px 0 0">在微信里也可以直接长按下面的支付宝码，选「识别图中二维码」以外的办法：先存图，再去支付宝「扫一扫 → 相册」。</p>'
+    }
     box.innerHTML = html
     var alt = document.getElementById('qrAltHint')
     if (alt) alt.style.display = 'block'
     box.setAttribute('data-mkey', key)
+    /* 微信里那条支付宝按钮用 javascript:void 0，靠复制链接走外浏览器。 */
+    var els = box.querySelectorAll ? box.querySelectorAll('[data-copy]') : []
+    for (var j = 0; j < els.length; j += 1) {
+      (function (el) {
+        el.addEventListener('click', function (ev) {
+          ev.preventDefault()
+          var v = el.getAttribute('data-copy') || ''
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(v)
+            else { var ta = document.createElement('textarea'); ta.value = v; document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta) }
+            el.querySelector('span').textContent = '已复制，粘到手机浏览器打开就能付'
+          } catch (e) {
+            el.querySelector('span').textContent = v
+          }
+        })
+      })(els[j])
+    }
   }
 
   /* 两条静态码都拿：买家手机里可能只有其中一个 App。
