@@ -57,6 +57,12 @@
   .tag { display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px; border-radius: 999px; background: var(--green-dim); border: 1px solid var(--green-line); color: var(--green); font-size: 12.5px; font-weight: 600; }
   .hero h1 { margin: 20px 0 0; font-size: clamp(26px, 4.6vw, 40px); line-height: 1.2; letter-spacing: -.02em; font-weight: 800; }
   .hero h1 em { font-style: normal; color: var(--green); }
+  /* 首屏必须有一个能点的地方。原来 hero 只有文字，从链接进来的人要滚过三张
+     截图才看到第一个按钮 —— 在那之前最省事的动作是关掉标签页。 */
+  .hero-cta { margin: 26px auto 0; display: flex; gap: 12px; justify-content: center; flex-wrap: wrap; }
+  .hero-cta .btn { height: 46px; padding: 0 26px; font-size: 15px; }
+  .hero-note { margin: 14px auto 0; max-width: 560px; font-size: 12.8px; color: var(--text-3); }
+
   .hero p.lead { margin: 16px auto 0; max-width: 620px; font-size: 16px; color: var(--text-2); line-height: 1.7; }
 
   section { padding: 48px 0; border-top: 1px solid var(--line); }
@@ -163,6 +169,14 @@
       <p class="lead">
         免费版已经能一直用，不限期、不阉割。Pro 加的是团队与规模化那七项：
         局域网共享、上游与密钥不设上限、路由链不限条数、账本保留十年并每天自动出报表、渠道预热。
+      </p>
+      <div class="hero-cta">
+        <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">免费下载（含免费版）</a>
+        <a class="btn btn-ghost" href="#trial">先白用 14 天 Pro</a>
+      </div>
+      <p class="hero-note">
+        XIOM 是 Windows 桌面软件：把本机已登录的账号和自备 API Key 汇成一个
+        OpenAI / Anthropic 兼容地址，Cherry Studio、Cline、Cursor、Claude Code 直接填进去就能用。
       </p>
     </div>
   </section>
