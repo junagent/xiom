@@ -25,6 +25,7 @@
   let data = null
   let note = ''
   let draft = ''
+  let trialContact = ''
   let busy = false
 
   const onKey = (e) => { if (e.key === 'Escape') close() }
@@ -199,6 +200,26 @@
     act.appendChild(row)
     box.appendChild(act)
 
+    // ---- 先白用 14 天（只在非 Pro 时给）----
+    if (!isPro) {
+      const t = el('div', 'border-top:1px solid ' + c.line + ';padding:9px 0 4px')
+      t.appendChild(el('div', 'font:600 12.5px/1.5 system-ui,sans-serif', '先白用 14 天'))
+      t.appendChild(el('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin:2px 0 6px',
+        '不花钱、不绑支付方式、到期不扣费。开 6 项 Pro 能力（只差「优先支持」），同一台机器只能领一次。'))
+      const ti = el('input', 'width:100%;box-sizing:border-box;padding:6px 7px;border-radius:7px;border:1px solid ' + c.line +
+        ';background:' + c.btn + ';color:' + c.fg + ';font:11.5px/1.5 system-ui,sans-serif')
+      ti.value = trialContact
+      ti.placeholder = '邮箱或微信号（到期前提醒你）'
+      ti.addEventListener('input', () => { trialContact = ti.value })
+      t.appendChild(ti)
+      const tr = el('div', 'display:flex;gap:7px;margin-top:6px;align-items:center')
+      tr.appendChild(btn('领取 14 天试用', true, () => claimTrial(), busy))
+      tr.appendChild(el('div', 'color:' + c.dim + ';font:10.5px/1.6 system-ui,sans-serif;flex:1',
+        '领到即生效，不用复制卡密。'))
+      t.appendChild(tr)
+      box.appendChild(t)
+    }
+
     // ---- 购买 ----
     const offers = Array.isArray(d.offers) ? d.offers : []
     if (offers.length > 0) {
@@ -284,6 +305,35 @@
 
   /* 手动预热：只有拿到 pool-warm 的授权才有这个按钮；后端也会再挡一次（402）。
      这里不等它跑完就刷新 —— 预热是背景活，界面先显示「正在预热」，结果由下次读取带回来。 */
+  /* 领试用：填个联系方式就行，卡由售卖台签、面板就地激活。
+   * 失败只改提示文字 —— 试用领不到不该让人以为整个软件坏了。 */
+  const claimTrial = () => {
+    if (busy) return
+    const who = trialContact.trim()
+    if (who === '') { note = '先填一个邮箱或微信号，到期前好提醒你'; render(); return }
+    busy = true
+    note = '正在领试用卡…'
+    render()
+    call({ action: 'trial', contact: who })
+      .then((r) => r.json())
+      .then((d) => {
+        busy = false
+        if (d.ok === true) {
+          data = { ...(data ?? {}), ...d }
+          const days = Number(d.days) || 0
+          const until = String(d.expiresAt ?? '').slice(0, 10)
+          note = (d.already === true ? '这台机器之前领过，已用原来那张卡激活。' : '试用已开通。')
+            + (days > 0 ? '有效期 ' + days + ' 天' : '') + (until !== '' ? '（到 ' + until + '）' : '')
+          syncChip()
+        } else {
+          data = { ...(data ?? {}), ...d }
+          note = String(d.error ?? '领取失败，稍后再试')
+        }
+        render()
+      })
+      .catch((e) => { busy = false; note = '领取失败：' + String((e && e.message) || e); render() })
+  }
+
   const warmNow = () => {
     if (busy) return
     busy = true

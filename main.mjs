@@ -543,6 +543,59 @@ async function boot() {
     tier: entitlement.ok ? 'pro' : 'free',
     offers: OFFERS.map((o) => ({ plan: o.plan, label: o.label, price: o.price, unit: o.unit })),
   })
+  /* ---------------- 应用内领试用 ----------------
+   * 买家在授权面板里填一个联系方式，直接拿到能用的 Pro，不用跳浏览器、不用摸卡密。
+   * 地址不在代码里写死：问 GitHub Pages 上那份 order-lookup.json，隧道换了地址也不怕。
+   * 任何一步失败都只返回 { ok:false, error:'中文原因' }，绝不抛出去。 */
+  const TRIAL_LOOKUP_URL = 'https://junagent.github.io/xiom/order-lookup.json'
+  const TRIAL_TIMEOUT_MS = 12000
+  const fetchJson = async (url, init) => {
+    const ctrl = new AbortController()
+    const timer = setTimeout(() => ctrl.abort(), TRIAL_TIMEOUT_MS)
+    try {
+      const res = await fetch(url, { ...init, signal: ctrl.signal })
+      const text = await res.text()
+      let body = null
+      try { body = JSON.parse(text) } catch { body = null }
+      return { status: res.status, body, text }
+    } finally { clearTimeout(timer) }
+  }
+  const claimTrial = async (contact) => {
+    const who = String(contact ?? '').trim()
+    if (who === '') return { ok: false, error: '留一个邮箱或微信号，到期前好提醒你' }
+    if (entitlement.ok) return { ok: false, error: '这台机器已经是 Pro 了，不用再领试用' }
+    const desk = await fetchJson(TRIAL_LOOKUP_URL, { headers: { 'cache-control': 'no-cache' } })
+    const shop = String(desk.body?.shopUrl ?? '').replace(/\/+$/, '')
+    if (desk.status !== 200 || shop === '') {
+      return { ok: false, error: '读不到发卡地址（这台机器可能连不上网）——可以直接去 https://junagent.github.io/xiom/buy/ 领' }
+    }
+    const r = await fetchJson(shop + '/api/trial', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ contact: who, machine: machineId }),
+    })
+    const card = String(r.body?.card ?? '')
+    if (r.status !== 200 || card === '') {
+      return { ok: false, error: String(r.body?.error ?? '发卡服务没应答（' + r.status + '），稍后再试或去购买页领') }
+    }
+    /* 卡拿到手就地激活：买家不该为了「不花钱试一下」去复制粘贴一长串。 */
+    const applied = activateLicense({ dataDir, token: card, fingerprint: machineId })
+    if (!applied.ok) return { ok: false, error: '卡拿到了但激活失败：' + String(applied.reason ?? '') + '（可以手动粘到上面那个框里试试）', card }
+    entitlement = readEntitlement({ dataDir, fingerprint: machineId })
+    gateNotes = []
+    console.log('[xiom] trial activated: ' + String(applied.planLabel ?? '') + ' (' + who + ')')
+    try { rearmChainLimit('trial') } catch (e) { console.warn('[xiom] chain rearm failed: ' + String(e?.message ?? e)) }
+    try { if (gate(entitlement, FEATURES.POOL_WARM)) void rearmPoolWarm('trial') } catch {}
+    return {
+      ok: true,
+      already: r.body?.already === true,
+      orderId: String(r.body?.orderId ?? ''),
+      expiresAt: String(r.body?.expiresAt ?? ''),
+      days: Number(r.body?.days ?? 0),
+      planLabel: String(applied.planLabel ?? '试用版'),
+    }
+  }
+
   const licenseBody = () => ({
     ...describeEntitlement(entitlement, { fingerprint: machineId }),
     machineId,
@@ -599,6 +652,10 @@ async function boot() {
         /* 用户若在这期间把卡密粘回来，历史还在。 */
         try { if (usage !== null) usage.setKeepDays(FREE_LIMITS.ledgerDays) } catch {}
         return json(res, 200, { ok: true, ...licenseBody() })
+      }
+      if (action === 'trial') {
+        const got = await claimTrial(patch.contact)
+        return json(res, got.ok ? 200 : 400, { ...got, ...licenseBody() })
       }
       if (action === 'verify') {
         /* 只看一眼，不写盘：用户可以先确认这张卡能不能用在这台机器上。 */
