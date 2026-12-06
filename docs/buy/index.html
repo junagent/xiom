@@ -124,6 +124,15 @@
   details p { margin: 10px 0 0 22px; color: var(--text-2); font-size: 13.8px; line-height: 1.7; }
   details code { font-family: var(--mono); font-size: 12.5px; color: var(--green); background: var(--green-dim); padding: 1px 5px; border-radius: 4px; }
 
+  /* 付钱的页面上必须有一张真的截图。陌生人在这一页做的决定是「信不信这东西
+     真存在」，不是「价格合不合适」—— 光有文字，最省事的动作是关掉标签页。 */
+  .proof { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; align-items: start; }
+  @media (max-width: 780px) { .proof { grid-template-columns: 1fr; } }
+  .proof figure { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
+  .proof img { display: block; width: 100%; height: auto; border-bottom: 1px solid var(--line); }
+  .proof figcaption { padding: 9px 13px; font-size: 12.6px; color: var(--text-3); line-height: 1.5; }
+  .proof .side { display: grid; gap: 14px; }
+
   footer { border-top: 1px solid var(--line); padding: 26px 0 40px; font-size: 12.7px; color: var(--text-3); }
   footer .wrap { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; }
   footer a { color: var(--text-2); }
@@ -155,6 +164,27 @@
         免费版已经能一直用，不限期、不阉割。Pro 加的是团队与规模化那七项：
         局域网共享、上游与密钥不设上限、路由链不限条数、账本保留十年并每天自动出报表、渠道预热。
       </p>
+    </div>
+  </section>
+
+  <section id="proof" style="border-top:none;padding-top:26px;padding-bottom:0">
+    <div class="wrap">
+      <div class="proof">
+        <figure>
+          <img src="../shots/main-dark.png" alt="XIOM 主界面" loading="lazy" />
+          <figcaption>这是软件本身，不是示意图：左边是账号池与聚合渠道，右边是每个模型的实际延迟。截图取自 1.3.4 正式版。</figcaption>
+        </figure>
+        <div class="side">
+          <figure>
+            <img src="../shots/selfcheck.png" alt="八项自检" loading="lazy" />
+            <figcaption>八项自检：哪一环不通，一眼看到是哪个。</figcaption>
+          </figure>
+          <figure>
+            <img src="../shots/upstreams.png" alt="上游与聚合渠道" loading="lazy" />
+            <figcaption>Pro 的用法：一条组合 = 一组渠道 + 一个调度策略。</figcaption>
+          </figure>
+        </div>
+      </div>
     </div>
   </section>
 
