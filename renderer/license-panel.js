@@ -129,6 +129,27 @@
       '本机指纹 ' + String(d.machineId ?? '')))
     box.appendChild(now)
 
+    // EXPIRY-BANNER ---- 快到期时在软件里直接提醒。这是真提醒：不依赖邮件或微信，
+    // 打开面板就看见；文案里也从没承诺过会往外发消息。
+    if (isPro) {
+      const left = Number(d.daysLeft) || 0
+      if (left > 0 && left <= 7) {
+        const rush = left <= 3
+        const w = el('div', 'border-radius:9px;padding:8px 10px;margin:8px 0 0;border:1px solid ' + (rush ? c.danger : c.line) +
+          ';background:' + c.chip + ';color:' + c.fg + ';font:11.5px/1.6 system-ui,sans-serif')
+        w.appendChild(el('div', 'font:600 11.5px/1.6 system-ui,sans-serif;color:' + (rush ? c.danger : c.accent),
+          rush ? ('还有 ' + left + ' 天就到期了') : ('还有 ' + left + ' 天到期')))
+        w.appendChild(el('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-top:2px',
+          '到期不扣费，只退回免费版上限：局域网共享、不限上游/密钥/链、10 年账本会关掉。现在续一张，天数接着走。'))
+        const br = el('div', 'display:flex;gap:7px;margin-top:6px')
+        br.appendChild(btn('去续费', true, () => {
+          try { window.open('https://junagent.github.io/xiom/buy/', '_blank') } catch (e) { /* 主进程 openExternal 兜 */ }
+        }))
+        w.appendChild(br)
+        box.appendChild(w)
+      }
+    }
+
     // ---- 已解锁 / 未解锁 ----
     const feats = Array.isArray(d.features) ? d.features : []
     const labels = d.featureLabels ?? {}
@@ -209,7 +230,7 @@
       const ti = el('input', 'width:100%;box-sizing:border-box;padding:6px 7px;border-radius:7px;border:1px solid ' + c.line +
         ';background:' + c.btn + ';color:' + c.fg + ';font:11.5px/1.5 system-ui,sans-serif')
       ti.value = trialContact
-      ti.placeholder = '邮箱或微信号（到期前提醒你）'
+      ti.placeholder = '邮箱或微信号（续费时好联系你）'
       ti.addEventListener('input', () => { trialContact = ti.value })
       t.appendChild(ti)
       const tr = el('div', 'display:flex;gap:7px;margin-top:6px;align-items:center')
@@ -310,7 +331,7 @@
   const claimTrial = () => {
     if (busy) return
     const who = trialContact.trim()
-    if (who === '') { note = '先填一个邮箱或微信号，到期前好提醒你'; render(); return }
+    if (who === '') { note = '先填一个邮箱或微信号，续费时好联系你'; render(); return }
     busy = true
     note = '正在领试用卡…'
     render()
@@ -384,7 +405,7 @@
     const head = trial ? '试用' : 'Pro'
     chip.textContent = days > 0 ? (head + ' · 还有 ' + days + ' 天') : (head + ' 已到期')
     chip.className = days > 14 && !trial ? 'pro' : ''
-    chip.title = String(d.planLabel ?? 'Pro') + (d.expiresAt ? '，有效期至 ' + String(d.expiresAt).slice(0, 10) : '') + (trial ? '。到期后自动退回免费版，不会扣费' : '') + '。点这里管理授权'
+    chip.title = String(d.planLabel ?? 'Pro') + (d.expiresAt ? '，有效期至 ' + String(d.expiresAt).slice(0, 10) : '') + (trial ? '。到期后自动退回免费版，不会扣费' : '') + (days <= 7 ? '。快到期了，点开看续费' : '') + '。点这里管理授权'
   }
 
   const open = () => {

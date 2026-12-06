@@ -232,7 +232,7 @@
         <p style="margin-top:0">付款渠道还没全部开通，所以这里给一条不花钱的路：<strong>14 天 Pro，功能位开 6 项</strong>（局域网共享、上游/密钥/路由链不限、账本保留 10 年、渠道预热）。到期不会自动扣费 —— 这里没有绑任何支付方式，也就没有「忘记取消」这回事。</p>
         <div class="row">
           <div class="field">
-            <label>联系方式（邮箱或微信号，到期前提醒你）</label>
+            <label>联系方式（邮箱或微信号，续费时好联系你）</label>
             <input id="tContact" type="text" placeholder="you@example.com" autocomplete="off" />
           </div>
           <div class="field">
@@ -651,7 +651,7 @@
     var card = document.getElementById('tCard')
     var contact = document.getElementById('tContact').value.trim()
     var machine = document.getElementById('tMachine').value.trim()
-    if (contact === '') { trialSay('先填一个联系方式 —— 到期前要用它提醒你。', 'warn'); return }
+    if (contact === '') { trialSay('先填一个联系方式 —— 续费时要靠它找到你。', 'warn'); return }
     if (machine === '') { trialSay('机器指纹必填。在 XIOM 里点顶栏胶囊就能看到。', 'warn'); return }
     btn.disabled = true
     trialSay('正在发卡…')

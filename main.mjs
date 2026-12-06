@@ -562,7 +562,7 @@ async function boot() {
   }
   const claimTrial = async (contact) => {
     const who = String(contact ?? '').trim()
-    if (who === '') return { ok: false, error: '留一个邮箱或微信号，到期前好提醒你' }
+    if (who === '') return { ok: false, error: '留一个邮箱或微信号，续费时好联系你' }
     if (entitlement.ok) return { ok: false, error: '这台机器已经是 Pro 了，不用再领试用' }
     const desk = await fetchJson(TRIAL_LOOKUP_URL, { headers: { 'cache-control': 'no-cache' } })
     const shop = String(desk.body?.shopUrl ?? '').replace(/\/+$/, '')
