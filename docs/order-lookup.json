@@ -1,5 +1,9 @@
 {
   "shopUrl": "https://runtime-candy-imports-numeric.trycloudflare.com",
-  "updatedAt": "2026-12-06T00:46:18.691Z",
+  "updatedAt": "2026-12-06T01:10:12.956Z",
+  "channels": {
+    "afdian": "",
+    "mbd": ""
+  },
   "note": "这是售卖台的公网地址（cloudflared 快速隧道，重启会变）。变了下一次跑 node publish.mjs --push 顶掉它。"
 }

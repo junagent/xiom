@@ -245,9 +245,11 @@
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:4px">
           <button class="btn btn-primary" id="gen">生成订单信息</button>
           <button class="btn btn-ghost" id="copy">复制</button>
-          <a class="btn btn-ghost" id="payAfdian" href="https://afdian.com/a/xiom" target="_blank" rel="noopener">去爱发电付款</a>
-          <a class="btn btn-ghost" id="payMbd" href="https://mbd.pub/o/xiom" target="_blank" rel="noopener">去面包多付款</a>
+          <a class="btn btn-ghost" id="payAfdian" href="#" target="_blank" rel="noopener" style="display:none">去爱发电付款</a>
+          <a class="btn btn-ghost" id="payMbd" href="#" target="_blank" rel="noopener" style="display:none">去面包多付款</a>
+          <a class="btn btn-ghost" id="payManual" href="https://github.com/junagent/xiom/issues/1" target="_blank" rel="noopener">人工通道（留言下单）</a>
         </div>
+        <p class="hint" id="channelNote" style="margin:12px 0 0">正在检查可用付款渠道…</p>
         <div class="out" id="out"></div>
         <div id="payBox" style="display:none;margin-top:20px;border-top:1px solid var(--line);padding-top:18px">
           <h3 style="margin:0 0 8px;font-size:15px">扫码付款</h3>
@@ -256,7 +258,7 @@
           <p class="hint" style="margin:10px 0 0" id="payHint"></p>
         </div>
         <p class="hint" style="margin-top:14px">
-          付款链接打不开，说明该渠道还没开通 —— 用 <a href="https://github.com/junagent/xiom/issues/new?title=%E8%B4%AD%E4%B9%B0%20Pro%EF%BC%88%E8%AF%B7%E5%9C%A8%E6%AD%A4%E5%A1%AB%E5%86%99%E6%A1%A3%E4%BD%8D%E4%B8%8E%E8%81%94%E7%B3%BB%E6%96%B9%E5%BC%8F%EF%BC%89&body=%E6%A1%A3%E4%BD%8D%EF%BC%9A%0A%E8%81%94%E7%B3%BB%E6%96%B9%E5%BC%8F%EF%BC%9A%0A%E6%9C%BA%E5%99%A8%E6%8C%87%E7%BA%B9%EF%BC%88%E5%8F%AF%E9%80%89%EF%BC%89%EF%BC%9A%0A" target="_blank" rel="noopener">GitHub issue</a> 联系作者走人工通道。
+          只显示当前真正开通的渠道。<strong>一个渠道都没开</strong>时，走 <a href="https://github.com/junagent/xiom/issues/1" target="_blank" rel="noopener">人工通道</a>：在那条 issue 里写下档位和联系方式，作者回你付款方式，付完当场发卡。
         </p>
       </div>
 
@@ -434,6 +436,36 @@
   }
 
   loadQr()
+
+  /* 渠道开关由 ../order-lookup.json 的 channels 决定：
+     空字符串 = 该渠道还没开通，按钮不显示（避免把买家点到一个空店铺再流失）。
+     两个都空时只留人工通道。 */
+  function loadChannels() {
+    var note = document.getElementById('channelNote')
+    var a = document.getElementById('payAfdian')
+    var m = document.getElementById('payMbd')
+    fetch('../order-lookup.json', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null })
+      .then(function (cfg) {
+        var ch = (cfg && cfg.channels) || {}
+        var opened = []
+        if (ch.afdian) { a.href = ch.afdian; a.style.display = ''; opened.push('爱发电') }
+        else { a.style.display = 'none' }
+        if (ch.mbd) { m.href = ch.mbd; m.style.display = ''; opened.push('面包多') }
+        else { m.style.display = 'none' }
+        if (!note) return
+        if (opened.length > 0) {
+          note.innerHTML = '可用付款渠道：<strong>' + opened.join(' / ') + '</strong>。也可以走人工通道。'
+        } else {
+          note.innerHTML = '平台渠道尚未开通。请走 <a href="https://github.com/junagent/xiom/issues/1" target="_blank" rel="noopener">人工通道</a> 下单 —— 在 issue 里留言档位与联系方式，作者回你付款方式。'
+        }
+      })
+      .catch(function () {
+        if (note) note.textContent = '渠道状态读取失败。可先走人工通道（GitHub issue）联系作者。'
+      })
+  }
+
+  loadChannels()
 
   function buildPayload(plan, id, contact, machine) {
     payloadEl.value = [
