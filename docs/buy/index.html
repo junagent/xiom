@@ -249,6 +249,12 @@
           <a class="btn btn-ghost" id="payMbd" href="https://mbd.pub/o/xiom" target="_blank" rel="noopener">去面包多付款</a>
         </div>
         <div class="out" id="out"></div>
+        <div id="payBox" style="display:none;margin-top:20px;border-top:1px solid var(--line);padding-top:18px">
+          <h3 style="margin:0 0 8px;font-size:15px">扫码付款</h3>
+          <p class="hint" style="margin:0 0 12px">微信或支付宝扫这个码。<strong>付款金额要和所选档位一致</strong>，并在备注里填上面生成的订单号。付完回来点「查我的卡」。</p>
+          <img id="payQr" alt="收款码" style="width:220px;height:220px;object-fit:contain;background:#fff;border-radius:10px;padding:8px;display:block" />
+          <p class="hint" style="margin:10px 0 0" id="payHint"></p>
+        </div>
         <p class="hint" style="margin-top:14px">
           付款链接打不开，说明该渠道还没开通 —— 用 <a href="https://github.com/junagent/xiom/issues/new?title=%E8%B4%AD%E4%B9%B0%20Pro%EF%BC%88%E8%AF%B7%E5%9C%A8%E6%AD%A4%E5%A1%AB%E5%86%99%E6%A1%A3%E4%BD%8D%E4%B8%8E%E8%81%94%E7%B3%BB%E6%96%B9%E5%BC%8F%EF%BC%89&body=%E6%A1%A3%E4%BD%8D%EF%BC%9A%0A%E8%81%94%E7%B3%BB%E6%96%B9%E5%BC%8F%EF%BC%9A%0A%E6%9C%BA%E5%99%A8%E6%8C%87%E7%BA%B9%EF%BC%88%E5%8F%AF%E9%80%89%EF%BC%89%EF%BC%9A%0A" target="_blank" rel="noopener">GitHub issue</a> 联系作者走人工通道。
         </p>
@@ -399,6 +405,36 @@
       .catch(function () { shopBase = ''; return '' })
   }
 
+  var qrCache = null
+
+  /* 售卖台上放了 public/qr.png 就把它显示出来，买家扫码即付；没放就退回平台链接。 */
+  function loadQr() {
+    shopUrl().then(function (base) {
+      if (base === '') return
+      fetch(base + '/api/config', { cache: 'no-store' })
+        .then(function (r) { return r.ok ? r.json() : null })
+        .then(function (cfg) {
+          if (!cfg || !cfg.qrUrl) return
+          qrCache = base + cfg.qrUrl + '?t=' + Date.now()
+          var img = document.getElementById('payQr')
+          if (img) img.src = qrCache
+        })
+        .catch(function () {})
+    })
+  }
+
+  function showQr(src) {
+    var box = document.getElementById('payBox')
+    var img = document.getElementById('payQr')
+    var hint = document.getElementById('payHint')
+    if (!box || !img || !src) return
+    img.src = src
+    if (hint) hint.textContent = '付款备注里务必写订单号 ' + (current || '') + ' —— 有备注几十秒自动出卡。'
+    box.style.display = 'block'
+  }
+
+  loadQr()
+
   function buildPayload(plan, id, contact, machine) {
     payloadEl.value = [
       '档位：' + LABEL[plan] + '（¥' + PRICE[plan] + ' / ' + DAYS[plan] + ' 天）',
@@ -419,6 +455,9 @@
     current = id
     buildPayload(plan, id, contact, machine)
     say(outEl, '正在登记订单…')
+
+    /* 有收款码就顺便显示出来，买家不用跳平台 */
+    if (qrCache !== null) showQr(qrCache)
 
     /* 先在售卖台建单：这样平台回调一进来就能立刻定位到这张单并出卡。
        售卖台连不上也不算失败 —— 回调侧有「按金额补建」的兜底，钱不会白付。 */
