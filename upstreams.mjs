@@ -232,14 +232,21 @@ export function createUpstreams(options = {}) {
     entry.lastCheck = { at: Date.now(), ok: result?.ok === true, ms: Number(result?.ms) || 0, error: text(result?.error, 200), note: text(result?.note, 200) }
   }
 
+  /* ALIAS-FIELDS ---- 接受 OpenAI 习惯的字段名。
+     起因：有人按 OpenAI 的写法传 { apiKey, label }，我们只认 key/alias，
+     未知字段被静默丢掉 —— 返回 200、hasKey:false、0 个模型，看起来配好了其实没有。
+     那种「成功了但没生效」比报错难查十倍，所以在入口就把同义字段接上。 */
+  const keyFrom = (o) => text(o.key ?? o.apiKey ?? o.api_key ?? o.token, 400)
+  const aliasFrom = (o) => text(o.alias ?? o.label ?? o.id ?? '', 40).toLowerCase()
+
   const add = async (input = {}) => {
-    const baseUrl = normaliseBase(input.baseUrl)
+    const baseUrl = normaliseBase(input.baseUrl ?? input.baseURL ?? input.base_url)
     if (baseUrl === '') throw new Error('填一个 http(s):// 开头的地址')
-    const alias = text(input.alias, 40).toLowerCase()
-    if (!ALIAS_RE.test(alias)) throw new Error('别名只能用 a-z 0-9 - _，以字母或数字开头，最长 32')
+    const alias = aliasFrom(input)
+    if (!ALIAS_RE.test(alias)) throw new Error('别名只能用 a-z 0-9 - _，以字母或数字开头，最长 32（收到的是「' + alias + '」）')
     if (byAlias(alias) !== null) throw new Error('别名 ' + alias + ' 已经用过')
     const name = text(input.name, 60) || alias
-    const key = text(input.key, 400)
+    const key = keyFrom(input)
     const entry = {
       id: idOf(alias + '|' + Date.now() + '|' + Math.random()), name, alias, baseUrl,
       keyEnc: key === '' ? '' : wrapKey(key), models: [], enabled: true, createdAt: Date.now(), lastCheck: null,
@@ -269,22 +276,25 @@ export function createUpstreams(options = {}) {
     const entry = find(id)
     if (entry === null) throw new Error('没有这个上游')
     if (patch.name !== undefined) entry.name = text(patch.name, 60) || entry.name
-    if (patch.alias !== undefined) {
-      const alias = text(patch.alias, 40).toLowerCase()
-      if (!ALIAS_RE.test(alias)) throw new Error('别名只能用 a-z 0-9 - _，以字母或数字开头，最长 32')
+    if (patch.alias !== undefined || patch.label !== undefined) {
+      const alias = aliasFrom(patch)
+      if (!ALIAS_RE.test(alias)) throw new Error('别名只能用 a-z 0-9 - _，以字母或数字开头，最长 32（收到的是「' + alias + '」）')
       const other = byAlias(alias)
       if (other !== null && other.id !== entry.id) throw new Error('别名 ' + alias + ' 已经用过')
       entry.alias = alias
     }
-    if (patch.baseUrl !== undefined) {
-      const baseUrl = normaliseBase(patch.baseUrl)
+    /* 改地址也认 OpenAI 习惯的 baseURL：add() 早就认了，update() 不认就是同一类静默失败 ——
+       传 baseURL 的人会拿到 200 和一句没变的旧地址。 */
+    if (patch.baseUrl !== undefined || patch.baseURL !== undefined || patch.base_url !== undefined) {
+      const baseUrl = normaliseBase(patch.baseUrl ?? patch.baseURL ?? patch.base_url)
       if (baseUrl === '') throw new Error('填一个 http(s):// 开头的地址')
       entry.baseUrl = baseUrl
     }
     if (patch.enabled !== undefined) entry.enabled = patch.enabled !== false
-    if (typeof patch.key === 'string' && patch.key !== '') {
-      entry.keyEnc = wrapKey(text(patch.key, 400))
-      secrets.set(entry.id, text(patch.key, 400))
+    const newKey = keyFrom(patch)
+    if (newKey !== '') {
+      entry.keyEnc = wrapKey(newKey)
+      secrets.set(entry.id, newKey)
     }
     if (patch.clearKey === true) { entry.keyEnc = ''; secrets.delete(entry.id) }
     if (patch.models !== undefined) {
