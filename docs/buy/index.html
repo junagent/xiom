@@ -294,6 +294,12 @@
         </div>
         <p class="hint" id="channelNote" style="margin:12px 0 0">正在检查可用付款渠道…</p>
         <div class="out" id="out"></div>
+        <div id="waitBox" style="display:none;margin-top:18px;border-top:1px solid var(--line);padding-top:16px">
+          <h3 style="margin:0 0 8px;font-size:15px">等卡</h3>
+          <div class="out" id="waitMsg"></div>
+          <textarea id="waitCard" readonly style="display:none;margin-top:12px;width:100%;min-height:92px;background:var(--bg-2);border:1px solid var(--line-2);border-radius:9px;color:var(--green);font-family:var(--mono);font-size:12px;padding:10px;line-height:1.5"></textarea>
+          <div style="margin-top:10px"><button class="btn btn-primary btn-sm" id="waitCopy" style="display:none">复制卡密</button></div>
+        </div>
         <div id="transferBox" style="display:none;margin-top:20px;border-top:1px solid var(--line);padding-top:18px">
           <h3 style="margin:0 0 8px;font-size:15px">转账付款</h3>
           <p class="hint" style="margin:0 0 10px">转账到下面的账号，<strong>金额和所选档位一致</strong>，备注里填订单号。作者核对后手动发卡（通常几小时内）。</p>
@@ -614,6 +620,77 @@
     ].join('\n')
   }
 
+  /* ---- 等卡：付完款自动出卡。买家不用自己翻到「找回卡密」区手动查。 ---- */
+  var waitTimer = null
+  var waitTries = 0
+  var WAIT_MAX = 180 /* 5 秒 x 180 = 15 分钟 */
+
+  function stopWait() {
+    if (waitTimer !== null) { clearTimeout(waitTimer); waitTimer = null }
+  }
+
+  function waitSay(text, cls) { say(document.getElementById('waitMsg'), text, cls) }
+
+  function startWait(base, id, contact) {
+    var box = document.getElementById('waitBox')
+    var card = document.getElementById('waitCard')
+    var copyBtn = document.getElementById('waitCopy')
+    if (!box || !card) return
+    stopWait()
+    waitTries = 0
+    box.style.display = 'block'
+    card.style.display = 'none'
+    if (copyBtn) copyBtn.style.display = 'none'
+    waitSay('订单 ' + id + ' 已提交。付完款这里会自动出卡，页面不用刷新。', 'ok')
+
+    function tick() {
+      waitTries += 1
+      var u = base + '/api/lookup?order=' + encodeURIComponent(id) + '&contact=' + encodeURIComponent(contact)
+      fetch(u, { cache: 'no-store' })
+        .then(function (r) {
+          return r.json()
+            .then(function (d) { return { s: r.status, d: d } })
+            .catch(function () { return { s: r.status, d: null } })
+        })
+        .then(function (res) {
+          if (res.s === 200 && res.d && res.d.ok === true && res.d.status === 'paid' && res.d.card) {
+            stopWait()
+            card.value = String(res.d.card)
+            card.style.display = 'block'
+            if (copyBtn) copyBtn.style.display = 'inline-block'
+            waitSay('付好了 —— 卡密在下面。整段复制，粘进 XIOM 的授权面板即可。', 'ok')
+            return
+          }
+          if (res.s === 403 || res.s === 404) {
+            stopWait()
+            waitSay('这张单在售卖台上查不到（' + ((res.d && res.d.error) || res.s) + '）。请把订单号 ' + id + ' 发给作者。', 'warn')
+            return
+          }
+          if (res.s === 200 && res.d && res.d.ok === true) {
+            waitSay('已登记，正在等你付款…（已等 ' + (waitTries * 5) + ' 秒）付完自动出卡，不用刷新。', '')
+          } else {
+            waitSay('正在查询…（已等 ' + (waitTries * 5) + ' 秒）', '')
+          }
+          if (waitTries >= WAIT_MAX) {
+            stopWait()
+            waitSay('等了 15 分钟还没确认到账。已经付过款的话，稍后用下面的「找回卡密」再查一次；也可以把订单号 ' + id + ' 直接发给作者。', 'warn')
+            return
+          }
+          waitTimer = setTimeout(tick, 5000)
+        })
+        .catch(function () {
+          if (waitTries >= WAIT_MAX) {
+            stopWait()
+            waitSay('连不上售卖台。稍后用下面的「找回卡密」再查一次。', 'warn')
+            return
+          }
+          waitTimer = setTimeout(tick, 5000)
+        })
+    }
+
+    tick()
+  }
+
   document.getElementById('gen').addEventListener('click', function () {
     var contact = contactEl.value.trim()
     if (contact === '') { say(outEl, '先填一个联系方式，不然发不了卡。', 'warn'); contactEl.focus(); return }
@@ -647,6 +724,7 @@
           .then(function (res) {
             if (res.s === 200 && res.d.ok === true) {
               say(outEl, '订单 ' + id + ' 已登记，你已经下单成功了 —— 不用再做什么。作者会通过 ' + contact + ' 把收款方式发给你，付完当场发卡。想更快就走下面直接付（有账号的话），备注填 ' + id + '。', 'ok')
+              startWait(base, id, contact)
             } else {
               say(outEl, '订单信息已生成（登记没成功：' + (res.d && res.d.error ? res.d.error : res.s) + '）。照常去付款，备注里填 ' + id + '，出卡可能稍慢。')
             }
@@ -719,6 +797,18 @@
     t.select()
     try { document.execCommand('copy') } catch (e) {}
     trialSay('卡密已复制。', 'ok')
+  })
+
+  document.getElementById('waitCopy').addEventListener('click', function () {
+    var t2 = document.getElementById('waitCard')
+    if (!t2 || t2.value === '') { waitSay('还没有卡密。', 'warn'); return }
+    t2.style.display = 'block'
+    t2.select()
+    try { document.execCommand('copy') } catch (e) {}
+    var done = function () { waitSay('卡密已复制。粘进 XIOM 顶栏胶囊里的输入框。', 'ok') }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(t2.value).then(done, done)
+    } else { done() }
   })
 
   document.getElementById('lookup').addEventListener('click', function () {
