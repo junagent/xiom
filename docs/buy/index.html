@@ -294,6 +294,16 @@
         </div>
         <p class="hint" id="channelNote" style="margin:12px 0 0">正在检查可用付款渠道…</p>
         <div class="out" id="out"></div>
+        <div id="transferBox" style="display:none;margin-top:20px;border-top:1px solid var(--line);padding-top:18px">
+          <h3 style="margin:0 0 8px;font-size:15px">转账付款</h3>
+          <p class="hint" style="margin:0 0 10px">转账到下面的账号，<strong>金额和所选档位一致</strong>，备注里填订单号。作者核对后手动发卡（通常几小时内）。</p>
+          <p style="margin:0 0 8px;font-size:15px"><span id="transferName" style="color:var(--text-2)"></span> <code id="transferAcct" style="font-size:15px"></code></p>
+          <div style="display:flex;gap:10px;flex-wrap:wrap;margin:0 0 10px">
+            <button class="btn btn-ghost" id="copyAcct">复制账号</button>
+            <button class="btn btn-ghost" id="copyOrder">复制订单号</button>
+          </div>
+          <p class="hint" style="margin:0" id="transferHint"></p>
+        </div>
         <div id="payBox" style="display:none;margin-top:20px;border-top:1px solid var(--line);padding-top:18px">
           <h3 style="margin:0 0 8px;font-size:15px">扫码付款</h3>
           <p class="hint" style="margin:0 0 12px">微信或支付宝扫这个码。<strong>付款金额要和所选档位一致</strong>，并在备注里填上面生成的订单号。付完回来点「查我的卡」。</p>
@@ -479,6 +489,68 @@
   }
 
   loadQr()
+
+  /* 售卖台配了 SHOP_TRANSFER（或 config.json 的 transfer）就显示转账区。
+     二维码要一张图，转账账号只要一个字符串 —— 出图这件事卡住过整条链，所以两条都留着。 */
+  var transferAcct = ''
+
+  function loadTransfer() {
+    shopUrl().then(function (base) {
+      if (base === '') return
+      fetch(base + '/api/config', { cache: 'no-store' })
+        .then(function (r) { return r.ok ? r.json() : null })
+        .then(function (cfg) {
+          if (!cfg || !cfg.transfer) return
+          transferAcct = String(cfg.transfer)
+          var box = document.getElementById('transferBox')
+          var acct = document.getElementById('transferAcct')
+          var name = document.getElementById('transferName')
+          var hint = document.getElementById('transferHint')
+          if (acct) acct.textContent = transferAcct
+          if (name) name.textContent = cfg.transferName ? cfg.transferName + '：' : ''
+          if (hint) hint.textContent = '付款备注里务必写订单号 ' + (current || '（先点上面的「生成订单信息」）') + '。'
+          if (box) box.style.display = 'block'
+        })
+        .catch(function () {})
+    })
+  }
+
+  /* 这个页面没有独立的 copyText 助手 —— 用和「复制订单信息」同一条路径：
+     先试 navigator.clipboard，失败退回 execCommand。 */
+  function copyAny(text) {
+    return new Promise(function (resolve) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(function () { resolve(true) }, function () { resolve(false) })
+        return
+      }
+      var ta = document.createElement("textarea")
+      ta.value = text
+      ta.style.position = "fixed"
+      ta.style.opacity = "0"
+      document.body.appendChild(ta)
+      ta.select()
+      var ok = false
+      try { ok = document.execCommand("copy") } catch (e) { ok = false }
+      document.body.removeChild(ta)
+      resolve(ok)
+    })
+  }
+
+  function bindCopy(id, read) {
+    var el = document.getElementById(id)
+    if (!el) return
+    el.addEventListener('click', function () {
+      var text = read()
+      if (text === '') { say(document.getElementById('transferHint'), '还没有可复制的值。', 'warn'); return }
+      copyAny(text).then(function (ok) {
+        say(document.getElementById('transferHint'), ok ? '已复制：' + text : '复制失败，请手动选中复制。', ok ? 'ok' : 'warn')
+      })
+    })
+  }
+
+  bindCopy('copyAcct', function () { return transferAcct })
+  bindCopy('copyOrder', function () { return current || '' })
+  loadTransfer()
 
   /* 渠道开关由 ../order-lookup.json 的 channels 决定：
      空字符串 = 该渠道还没开通，按钮不显示（避免把买家点到一个空店铺再流失）。
