@@ -116,7 +116,11 @@
   .field textarea { resize: vertical; min-height: 92px; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; }
   .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
   @media (max-width: 560px) { .row { grid-template-columns: 1fr; } }
-  .hint { font-size: 12.3px; color: var(--text-3); margin-top: 6px; line-height: 1.55; }
+  .hint { font-size: 13px; color: var(--text-3); line-height: 1.7; }
+  .qr2 { display: flex; gap: 20px; flex-wrap: wrap; margin: 4px 0 0; }
+  .qr2 figure { margin: 0; text-align: center; }
+  .qr2 img { width: 200px; height: 200px; object-fit: contain; background: #fff; border: 1px solid var(--line-2); border-radius: 10px; padding: 8px; display: block; }
+  .qr2 figcaption { margin-top: 7px; font-size: 12.5px; color: var(--text-2); font-weight: 600; }
   .out { margin-top: 14px; font-size: 13px; }
   .out.ok { color: var(--green); }
   .out.warn { color: var(--amber); }
@@ -357,7 +361,10 @@
         <div id="payBox" style="display:none;margin-top:20px;border-top:1px solid var(--line);padding-top:18px">
           <h3 style="margin:0 0 8px;font-size:15px">扫码付款</h3>
           <p class="hint" style="margin:0 0 12px">微信或支付宝扫这个码。<strong>付款金额要和所选档位一致</strong>，并在备注里填上面生成的订单号。付完回来点「查我的卡」。</p>
-          <img id="payQr" alt="收款码" style="width:220px;height:220px;object-fit:contain;background:#fff;border-radius:10px;padding:8px;display:block" />
+          <div class="qr2">
+            <figure><img id="payQr" alt="支付宝收款码" /><figcaption>支付宝</figcaption></figure>
+            <figure><img id="payQrWechat" alt="微信收款码" /><figcaption>微信</figcaption></figure>
+          </div>
           <p class="hint" style="margin:10px 0 0" id="payHint"></p>
         </div>
         <p class="hint" style="margin-top:14px">
@@ -513,16 +520,27 @@
   var qrCache = null
 
   /* 售卖台上放了 public/qr.png 就把它显示出来，买家扫码即付；没放就退回平台链接。 */
+  var qrAlipay = ''
+  var qrWechat = ''
+
+  /* 两条静态码都拿：买家手机里可能只有其中一个 App。
+     都没配就退回 /qr.png 那张旧的，再没有就不显示扫码区。 */
   function loadQr() {
     shopUrl().then(function (base) {
       if (base === '') return
       fetch(base + '/api/config', { cache: 'no-store' })
         .then(function (r) { return r.ok ? r.json() : null })
         .then(function (cfg) {
-          if (!cfg || !cfg.qrUrl) return
-          qrCache = base + cfg.qrUrl + '?t=' + Date.now()
-          var img = document.getElementById('payQr')
-          if (img) img.src = qrCache
+          if (!cfg) return
+          var t = Date.now()
+          if (cfg.qrAlipayUrl) qrAlipay = base + cfg.qrAlipayUrl + '?t=' + t
+          if (cfg.qrWechatUrl) qrWechat = base + cfg.qrWechatUrl + '?t=' + t
+          if (!qrAlipay && !qrWechat && cfg.qrUrl) qrAlipay = base + cfg.qrUrl + '?t=' + t
+          var a = document.getElementById('payQr')
+          var w = document.getElementById('payQrWechat')
+          if (a && qrAlipay) a.src = qrAlipay
+          if (w && qrWechat) w.src = qrWechat
+          if (w && !qrWechat) { var f = w.parentNode; if (f) f.style.display = 'none' }
         })
         .catch(function () {})
     })
@@ -530,11 +548,15 @@
 
   function showQr(src) {
     var box = document.getElementById('payBox')
-    var img = document.getElementById('payQr')
     var hint = document.getElementById('payHint')
-    if (!box || !img || !src) return
-    img.src = src
-    if (hint) hint.textContent = '付款备注里务必写订单号 ' + (current || '') + ' —— 有备注几十秒自动出卡。'
+    if (!box) return
+    var a = document.getElementById('payQr')
+    var w = document.getElementById('payQrWechat')
+    if (a && (qrAlipay || src)) a.src = qrAlipay || src
+    if (w && qrWechat) w.src = qrWechat
+    if (w && !qrWechat) { var f = w.parentNode; if (f) f.style.display = 'none' }
+    if (!qrAlipay && !qrWechat && !src) return
+    if (hint) hint.textContent = '扫码后手动填金额，备注里务必写订单号 ' + (current || '') + ' —— 有备注几十秒自动出卡。'
     box.style.display = 'block'
   }
 
