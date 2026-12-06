@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/junagent/xiom/actions/workflows/ci.yml/badge.svg)](https://github.com/junagent/xiom/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-416D08.svg)](LICENSE) [![Release](https://img.shields.io/github/v/release/junagent/xiom?color=416D08)](https://github.com/junagent/xiom/releases/latest)
 
-**[下载最新版本](https://github.com/junagent/xiom/releases/latest)** · **[官网 / 介绍页](https://junagent.github.io/xiom/)** · [功能与边界说明](XIOM-功能与边界.md) · **[购买 Pro](https://junagent.github.io/xiom/buy/)** · [购买与激活](购买与激活.md) · [更新记录](CHANGELOG.md)
+**[下载最新版本](https://github.com/junagent/xiom/releases/latest)** · **[官网 / 介绍页](https://junagent.github.io/xiom/)** · [功能与边界说明](XIOM-功能与边界.md) · **[购买 Pro](https://junagent.github.io/xiom/buy/)** · **[配置指南](https://junagent.github.io/xiom/guide/)** · [购买与激活](购买与激活.md) · [更新记录](CHANGELOG.md)
 
 **把你在各家平台上能用的模型，变成一个本机的 OpenAI / Anthropic 兼容端点。**
 
@@ -175,6 +175,17 @@ npm test
 - **自己构建**：`node scripts/build-from-source.mjs` 一条命令产出两个安装包与校验和；另附 `ASAR-MANIFEST.txt`（`app.asar` 内每个文件的 SHA256 + 总摘要 `asar-tree-sha256`），你可以把自己构建的东西和发布包逐文件比一遍。详见 [`BUILDING.md`](BUILDING.md)。
 
 没签名的代价是首次运行会有「未知发布者」提示 —— 那是 Windows SmartScreen 对任何未签名程序的固定表现，与文件是否被篡改无关；篡改与否请用上面的哈希判断。
+## 配置指南
+
+不装 XIOM 也用得上。这几篇讲的是「把多个上游收成一个地址」这件事本身 —— 协议怎么拼、客户端怎么配、哪里最容易卡住：
+
+- [什么是 OpenAI 兼容接口](https://junagent.github.io/xiom/guide/openai-compatible/) —— baseURL 该填到哪、401/404/400 各查什么
+- [为什么要在本机跑一个 AI 网关](https://junagent.github.io/xiom/guide/multi-model-gateway/) —— N 个客户端 × M 个上游，为什么不该配 N×M 次
+- [Claude Code 换模型 / 走中转](https://junagent.github.io/xiom/guide/claude-code/) —— `ANTHROPIC_BASE_URL` 的正确写法与最常见的 400
+- [Cherry Studio 接多模型](https://junagent.github.io/xiom/guide/cherry-studio/) —— 自定义提供商、模型名撞车怎么办
+- [Codex CLI 配置自定义端点](https://junagent.github.io/xiom/guide/codex-cli/) —— `config.toml` 与 Responses 协议
+- [本地网关的安全边界](https://junagent.github.io/xiom/guide/local-gateway-safety/) —— 127.0.0.1 与 0.0.0.0 差多大事、密钥怎么发
+
 ## 文档
 
 - [`XIOM-功能与边界.md`](XIOM-功能与边界.md)：端口、页面、协议矩阵、边界清单、配置地图、构建验收配方（随包发布）
