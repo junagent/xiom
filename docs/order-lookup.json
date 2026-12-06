@@ -1,5 +1,5 @@
 {
-  "shopUrl": "https://town-tour-programmer-dreams.trycloudflare.com",
-  "updatedAt": "2026-12-06T00:17:17.674Z",
+  "shopUrl": "https://dozen-rendered-arizona-equilibrium.trycloudflare.com",
+  "updatedAt": "2026-12-06T00:26:32.780Z",
   "note": "这是售卖台的公网地址（cloudflared 快速隧道，重启会变）。变了下一次跑 node publish.mjs --push 顶掉它。"
 }
