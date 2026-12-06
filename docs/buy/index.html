@@ -270,7 +270,22 @@
   /* 付钱的页面上必须有一张真的截图。陌生人在这一页做的决定是「信不信这东西
      真存在」，不是「价格合不合适」—— 光有文字，最省事的动作是关掉标签页。 */
   .proof { display: grid; grid-template-columns: 1.35fr 1fr; gap: 14px; align-items: start; }
-  @media (max-width: 780px) { .proof { grid-template-columns: 1fr; } }
+  /* MOBILE-PAY: 手机上没有「扫自己屏幕」这件事，所以先给按钮，二维码降级成备选。 */
+.paybtns { display: none; gap: 10px; flex-direction: column; }
+.paybtns a { display: block; text-decoration: none; border: 1px solid var(--line-2); border-radius: 10px; padding: 13px 16px; background: var(--bg-2); }
+.paybtns a b { display: block; font-size: 15px; color: var(--text-1); margin-bottom: 3px; }
+.paybtns a span { font-size: 12.5px; color: var(--text-3); }
+.paybtns a.alipay { border-color: rgba(22, 119, 255, .45); }
+/* MOBILE-PAY-FIX: 手机上二维码不藏起来 —— 它还能「长按存相册 → 扫一扫选相册」，
+   也能给坐在电脑前的另一个人扫。只把尺寸收一收，别撑出屏幕。 */
+@media (max-width: 720px) {
+  .paybtns { display: flex; }
+  #payBox .qr2 img { width: 100%; max-width: 230px; height: auto; }
+  #payBox .qr2 { gap: 12px; }
+  #payBox { padding-top: 14px; }
+  .paybtns a { padding: 14px 16px; }
+}
+@media (max-width: 780px) { .proof { grid-template-columns: 1fr; } }
   .proof figure { margin: 0; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
   .proof img { display: block; width: 100%; height: auto; border-bottom: 1px solid var(--line); }
   .proof figcaption { padding: 9px 13px; font-size: 12.6px; color: var(--text-3); line-height: 1.5; }
@@ -494,10 +509,14 @@
         <div id="payBox" style="display:none;margin-top:20px;border-top:1px solid var(--line);padding-top:18px">
           <h3 style="margin:0 0 8px;font-size:15px">扫码付款</h3>
           <p class="hint" style="margin:0 0 12px">微信或支付宝扫这个码。<strong>付款金额要和所选档位一致</strong>，并在备注里填上面生成的订单号。付完回来点「查我的卡」。</p>
+          <div class="paybtns" id="payBtns"></div>
           <div class="qr2">
             <figure><img id="payQr" alt="支付宝收款码" /><figcaption>支付宝</figcaption></figure>
             <figure><img id="payQrWechat" alt="微信收款码" /><figcaption>微信</figcaption></figure>
           </div>
+          <p class="hint" id="qrAltHint" style="margin:10px 0 0;display:none">
+            手机上也可以：长按上面任意一张码 → 存到相册 → 打开支付宝／微信「扫一扫 → 相册」选它。
+          </p>
           <p class="hint" style="margin:10px 0 0" id="payHint"></p>
         </div>
         <p class="hint" style="margin-top:14px">
@@ -655,6 +674,42 @@
   /* 售卖台上放了 public/qr.png 就把它显示出来，买家扫码即付；没放就退回平台链接。 */
   var qrAlipay = ''
   var qrWechat = ''
+  /* MOBILE-PAY: 两条收款码背后的付款链接。手机点按钮直接跳 App，不用扫码。 */
+  var payLinkAlipay = ''
+  var payLinkWechat = ''
+
+  function isPhone() {
+    try {
+      if (/Android|iPhone|iPad|iPod|HarmonyOS|Mobile/i.test(navigator.userAgent)) return true
+      return window.matchMedia('(max-width: 720px)').matches && 'ontouchstart' in window
+    } catch (e) { return false }
+  }
+
+  /* 有链接就给按钮（手机上唯一走得通的路），没有就退回「长按保存再去扫一扫选相册」。
+     用 data-mkey 记住上次渲染依据：链接从无到有时会重画一次。 */
+  function paintMobile() {
+    if (!isPhone()) return
+    var box = document.getElementById('payBtns')
+    if (!box) return
+    var key = payLinkAlipay + '|' + payLinkWechat
+    if (box.getAttribute('data-mkey') === key) return
+    var rows = [
+      { name: '支付宝', cls: 'alipay', link: payLinkAlipay, img: '../qr/alipay.jpg' },
+      { name: '微信', cls: 'wechat', link: payLinkWechat, img: '../qr/wechat.jpg' }
+    ]
+    var html = ''
+    rows.forEach(function (r) {
+      if (r.link) {
+        html += '<a class="' + r.cls + '" href="' + r.link + '"><b>用' + r.name + '付</b><span>点一下直接打开' + r.name + '，不用扫码</span></a>'
+      } else {
+        html += '<a class="' + r.cls + '" href="' + r.img + '"><b>保存' + r.name + '收款码</b><span>长按图片存到相册，再到' + r.name + '「扫一扫 → 相册」里选它</span></a>'
+      }
+    })
+    box.innerHTML = html
+    var alt = document.getElementById('qrAltHint')
+    if (alt) alt.style.display = 'block'
+    box.setAttribute('data-mkey', key)
+  }
 
   /* 两条静态码都拿：买家手机里可能只有其中一个 App。
      都没配就退回 /qr.png 那张旧的，再没有就不显示扫码区。 */
@@ -675,6 +730,9 @@
           if (cfg.qrAlipayUrl) qrAlipay = base + cfg.qrAlipayUrl + '?t=' + t
           if (cfg.qrWechatUrl) qrWechat = base + cfg.qrWechatUrl + '?t=' + t
           if (!qrAlipay && !qrWechat && cfg.qrUrl) qrAlipay = base + cfg.qrUrl + '?t=' + t
+          payLinkAlipay = String(cfg.alipayLink || '')
+          payLinkWechat = String(cfg.wechatLink || '')
+          paintMobile()
           var a = document.getElementById('payQr')
           var w = document.getElementById('payQrWechat')
           if (a && qrAlipay) { a.onerror = function () { a.onerror = null; a.src = '../qr/alipay.jpg' }; a.src = qrAlipay }
@@ -695,6 +753,7 @@
     if (w && qrWechat) w.src = qrWechat
     if (w && !qrWechat) { var f = w.parentNode; if (f) f.style.display = 'none' }
     if (!qrAlipay && !qrWechat && !src) return
+    paintMobile()
     if (hint) hint.textContent = '扫码后手动填金额，备注里务必写订单号 ' + (current || '') + ' —— 作者确认到账后这页会自动出卡。'
     box.style.display = 'block'
   }
