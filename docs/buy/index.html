@@ -257,14 +257,15 @@
       <div class="box" style="margin-top:18px">
         <h3>已经付过了？找回卡密</h3>
         <p>填订单号和下单时留的联系方式，两样都对才给卡 —— 单靠订单号不安全，单靠邮箱也可能撞库。</p>
+        <p class="hint">如果下单时售卖台刚好离线（页面上提示过"自助发卡当前离线"），那条单没存下联系方式：这时第二个框改填你<strong>实际付款的金额</strong>（例如 <code>399</code>），一样能取回卡密。</p>
         <div class="row">
           <div class="field" style="margin-bottom:0">
             <label>订单号</label>
             <input id="qOrder" type="text" placeholder="XIOM-ORD-XXXXXX-XXX" autocomplete="off" />
           </div>
           <div class="field" style="margin-bottom:0">
-            <label>联系方式</label>
-            <input id="qContact" type="text" placeholder="下单时填的那个" autocomplete="off" />
+            <label>联系方式（或实付金额）</label>
+            <input id="qContact" type="text" placeholder="下单时填的那个；若提示未留联系方式，改填金额如 399" autocomplete="off" />
           </div>
         </div>
         <div style="margin-top:12px"><button class="btn btn-ghost btn-sm" id="lookup">查我的卡</button></div>
@@ -379,22 +380,71 @@
   }
 
   var current = ''
+  var shopBase = null
+
+  function trimSlash(u) {
+    var t = String(u)
+    while (t.length > 0 && t.charAt(t.length - 1) === '/') t = t.slice(0, -1)
+    return t
+  }
+
+  function shopUrl() {
+    if (shopBase !== null) return Promise.resolve(shopBase)
+    return fetch('../order-lookup.json', { cache: 'no-store' })
+      .then(function (r) { return r.ok ? r.json() : null })
+      .then(function (cfg) {
+        shopBase = cfg && cfg.shopUrl ? trimSlash(cfg.shopUrl) : ''
+        return shopBase
+      })
+      .catch(function () { shopBase = ''; return '' })
+  }
+
+  function buildPayload(plan, id, contact, machine) {
+    payloadEl.value = [
+      '档位：' + LABEL[plan] + '（¥' + PRICE[plan] + ' / ' + DAYS[plan] + ' 天）',
+      '订单号：' + id,
+      '联系方式：' + contact,
+      '机器指纹：' + (machine === '' ? '不绑定' : machine),
+      '',
+      '付款时请把上面这个订单号填进备注 —— 有备注几秒自动出卡。',
+    ].join('\n')
+  }
 
   document.getElementById('gen').addEventListener('click', function () {
     var contact = contactEl.value.trim()
     if (contact === '') { say(outEl, '先填一个联系方式，不然发不了卡。', 'warn'); contactEl.focus(); return }
     var plan = planEl.value
+    var machine = machineEl.value.trim()
     var id = orderId()
     current = id
-    payloadEl.value = [
-      '档位：' + LABEL[plan] + '（¥' + PRICE[plan] + ' / ' + DAYS[plan] + ' 天）',
-      '订单号：' + id,
-      '联系方式：' + contact,
-      '机器指纹：' + (machineEl.value.trim() === '' ? '不绑定' : machineEl.value.trim()),
-      '',
-      '付款时请把上面这个订单号填进备注 —— 有备注几秒自动出卡。',
-    ].join('\n')
-    say(outEl, '订单信息已生成。复制后去付款，备注里填 ' + id + '。')
+    buildPayload(plan, id, contact, machine)
+    say(outEl, '正在登记订单…')
+
+    /* 先在售卖台建单：这样平台回调一进来就能立刻定位到这张单并出卡。
+       售卖台连不上也不算失败 —— 回调侧有「按金额补建」的兜底，钱不会白付。 */
+    shopUrl()
+      .then(function (base) {
+        if (base === '') {
+          say(outEl, '订单信息已生成（自助发卡当前离线）。复制后去付款，备注里填 ' + id + '；出卡可能要人工，最迟 24 小时。')
+          return null
+        }
+        return fetch(base + '/api/register', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ orderId: id, plan: plan, contact: contact, machine: machine }),
+        })
+          .then(function (r) { return r.json().then(function (d) { return { s: r.status, d: d } }) })
+          .then(function (res) {
+            if (res.s === 200 && res.d.ok === true) {
+              say(outEl, '订单 ' + id + ' 已登记。整段复制去付款，备注里填这个号 —— 几分钟内自动出卡。', 'ok')
+            } else {
+              say(outEl, '订单信息已生成（登记没成功：' + (res.d && res.d.error ? res.d.error : res.s) + '）。照常去付款，备注里填 ' + id + '，出卡可能稍慢。')
+            }
+          })
+      })
+      .catch(function () {
+        say(outEl, '订单信息已生成（售卖台连不上）。复制后去付款，备注里填 ' + id + '，出卡可能稍慢。')
+      })
   })
 
   document.getElementById('copy').addEventListener('click', function () {
