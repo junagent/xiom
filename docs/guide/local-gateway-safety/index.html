@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>本地 AI 网关的安全边界：127.0.0.1、0.0.0.0 与密钥分发</title>
+<meta name="description" content="把网关绑在 127.0.0.1 和绑在 0.0.0.0 是完全不同的两件事。本文讲清回环与局域网监听的区别、密钥该怎么发、共用一台机器时要注意什么，以及为什么不要把网关直接暴露到公网。" />
+<link rel="canonical" href="https://junagent.github.io/xiom/guide/local-gateway-safety/" />
+<meta property="og:type" content="article" />
+<meta property="og:url" content="https://junagent.github.io/xiom/guide/local-gateway-safety/" />
+<meta property="og:site_name" content="XIOM" />
+<meta property="og:title" content="本地 AI 网关的安全边界：127.0.0.1、0.0.0.0 与密钥分发" />
+<meta property="og:description" content="把网关绑在 127.0.0.1 和绑在 0.0.0.0 是完全不同的两件事。本文讲清回环与局域网监听的区别、密钥该怎么发、共用一台机器时要注意什么，以及为什么不要把网关直接暴露到公网。" />
+<meta property="og:image" content="https://junagent.github.io/xiom/shots/main-dark.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<link rel="icon" href="../icon.png" />
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "本地 AI 网关的安全边界：127.0.0.1、0.0.0.0 与密钥分发",
+  "description": "把网关绑在 127.0.0.1 和绑在 0.0.0.0 是完全不同的两件事。本文讲清回环与局域网监听的区别、密钥该怎么发、共用一台机器时要注意什么，以及为什么不要把网关直接暴露到公网。",
+  "inLanguage": "zh-CN",
+  "datePublished": "2026-12-06",
+  "dateModified": "2026-12-06",
+  "author": {
+    "@type": "Organization",
+    "name": "XIOM"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "name": "XIOM"
+  },
+  "mainEntityOfPage": "https://junagent.github.io/xiom/guide/local-gateway-safety/"
+}
+</script>
+<style>
+:root{--bg:#0d1013;--bg-2:#12161a;--panel:#161b20;--line:#242b33;--text:#e6e9ee;--text-2:#9aa4b1;--text-3:#6b7683;--green:#5fd39a;--green-dim:rgba(95,211,154,.12);--green-line:rgba(95,211,154,.28);--amber:#e5b567;--radius:14px;--mono:ui-monospace,SFMono-Regular,'Cascadia Code',Consolas,monospace}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.75 system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--green);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:820px;margin:0 auto;padding:0 22px}
+header.top{position:sticky;top:0;z-index:50;background:rgba(13,16,19,.88);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+header.top .wrap{max-width:960px;display:flex;align-items:center;gap:18px;height:56px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.5px;color:var(--text)}
+.brand img{width:22px;height:22px;border-radius:6px}
+header nav{display:flex;gap:16px;margin-left:auto;align-items:center;font-size:13.5px;color:var(--text-2);flex-wrap:wrap}
+header nav a{color:var(--text-2)}header nav a:hover{color:var(--text)}
+.btn{display:inline-block;padding:8px 15px;border-radius:9px;font-size:13.5px;font-weight:600;border:1px solid transparent;transition:.15s}
+.btn-primary{background:var(--green);color:#08130d}.btn-primary:hover{filter:brightness(1.08);text-decoration:none}
+.btn-ghost{border-color:var(--line-2,#2f3843);color:var(--text)}
+main{padding:46px 0 70px}
+h1{font-size:31px;line-height:1.3;margin:0 0 14px;letter-spacing:-.4px}
+h2{font-size:21px;margin:38px 0 12px;padding-top:6px;border-top:1px solid var(--line)}
+h2:first-of-type{border-top:none;margin-top:26px}
+h3{font-size:16.5px;margin:24px 0 8px;color:var(--green)}
+p{margin:0 0 14px;color:#d3d9e0}
+ul,ol{margin:0 0 16px;padding-left:22px;color:#d3d9e0}
+li{margin:5px 0}
+code{font-family:var(--mono);font-size:13.5px;background:rgba(255,255,255,.06);padding:1.5px 5px;border-radius:5px;color:#c9e8d9}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:14px 16px;overflow-x:auto;margin:0 0 18px}
+pre code{background:none;padding:0;font-size:13px;line-height:1.6;color:#cfd8e3}
+.lead{font-size:17px;color:var(--text-2);margin-bottom:26px}
+.note{border-left:3px solid var(--green);background:var(--green-dim);padding:12px 16px;border-radius:0 9px 9px 0;margin:0 0 20px;font-size:14.5px;color:#cfe6dc}
+.warn{border-left:3px solid var(--amber);background:rgba(229,181,103,.1);padding:12px 16px;border-radius:0 9px 9px 0;margin:0 0 20px;font-size:14.5px;color:#e8d5b0}
+table{width:100%;border-collapse:collapse;margin:0 0 20px;font-size:14px}
+th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--text-3);font-weight:600;font-size:12.5px;text-transform:uppercase;letter-spacing:.4px}
+td{color:#d3d9e0}
+.cta{margin:40px 0 0;padding:22px;border:1px solid var(--green-line);background:var(--green-dim);border-radius:var(--radius)}
+.cta h3{margin:0 0 8px;color:var(--text);font-size:17px}
+.cta p{margin:0 0 14px;font-size:14.5px;color:var(--text-2)}
+footer{border-top:1px solid var(--line);padding:26px 0;color:var(--text-3);font-size:13px}
+footer .wrap{max-width:960px;display:flex;gap:16px;flex-wrap:wrap;align-items:center}
+footer a{color:var(--text-2)}
+.cards{display:grid;grid-template-columns:1fr;gap:14px;margin:0 0 24px}
+.card{display:block;padding:18px 20px;border:1px solid var(--line);border-radius:var(--radius);background:var(--bg-2);transition:.15s}
+.card:hover{border-color:var(--green-line);text-decoration:none}
+.card b{display:block;color:var(--text);font-size:16px;margin-bottom:5px}
+.card span{color:var(--text-2);font-size:14px}
+@media(min-width:700px){.cards{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="../index.html"><img src="../icon.png" alt="">XIOM</a>
+  <nav>
+    <a href="../index.html">介绍</a>
+    <a href="./">指南</a>
+    <a href="../buy/">买 Pro</a>
+    <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">下载</a>
+  </nav>
+</div></header>
+<main><div class="wrap">
+<h1>本地网关的安全边界</h1>
+<p class="lead">网关里装着你所有的模型密钥。它监听在哪个地址，决定了这些密钥能被谁用。这一节没有复杂技术，但每一条都是踩过之后才知道的。</p>
+<h2>127.0.0.1 和 0.0.0.0 不是「同一个端口的两种写法」</h2>
+<table>
+<thead><tr><th>绑定地址</th><th>谁能连</th><th>适用</th></tr></thead>
+<tbody>
+<tr><td><code>127.0.0.1</code></td><td>只有本机自己</td><td>个人使用，默认就该是这个</td></tr>
+<tr><td><code>0.0.0.0</code></td><td>同一局域网内任何设备</td><td>一台机器给团队用，且你信任这个网络</td></tr>
+<tr><td>公网 IP / 端口映射</td><td>互联网上任何人</td><td>基本不该这么做</td></tr>
+</tbody>
+</table>
+<div class="warn">绑 <code>0.0.0.0</code> 之后，同一个 WiFi 下的任何设备（包括访客、室友的电脑、被劫持的智能家居）都能访问。这时候<b>唯一的防线就是密钥</b>。咖啡厅、酒店、公司开放式办公网都不适合开。</div>
+
+<h2>密钥怎么发</h2>
+<p>一条好密钥应该满足：</p>
+<ul>
+  <li><b>足够长且随机</b>，不要「test123」。</li>
+  <li><b>一人一条</b>，不要全组共用一个。共用的结果是出问题时你既不知道该断谁，也 registry 不了用量。</li>
+  <li><b>可独立吊销</b>：某人离职或者 key 泄漏，删掉那一条即可，不影响其他人。</li>
+  <li><b>带独立限额</b>：rpm、并发数按人给，一个人跑批处理不会把所有人的额度拖死。</li>
+</ul>
+<p>网关通常有「主密钥」和「附加密钥」之分。主密钥是给你自己用的，权限最高；附加密钥发给别人，可单独限速、单独删除。</p>
+
+<h2>你的上游凭据存在哪</h2>
+<p>这一点值得单独说，因为它决定了「网关被攻破」的后果有多严重：</p>
+<ul>
+  <li><b>明文 JSON</b>：拿到文件就等于拿到全部 key。很多简单实现就是这样。</li>
+  <li><b>系统凭据加密</b>：Windows 上用 DPAPI，macOS 上用 Keychain。文件被复制到另一台机器上解不开。这是桌面应用的合理做法。</li>
+  <li><b>不落盘</b>：每次启动手动输入。最安全也最难用。</li>
+</ul>
+<p>选工具时看这一条：<b>上游 key 是不是明文躺在某个 json 里</b>，能直接决定你在机器被临时接触时的风险。</p>
+
+<h2>日志里别留敏感内容</h2>
+<p>网关为了排查问题会记日志。要确认：</p>
+<ul>
+  <li>请求体里的 prompt 是否全文落盘（有些工具会，这属于隐私风险）。</li>
+  <li>Authorization 头是否被记下来（绝对不该）。</li>
+  <li>日志保留多久、放在哪、谁能读。</li>
+</ul>
+<p>如果你在用公司电脑、或者处理客户数据，这一条比前面几条都重要。</p>
+
+<h2>共用一台机器时</h2>
+<p>网关绑在 <code>127.0.0.1</code> 时，<b>这台机器上的任何进程</b>都能连。也就是说同机器上的其他用户、或者以你身份运行的其他程序，都能用你的额度。</p>
+<p>对策是给网关本身加鉴权（几乎所有网关都有），并且<b>不要在共享机器上把主密钥写进全局环境变量</b>——那等于对所有进程公开。</p>
+
+<h2>一个简单的自查清单</h2>
+<ol>
+  <li>默认绑 <code>127.0.0.1</code>，只在确实需要时临时改 <code>0.0.0.0</code>。</li>
+  <li>主密钥只自己用，给别人发附加密钥并限速。</li>
+  <li>确认上游 key 是加密存储而不是明文 JSON。</li>
+  <li>确认日志不记 Authorization 头。</li>
+  <li>不要把网关端口映射到公网。真要远程用，走 VPN 或 SSH 隧道。</li>
+  <li>定期看一眼用量账本，有没有你不认识的调用。</li>
+</ol>
+<div class="cta">
+  <h3>XIOM 就是为这件事做的</h3>
+  <p>Windows 上装一个，把本机已登录的账号和你自己的 API Key 汇成一个 <code>127.0.0.1:8326/v1</code> 的 OpenAI / Anthropic 兼容地址，任何客户端填进去就能用。免费版功能完整，不限期。</p>
+  <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">下载 XIOM</a>
+  &nbsp;<a class="btn btn-ghost" href="../index.html">看它做什么</a>
+</div>
+</div></main>
+<footer><div class="wrap">
+  <span>XIOM · MIT · Windows 本地 AI 网关</span>
+  <a href="../index.html">介绍</a>
+  <a href="./">指南</a>
+  <a href="../buy/">购买</a>
+  <a href="https://github.com/junagent/xiom">GitHub</a>
+</div></footer>
+</body>
+</html>

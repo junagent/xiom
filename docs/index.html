@@ -251,6 +251,7 @@
       <a href="buy/">直接买</a>
       <a href="#start">上手</a>
       <a href="#faq">常见问题</a>
+      <a href="guide/">指南</a>
       <a class="btn btn-ghost btn-sm" href="buy/">买 Pro</a>
       <a class="btn btn-primary btn-sm" href="#download">下载</a>
     </nav>
@@ -462,6 +463,26 @@ Model:     从 /v1/models 里挑一个</pre>
           </div>
         </div>
       </div>
+    </div>
+  </section>
+
+  <section id="guide">
+    <div class="wrap">
+      <h2>配置指南</h2>
+      <p class="sub">不装 XIOM 也用得上。这几篇讲的是「一个地址接住所有模型」这件事本身：协议怎么拼、客户端怎么配、哪里最容易卡住。</p>
+      <div class="tbl-wrap">
+        <table class="tbl">
+          <tbody>
+            <tr><td><a href="guide/openai-compatible/">什么是 OpenAI 兼容接口</a></td><td>baseURL / apiKey / model 三个字段怎么拼，404 和 401 各查哪里</td></tr>
+            <tr><td><a href="guide/multi-model-gateway/">为什么要有一个本地网关</a></td><td>N 个客户端 × M 个上游，为什么不该配 N×M 次</td></tr>
+            <tr><td><a href="guide/claude-code/">Claude Code 换模型</a></td><td>ANTHROPIC_BASE_URL 的正确写法，自建中转最常见的 400</td></tr>
+            <tr><td><a href="guide/cherry-studio/">Cherry Studio 接多模型</a></td><td>自定义提供商、模型名撞车、一个客户端里同时用好几家</td></tr>
+            <tr><td><a href="guide/codex-cli/">Codex CLI 自定义端点</a></td><td>config.toml 怎么写、Responses 协议和 Chat Completions 差在哪</td></tr>
+            <tr><td><a href="guide/local-gateway-safety/">本地网关的安全边界</a></td><td>127.0.0.1 和 0.0.0.0 差多大事、密钥怎么发</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="free-note"><a class="btn btn-ghost" href="guide/">全部指南 →</a></p>
     </div>
   </section>
 

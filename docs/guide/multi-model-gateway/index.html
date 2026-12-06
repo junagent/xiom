@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>为什么要在本机跑一个 AI 网关？而不是每个客户端各配一遍</title>
+<meta name="description" content="手上有多个模型来源时，最省事的做法不是给每个客户端配一遍 key，而是在本机跑一个网关：客户端只认一个地址，上游怎么变都不用动客户端。本文讲清这种做法解决的三类具体问题。" />
+<link rel="canonical" href="https://junagent.github.io/xiom/guide/multi-model-gateway/" />
+<meta property="og:type" content="article" />
+<meta property="og:url" content="https://junagent.github.io/xiom/guide/multi-model-gateway/" />
+<meta property="og:site_name" content="XIOM" />
+<meta property="og:title" content="为什么要在本机跑一个 AI 网关？而不是每个客户端各配一遍" />
+<meta property="og:description" content="手上有多个模型来源时，最省事的做法不是给每个客户端配一遍 key，而是在本机跑一个网关：客户端只认一个地址，上游怎么变都不用动客户端。本文讲清这种做法解决的三类具体问题。" />
+<meta property="og:image" content="https://junagent.github.io/xiom/shots/main-dark.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<link rel="icon" href="../icon.png" />
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "为什么要在本机跑一个 AI 网关？而不是每个客户端各配一遍",
+  "description": "手上有多个模型来源时，最省事的做法不是给每个客户端配一遍 key，而是在本机跑一个网关：客户端只认一个地址，上游怎么变都不用动客户端。本文讲清这种做法解决的三类具体问题。",
+  "inLanguage": "zh-CN",
+  "datePublished": "2026-12-06",
+  "dateModified": "2026-12-06",
+  "author": {
+    "@type": "Organization",
+    "name": "XIOM"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "name": "XIOM"
+  },
+  "mainEntityOfPage": "https://junagent.github.io/xiom/guide/multi-model-gateway/"
+}
+</script>
+<style>
+:root{--bg:#0d1013;--bg-2:#12161a;--panel:#161b20;--line:#242b33;--text:#e6e9ee;--text-2:#9aa4b1;--text-3:#6b7683;--green:#5fd39a;--green-dim:rgba(95,211,154,.12);--green-line:rgba(95,211,154,.28);--amber:#e5b567;--radius:14px;--mono:ui-monospace,SFMono-Regular,'Cascadia Code',Consolas,monospace}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.75 system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--green);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:820px;margin:0 auto;padding:0 22px}
+header.top{position:sticky;top:0;z-index:50;background:rgba(13,16,19,.88);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+header.top .wrap{max-width:960px;display:flex;align-items:center;gap:18px;height:56px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.5px;color:var(--text)}
+.brand img{width:22px;height:22px;border-radius:6px}
+header nav{display:flex;gap:16px;margin-left:auto;align-items:center;font-size:13.5px;color:var(--text-2);flex-wrap:wrap}
+header nav a{color:var(--text-2)}header nav a:hover{color:var(--text)}
+.btn{display:inline-block;padding:8px 15px;border-radius:9px;font-size:13.5px;font-weight:600;border:1px solid transparent;transition:.15s}
+.btn-primary{background:var(--green);color:#08130d}.btn-primary:hover{filter:brightness(1.08);text-decoration:none}
+.btn-ghost{border-color:var(--line-2,#2f3843);color:var(--text)}
+main{padding:46px 0 70px}
+h1{font-size:31px;line-height:1.3;margin:0 0 14px;letter-spacing:-.4px}
+h2{font-size:21px;margin:38px 0 12px;padding-top:6px;border-top:1px solid var(--line)}
+h2:first-of-type{border-top:none;margin-top:26px}
+h3{font-size:16.5px;margin:24px 0 8px;color:var(--green)}
+p{margin:0 0 14px;color:#d3d9e0}
+ul,ol{margin:0 0 16px;padding-left:22px;color:#d3d9e0}
+li{margin:5px 0}
+code{font-family:var(--mono);font-size:13.5px;background:rgba(255,255,255,.06);padding:1.5px 5px;border-radius:5px;color:#c9e8d9}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:14px 16px;overflow-x:auto;margin:0 0 18px}
+pre code{background:none;padding:0;font-size:13px;line-height:1.6;color:#cfd8e3}
+.lead{font-size:17px;color:var(--text-2);margin-bottom:26px}
+.note{border-left:3px solid var(--green);background:var(--green-dim);padding:12px 16px;border-radius:0 9px 9px 0;margin:0 0 20px;font-size:14.5px;color:#cfe6dc}
+.warn{border-left:3px solid var(--amber);background:rgba(229,181,103,.1);padding:12px 16px;border-radius:0 9px 9px 0;margin:0 0 20px;font-size:14.5px;color:#e8d5b0}
+table{width:100%;border-collapse:collapse;margin:0 0 20px;font-size:14px}
+th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--text-3);font-weight:600;font-size:12.5px;text-transform:uppercase;letter-spacing:.4px}
+td{color:#d3d9e0}
+.cta{margin:40px 0 0;padding:22px;border:1px solid var(--green-line);background:var(--green-dim);border-radius:var(--radius)}
+.cta h3{margin:0 0 8px;color:var(--text);font-size:17px}
+.cta p{margin:0 0 14px;font-size:14.5px;color:var(--text-2)}
+footer{border-top:1px solid var(--line);padding:26px 0;color:var(--text-3);font-size:13px}
+footer .wrap{max-width:960px;display:flex;gap:16px;flex-wrap:wrap;align-items:center}
+footer a{color:var(--text-2)}
+.cards{display:grid;grid-template-columns:1fr;gap:14px;margin:0 0 24px}
+.card{display:block;padding:18px 20px;border:1px solid var(--line);border-radius:var(--radius);background:var(--bg-2);transition:.15s}
+.card:hover{border-color:var(--green-line);text-decoration:none}
+.card b{display:block;color:var(--text);font-size:16px;margin-bottom:5px}
+.card span{color:var(--text-2);font-size:14px}
+@media(min-width:700px){.cards{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="../index.html"><img src="../icon.png" alt="">XIOM</a>
+  <nav>
+    <a href="../index.html">介绍</a>
+    <a href="./">指南</a>
+    <a href="../buy/">买 Pro</a>
+    <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">下载</a>
+  </nav>
+</div></header>
+<main><div class="wrap">
+<h1>为什么要有一个本地网关</h1>
+<p class="lead">「我直接把 key 填进客户端不就行了？」行，只要你只用一个模型、只用一台机器、只用一种客户端、并且那个 key 永远不过期。</p>
+<h2>问题一：N 个客户端 × M 个上游 = N×M 次配置</h2>
+<p>你可能有 Cursor、Cline、Cherry Studio、Claude Code、Open WebUI、几个自己写的小脚本。上游可能有 DeepSeek、Claude 官方、公司发的 Azure OpenAI、一个免费的第三方中转、本地 Ollama。</p>
+<p>每个客户端都要填一遍 baseURL + key + 模型名。想换个模型试试，等于把上面这份矩阵重填一遍。而如果中间有一个网关，配置变成 N 次（客户端 → 网关）而不是 N×M 次，上游怎么换只影响网关一处。</p>
+
+<h2>问题二：客户端支持不了的协议，网关可以翻译</h2>
+<p>这一条最实际。举两个真实场景：</p>
+<ul>
+  <li><b>Claude Code 只会说 Anthropic Messages 协议。</b>你想让它跑 DeepSeek 或本地模型，客户端本身没有「换供应商」这个选项，但它认 <code>ANTHROPIC_BASE_URL</code>。中间放一个会说 Anthropic 协议的网关，就能把 Messages 请求翻译成 Chat Completions 发给别家。</li>
+  <li><b>Codex CLI 走 Responses 协议。</b><code>/v1/responses</code> 和 <code>/v1/chat/completions</code> 不是同一套形状（<code>input</code> vs <code>messages</code>、<code>output</code> 数组 vs <code>choices</code>）。要接非 OpenAI 的上游，必须有人做这层转换。</li>
+</ul>
+<p>协议转换做全不容易：流式事件的类型、工具调用的 <code>tool_calls</code> / <code>tool_use</code> 映射、<code>system</code> 字段位置、<code>max_tokens</code> 与 <code>max_completion_tokens</code> 的差异，每一处漏了都会让客户端表现为「莫名其妙失败」。</p>
+
+<h2>问题三：一个上游挂了，你希望客户端自动换下一个</h2>
+<p>免费额度会用完，账号会掉登录，第三方中转会突然 502。手工切换的成本是：发现报错 → 想是哪个上游 → 改配置 → 重启客户端。</p>
+<p>网关可以做三件客户端做不到的事：</p>
+<ol>
+  <li><b>按渠道限流</b>：一个上游并发上限 8，就把请求排在它自己的槽里，而不是所有请求挤在一个池子里互相拖死。</li>
+  <li><b>失败熔断</b>：某个渠道连续失败就暂时摘掉，过一段时间再探活放回来。熔断状态落盘，重启后不会立刻又撞上去。</li>
+  <li><b>兜底链</b>：主模型不可用时按预设顺序换下一个，客户端只看到一次稍微慢一点的成功响应。</li>
+</ol>
+
+<h2>那代价是什么</h2>
+<table>
+<thead><tr><th>代价</th><th>实际情况</th></tr></thead>
+<tbody>
+<tr><td>多一个进程要管</td><td>一个常驻小服务，几十 MB 内存。挂了客户端会立刻报连不上，不会静默出错。</td></tr>
+<tr><td>多一跳网络</td><td>本机回环，延迟增量在亚毫秒级。真正决定体感的是上游首字延迟，不是这一跳。</td></tr>
+<tr><td>多一个要知道的东西</td><td>就一个地址、一个密钥、一份模型表。比记 M 个上游的 key 和模型名简单。</td></tr>
+</tbody>
+</table>
+<div class="note"><b>什么时候不需要</b>：只有一个客户端、只用一个官方 API、不折腾模型。那就别加中间层，直接填官方地址。</div>
+
+<h2>这类工具大概分几种</h2>
+<ul>
+  <li><b>服务端型</b>（LiteLLM、One API、new-api）：部署在服务器上，多人共用，重管理后台。</li>
+  <li><b>本地桌面型</b>（XIOM、OSW 这一类）：跑在自己机器上，重「把本机已有的账号和 key 汇起来」，不需要云账号。</li>
+  <li><b>库型</b>（各家 SDK 的 router）：写代码时用，不解决客户端的配置问题。</li>
+</ul>
+<p>选哪种看你的场景：给自己用，本地桌面型最省事；给团队用，服务端型才有账号和配额管理。</p>
+<div class="cta">
+  <h3>XIOM 就是为这件事做的</h3>
+  <p>Windows 上装一个，把本机已登录的账号和你自己的 API Key 汇成一个 <code>127.0.0.1:8326/v1</code> 的 OpenAI / Anthropic 兼容地址，任何客户端填进去就能用。免费版功能完整，不限期。</p>
+  <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">下载 XIOM</a>
+  &nbsp;<a class="btn btn-ghost" href="../index.html">看它做什么</a>
+</div>
+</div></main>
+<footer><div class="wrap">
+  <span>XIOM · MIT · Windows 本地 AI 网关</span>
+  <a href="../index.html">介绍</a>
+  <a href="./">指南</a>
+  <a href="../buy/">购买</a>
+  <a href="https://github.com/junagent/xiom">GitHub</a>
+</div></footer>
+</body>
+</html>

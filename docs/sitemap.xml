@@ -12,4 +12,46 @@
     <changefreq>weekly</changefreq>
     <priority>0.9</priority>
   </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>undefined</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/openai-compatible/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>undefined</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/multi-model-gateway/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>undefined</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/claude-code/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>undefined</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/cherry-studio/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>undefined</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/codex-cli/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>undefined</changefreq>
+    <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>https://junagent.github.io/xiom/guide/local-gateway-safety/</loc>
+    <lastmod>2026-12-06</lastmod>
+    <changefreq>undefined</changefreq>
+    <priority>0.7</priority>
+  </url>
 </urlset>

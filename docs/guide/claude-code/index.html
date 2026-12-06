@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Claude Code 怎么换模型 / 走自定义中转（ANTHROPIC_BASE_URL 完整说明）</title>
+<meta name="description" content="Claude Code 通过 ANTHROPIC_BASE_URL 和 ANTHROPIC_AUTH_TOKEN 支持自定义端点。本文讲清这两个变量的正确写法、哪些请求字段会被检查、以及自建中转最常见的 400 / 404 原因。" />
+<link rel="canonical" href="https://junagent.github.io/xiom/guide/claude-code/" />
+<meta property="og:type" content="article" />
+<meta property="og:url" content="https://junagent.github.io/xiom/guide/claude-code/" />
+<meta property="og:site_name" content="XIOM" />
+<meta property="og:title" content="Claude Code 怎么换模型 / 走自定义中转（ANTHROPIC_BASE_URL 完整说明）" />
+<meta property="og:description" content="Claude Code 通过 ANTHROPIC_BASE_URL 和 ANTHROPIC_AUTH_TOKEN 支持自定义端点。本文讲清这两个变量的正确写法、哪些请求字段会被检查、以及自建中转最常见的 400 / 404 原因。" />
+<meta property="og:image" content="https://junagent.github.io/xiom/shots/main-dark.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<link rel="icon" href="../icon.png" />
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "Claude Code 怎么换模型 / 走自定义中转（ANTHROPIC_BASE_URL 完整说明）",
+  "description": "Claude Code 通过 ANTHROPIC_BASE_URL 和 ANTHROPIC_AUTH_TOKEN 支持自定义端点。本文讲清这两个变量的正确写法、哪些请求字段会被检查、以及自建中转最常见的 400 / 404 原因。",
+  "inLanguage": "zh-CN",
+  "datePublished": "2026-12-06",
+  "dateModified": "2026-12-06",
+  "author": {
+    "@type": "Organization",
+    "name": "XIOM"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "name": "XIOM"
+  },
+  "mainEntityOfPage": "https://junagent.github.io/xiom/guide/claude-code/"
+}
+</script>
+<style>
+:root{--bg:#0d1013;--bg-2:#12161a;--panel:#161b20;--line:#242b33;--text:#e6e9ee;--text-2:#9aa4b1;--text-3:#6b7683;--green:#5fd39a;--green-dim:rgba(95,211,154,.12);--green-line:rgba(95,211,154,.28);--amber:#e5b567;--radius:14px;--mono:ui-monospace,SFMono-Regular,'Cascadia Code',Consolas,monospace}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.75 system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--green);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:820px;margin:0 auto;padding:0 22px}
+header.top{position:sticky;top:0;z-index:50;background:rgba(13,16,19,.88);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+header.top .wrap{max-width:960px;display:flex;align-items:center;gap:18px;height:56px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.5px;color:var(--text)}
+.brand img{width:22px;height:22px;border-radius:6px}
+header nav{display:flex;gap:16px;margin-left:auto;align-items:center;font-size:13.5px;color:var(--text-2);flex-wrap:wrap}
+header nav a{color:var(--text-2)}header nav a:hover{color:var(--text)}
+.btn{display:inline-block;padding:8px 15px;border-radius:9px;font-size:13.5px;font-weight:600;border:1px solid transparent;transition:.15s}
+.btn-primary{background:var(--green);color:#08130d}.btn-primary:hover{filter:brightness(1.08);text-decoration:none}
+.btn-ghost{border-color:var(--line-2,#2f3843);color:var(--text)}
+main{padding:46px 0 70px}
+h1{font-size:31px;line-height:1.3;margin:0 0 14px;letter-spacing:-.4px}
+h2{font-size:21px;margin:38px 0 12px;padding-top:6px;border-top:1px solid var(--line)}
+h2:first-of-type{border-top:none;margin-top:26px}
+h3{font-size:16.5px;margin:24px 0 8px;color:var(--green)}
+p{margin:0 0 14px;color:#d3d9e0}
+ul,ol{margin:0 0 16px;padding-left:22px;color:#d3d9e0}
+li{margin:5px 0}
+code{font-family:var(--mono);font-size:13.5px;background:rgba(255,255,255,.06);padding:1.5px 5px;border-radius:5px;color:#c9e8d9}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:14px 16px;overflow-x:auto;margin:0 0 18px}
+pre code{background:none;padding:0;font-size:13px;line-height:1.6;color:#cfd8e3}
+.lead{font-size:17px;color:var(--text-2);margin-bottom:26px}
+.note{border-left:3px solid var(--green);background:var(--green-dim);padding:12px 16px;border-radius:0 9px 9px 0;margin:0 0 20px;font-size:14.5px;color:#cfe6dc}
+.warn{border-left:3px solid var(--amber);background:rgba(229,181,103,.1);padding:12px 16px;border-radius:0 9px 9px 0;margin:0 0 20px;font-size:14.5px;color:#e8d5b0}
+table{width:100%;border-collapse:collapse;margin:0 0 20px;font-size:14px}
+th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--text-3);font-weight:600;font-size:12.5px;text-transform:uppercase;letter-spacing:.4px}
+td{color:#d3d9e0}
+.cta{margin:40px 0 0;padding:22px;border:1px solid var(--green-line);background:var(--green-dim);border-radius:var(--radius)}
+.cta h3{margin:0 0 8px;color:var(--text);font-size:17px}
+.cta p{margin:0 0 14px;font-size:14.5px;color:var(--text-2)}
+footer{border-top:1px solid var(--line);padding:26px 0;color:var(--text-3);font-size:13px}
+footer .wrap{max-width:960px;display:flex;gap:16px;flex-wrap:wrap;align-items:center}
+footer a{color:var(--text-2)}
+.cards{display:grid;grid-template-columns:1fr;gap:14px;margin:0 0 24px}
+.card{display:block;padding:18px 20px;border:1px solid var(--line);border-radius:var(--radius);background:var(--bg-2);transition:.15s}
+.card:hover{border-color:var(--green-line);text-decoration:none}
+.card b{display:block;color:var(--text);font-size:16px;margin-bottom:5px}
+.card span{color:var(--text-2);font-size:14px}
+@media(min-width:700px){.cards{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="../index.html"><img src="../icon.png" alt="">XIOM</a>
+  <nav>
+    <a href="../index.html">介绍</a>
+    <a href="./">指南</a>
+    <a href="../buy/">买 Pro</a>
+    <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">下载</a>
+  </nav>
+</div></header>
+<main><div class="wrap">
+<h1>Claude Code 换模型 / 走自定义中转</h1>
+<p class="lead">Claude Code 说自己只说 Anthropic Messages 协议，但它留了换端点的口子。问题在于这个口子的细节没人写清楚，于是大部分自建中转第一次接都会失败。</p>
+<h2>两个环境变量</h2>
+<pre><code># macOS / Linux
+export ANTHROPIC_BASE_URL=http://127.0.0.1:8326
+export ANTHROPIC_AUTH_TOKEN=你的密钥
+
+# Windows PowerShell
+$env:ANTHROPIC_BASE_URL = "http://127.0.0.1:8326"
+$env:ANTHROPIC_AUTH_TOKEN = "你的密钥"</code></pre>
+<p>注意几点：</p>
+<ul>
+  <li><b>baseURL 不包含 <code>/v1</code></b>。Claude Code 自己会拼 <code>/v1/messages</code>。填成 <code>http://127.0.0.1:8326/v1</code> 就会变成 <code>/v1/v1/messages</code> → 404。这和 OpenAI 客户端正好相反，是最常见的坑。</li>
+  <li><b>用 AUTH_TOKEN 而不是 API_KEY</b>。<code>ANTHROPIC_API_KEY</code> 存在时有些版本会优先用它并做额外的格式校验；<code>ANTHROPIC_AUTH_TOKEN</code> 就是单纯的 <code>Authorization: Bearer</code> 或 <code>x-api-key</code> 直传。</li>
+  <li><b>两个都设会打架</b>。要么清掉 <code>ANTHROPIC_API_KEY</code>，要么只设一个。</li>
+</ul>
+
+<h2>它实际发的请求长什么样</h2>
+<pre><code>POST /v1/messages
+x-api-key: {你的密钥}
+anthropic-version: 2023-06-01
+content-type: application/json
+
+{
+  "model": "claude-sonnet-4-5",
+  "max_tokens": 8192,
+  "system": [{"type": "text", "text": "..."}],
+  "messages": [{"role": "user", "content": [{"type": "text", "text": "..."}]}],
+  "stream": true,
+  "tools": [{"name": "...", "description": "...", "input_schema": {...}}]
+}</code></pre>
+<p>几个容易做漏的地方：</p>
+<ol>
+  <li><b><code>system</code> 是顶层数组</b>，不是 messages 里的一条。翻译成 OpenAI 格式时要转成 <code>messages[0] = {role:'system', content: ...}</code>。</li>
+  <li><b><code>content</code> 可以是字符串，也可以是 block 数组</b>（<code>text</code> / <code>tool_use</code> / <code>tool_result</code> / <code>image</code>）。只处理字符串版本的实现在带图片或工具时会崩。</li>
+  <li><b><code>tools</code> 用 <code>input_schema</code></b>，OpenAI 那边叫 <code>function.parameters</code>。字段名不一样，直接透传一定失败。</li>
+  <li><b>流式事件是具名事件</b>（<code>message_start</code> / <code>content_block_delta</code> / <code>message_stop</code>……），不是 <code>data: {...}</code> 一概而论。客户端对事件类型敏感，伪造错顺序会静默中断。</li>
+</ol>
+
+<h2>为什么你的中转会返回 400</h2>
+<table>
+<thead><tr><th>报错</th><th>原因</th></tr></thead>
+<tbody>
+<tr><td><code>400 invalid_request_error: max_tokens: required</code></td><td>你的实现把 <code>max_tokens</code> 丢了。Anthropic 协议里它是必填。</td></tr>
+<tr><td><code>400 ... system: Input should be a valid list</code></td><td>把 <code>system</code> 当字符串处理了。</td></tr>
+<tr><td><code>400 ... content: Input should be a valid list</code></td><td>只支持字符串 content，遇到 block 数组就崩。</td></tr>
+<tr><td><code>404 /v1/v1/messages</code></td><td>baseURL 多写了 <code>/v1</code>。</td></tr>
+<tr><td><code>401</code> 但 key 明明对</td><td>同时设了 <code>ANTHROPIC_API_KEY</code>，它带着旧值覆盖了。</td></tr>
+</tbody>
+</table>
+
+<h2>一个最小可用的自检</h2>
+<pre><code>curl -sS {ANTHROPIC_BASE_URL}/v1/messages \
+  -H "x-api-key: $ANTHROPIC_AUTH_TOKEN" \
+  -H "anthropic-version: 2023-06-01" \
+  -H "content-type: application/json" \
+  -d '{"model":"claude-sonnet-4-5","max_tokens":64,"messages":[{"role":"user","content":"说一句你好"}]}'</code></pre>
+<p>这条能返回正常的 <code>{"content":[{"type":"text","text":"..."}]}</code>，Claude Code 基本就能跑。返回空 <code>content</code> 数组通常意味着上游返回了别的东西但被吞掉了 —— 去看中转的日志。</p>
+
+<div class="note"><b>工具调用是最容易翻车的地方。</b>Claude Code 干活的每一步都是工具调用（读文件、改文件、跑命令）。如果你的中转把 <code>tool_use</code> / <code>tool_result</code> 映射错了，表现是「它一直在思考但什么也不做」，或者反复请求同一个工具。先用一个明确需要读文件的任务测，别用「你好」测完就以为通了。</div>
+<div class="cta">
+  <h3>XIOM 就是为这件事做的</h3>
+  <p>Windows 上装一个，把本机已登录的账号和你自己的 API Key 汇成一个 <code>127.0.0.1:8326/v1</code> 的 OpenAI / Anthropic 兼容地址，任何客户端填进去就能用。免费版功能完整，不限期。</p>
+  <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">下载 XIOM</a>
+  &nbsp;<a class="btn btn-ghost" href="../index.html">看它做什么</a>
+</div>
+</div></main>
+<footer><div class="wrap">
+  <span>XIOM · MIT · Windows 本地 AI 网关</span>
+  <a href="../index.html">介绍</a>
+  <a href="./">指南</a>
+  <a href="../buy/">购买</a>
+  <a href="https://github.com/junagent/xiom">GitHub</a>
+</div></footer>
+</body>
+</html>

@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Cherry Studio 怎么加自定义模型提供商（多模型同时用）</title>
+<meta name="description" content="Cherry Studio 支持自定义 OpenAI 兼容提供商。本文讲清添加步骤、模型名怎么带前缀避免撞名、以及如何在一个客户端里同时用 GPT / Claude / DeepSeek / 本地模型。" />
+<link rel="canonical" href="https://junagent.github.io/xiom/guide/cherry-studio/" />
+<meta property="og:type" content="article" />
+<meta property="og:url" content="https://junagent.github.io/xiom/guide/cherry-studio/" />
+<meta property="og:site_name" content="XIOM" />
+<meta property="og:title" content="Cherry Studio 怎么加自定义模型提供商（多模型同时用）" />
+<meta property="og:description" content="Cherry Studio 支持自定义 OpenAI 兼容提供商。本文讲清添加步骤、模型名怎么带前缀避免撞名、以及如何在一个客户端里同时用 GPT / Claude / DeepSeek / 本地模型。" />
+<meta property="og:image" content="https://junagent.github.io/xiom/shots/main-dark.png" />
+<meta name="twitter:card" content="summary_large_image" />
+<link rel="icon" href="../icon.png" />
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "Cherry Studio 怎么加自定义模型提供商（多模型同时用）",
+  "description": "Cherry Studio 支持自定义 OpenAI 兼容提供商。本文讲清添加步骤、模型名怎么带前缀避免撞名、以及如何在一个客户端里同时用 GPT / Claude / DeepSeek / 本地模型。",
+  "inLanguage": "zh-CN",
+  "datePublished": "2026-12-06",
+  "dateModified": "2026-12-06",
+  "author": {
+    "@type": "Organization",
+    "name": "XIOM"
+  },
+  "publisher": {
+    "@type": "Organization",
+    "name": "XIOM"
+  },
+  "mainEntityOfPage": "https://junagent.github.io/xiom/guide/cherry-studio/"
+}
+</script>
+<style>
+:root{--bg:#0d1013;--bg-2:#12161a;--panel:#161b20;--line:#242b33;--text:#e6e9ee;--text-2:#9aa4b1;--text-3:#6b7683;--green:#5fd39a;--green-dim:rgba(95,211,154,.12);--green-line:rgba(95,211,154,.28);--amber:#e5b567;--radius:14px;--mono:ui-monospace,SFMono-Regular,'Cascadia Code',Consolas,monospace}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.75 system-ui,-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--green);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:820px;margin:0 auto;padding:0 22px}
+header.top{position:sticky;top:0;z-index:50;background:rgba(13,16,19,.88);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+header.top .wrap{max-width:960px;display:flex;align-items:center;gap:18px;height:56px}
+.brand{display:flex;align-items:center;gap:8px;font-weight:700;letter-spacing:.5px;color:var(--text)}
+.brand img{width:22px;height:22px;border-radius:6px}
+header nav{display:flex;gap:16px;margin-left:auto;align-items:center;font-size:13.5px;color:var(--text-2);flex-wrap:wrap}
+header nav a{color:var(--text-2)}header nav a:hover{color:var(--text)}
+.btn{display:inline-block;padding:8px 15px;border-radius:9px;font-size:13.5px;font-weight:600;border:1px solid transparent;transition:.15s}
+.btn-primary{background:var(--green);color:#08130d}.btn-primary:hover{filter:brightness(1.08);text-decoration:none}
+.btn-ghost{border-color:var(--line-2,#2f3843);color:var(--text)}
+main{padding:46px 0 70px}
+h1{font-size:31px;line-height:1.3;margin:0 0 14px;letter-spacing:-.4px}
+h2{font-size:21px;margin:38px 0 12px;padding-top:6px;border-top:1px solid var(--line)}
+h2:first-of-type{border-top:none;margin-top:26px}
+h3{font-size:16.5px;margin:24px 0 8px;color:var(--green)}
+p{margin:0 0 14px;color:#d3d9e0}
+ul,ol{margin:0 0 16px;padding-left:22px;color:#d3d9e0}
+li{margin:5px 0}
+code{font-family:var(--mono);font-size:13.5px;background:rgba(255,255,255,.06);padding:1.5px 5px;border-radius:5px;color:#c9e8d9}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:11px;padding:14px 16px;overflow-x:auto;margin:0 0 18px}
+pre code{background:none;padding:0;font-size:13px;line-height:1.6;color:#cfd8e3}
+.lead{font-size:17px;color:var(--text-2);margin-bottom:26px}
+.note{border-left:3px solid var(--green);background:var(--green-dim);padding:12px 16px;border-radius:0 9px 9px 0;margin:0 0 20px;font-size:14.5px;color:#cfe6dc}
+.warn{border-left:3px solid var(--amber);background:rgba(229,181,103,.1);padding:12px 16px;border-radius:0 9px 9px 0;margin:0 0 20px;font-size:14.5px;color:#e8d5b0}
+table{width:100%;border-collapse:collapse;margin:0 0 20px;font-size:14px}
+th,td{padding:9px 12px;border-bottom:1px solid var(--line);text-align:left}
+th{color:var(--text-3);font-weight:600;font-size:12.5px;text-transform:uppercase;letter-spacing:.4px}
+td{color:#d3d9e0}
+.cta{margin:40px 0 0;padding:22px;border:1px solid var(--green-line);background:var(--green-dim);border-radius:var(--radius)}
+.cta h3{margin:0 0 8px;color:var(--text);font-size:17px}
+.cta p{margin:0 0 14px;font-size:14.5px;color:var(--text-2)}
+footer{border-top:1px solid var(--line);padding:26px 0;color:var(--text-3);font-size:13px}
+footer .wrap{max-width:960px;display:flex;gap:16px;flex-wrap:wrap;align-items:center}
+footer a{color:var(--text-2)}
+.cards{display:grid;grid-template-columns:1fr;gap:14px;margin:0 0 24px}
+.card{display:block;padding:18px 20px;border:1px solid var(--line);border-radius:var(--radius);background:var(--bg-2);transition:.15s}
+.card:hover{border-color:var(--green-line);text-decoration:none}
+.card b{display:block;color:var(--text);font-size:16px;margin-bottom:5px}
+.card span{color:var(--text-2);font-size:14px}
+@media(min-width:700px){.cards{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<header class="top"><div class="wrap">
+  <a class="brand" href="../index.html"><img src="../icon.png" alt="">XIOM</a>
+  <nav>
+    <a href="../index.html">介绍</a>
+    <a href="./">指南</a>
+    <a href="../buy/">买 Pro</a>
+    <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">下载</a>
+  </nav>
+</div></header>
+<main><div class="wrap">
+<h1>Cherry Studio 接多模型</h1>
+<p class="lead">Cherry Studio 自带的供应商列表已经很长了，但它真正的价值是「自定义提供商」——只要你有一个 OpenAI 兼容地址，就能把它当成一个新供应商接进来。</p>
+<h2>加一个自定义提供商</h2>
+<ol>
+  <li>设置 → <b>模型服务</b>（Model Providers）→ 底部<b>添加</b>。</li>
+  <li>类型选 <b>OpenAI</b>（即 OpenAI 兼容）。</li>
+  <li><b>API 地址</b>填到 <code>/v1</code> 为止：<code>http://127.0.0.1:8326/v1</code>。</li>
+  <li><b>API 密钥</b>填你的密钥。</li>
+  <li>点<b>管理</b>（模型列表旁那个），手动添加模型名，或让它在端点支持 <code>/v1/models</code> 时自动拉取。</li>
+</ol>
+<div class="warn">「API 地址」这一栏在不同版本里可能叫 <code>Base URL</code> / <code>接口地址</code>。规则一样：<b>到 /v1 为止，不要带 /chat/completions</b>。</div>
+
+<h2>模型名撞车怎么办</h2>
+<p>Cherry Studio 里模型是全局列表，两家都叫 <code>glm-5.3</code> 就会混。三种处理方式：</p>
+<ul>
+  <li><b>用网关的前缀命名</b>：很多网关支持 <code>渠道名/模型名</code>，比如 <code>buddy:glm-5.3</code>、<code>trae:glm-5.3-flashx</code>，天然不撞。</li>
+  <li><b>在模型名后面加标记</b>：<code>glm-5.3</code> 和 <code>glm-5.3-免费池</code>，只要网关认这个别名就行。</li>
+  <li><b>分提供商</b>：同一家的不同来源建成两个提供商，各自只放自己的模型。</li>
+</ul>
+
+<h2>一个客户端里同时用好几家</h2>
+<p>接上网关之后，你的模型列表会同时出现：</p>
+<pre><code>deepseek-chat
+claude-sonnet-4-5
+gpt-4o-mini
+qwen3-max
+ollama/qwen3:8b</code></pre>
+<p>对话时在顶部切换就行，不用改任何配置。这是网关相对「每个供应商单独配一次」最直接的收益：<b>切模型变成一次下拉选择，而不是一次配置修改</b>。</p>
+
+<h2>助手（Agent）能不能用上</h2>
+<p>Cherry Studio 的助手绑定的是「提供商 + 模型」。如果你给助手选了某个模型，后来网关那边把那个上游摘掉了，助手会报错而不是自动换。所以：<b>给助手绑定的模型，最好是一个网关里配了兜底链的模型名</b>，而不是某一家独有、随时可能失效的具体型号。</p>
+
+<h2>常见问题</h2>
+<table>
+<thead><tr><th>现象</th><th>处理</th></tr></thead>
+<tbody>
+<tr><td>测试连接通过，但对话报 404</td><td>「测试连接」有时只探根路径。检查 baseURL 是否多了 <code>/v1</code> 或少写了。</td></tr>
+<tr><td>模型列表拉不出来</td><td>端点没实现 <code>GET /v1/models</code>，或需要鉴权头。手动加模型名即可。</td></tr>
+<tr><td>回复是空的</td><td>开了流式但服务端没真流式，或 <code>finish_reason</code> 处理有问题。先关流式试。</td></tr>
+<tr><td>中文乱码</td><td>少见，通常是服务端没设 <code>charset=utf-8</code>。</td></tr>
+</tbody>
+</table>
+<div class="cta">
+  <h3>XIOM 就是为这件事做的</h3>
+  <p>Windows 上装一个，把本机已登录的账号和你自己的 API Key 汇成一个 <code>127.0.0.1:8326/v1</code> 的 OpenAI / Anthropic 兼容地址，任何客户端填进去就能用。免费版功能完整，不限期。</p>
+  <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">下载 XIOM</a>
+  &nbsp;<a class="btn btn-ghost" href="../index.html">看它做什么</a>
+</div>
+</div></main>
+<footer><div class="wrap">
+  <span>XIOM · MIT · Windows 本地 AI 网关</span>
+  <a href="../index.html">介绍</a>
+  <a href="./">指南</a>
+  <a href="../buy/">购买</a>
+  <a href="https://github.com/junagent/xiom">GitHub</a>
+</div></footer>
+</body>
+</html>
