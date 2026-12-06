@@ -34,7 +34,8 @@
     "verify": "npm test && npm run scan",
     "dist:portable": "electron-builder --win portable",
     "build:src": "node scripts/build-from-source.mjs",
-    "checksums": "node scripts/checksums.mjs"
+    "checksums": "node scripts/checksums.mjs",
+    "indexnow": "node scripts/indexnow.mjs"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.0.2",

@@ -2,6 +2,29 @@
 
 [![CI](https://github.com/junagent/xiom/actions/workflows/ci.yml/badge.svg)](https://github.com/junagent/xiom/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-416D08.svg)](LICENSE) [![Release](https://img.shields.io/github/v/release/junagent/xiom?color=416D08)](https://github.com/junagent/xiom/releases/latest)
 
+<!-- EN-SUMMARY -->
+<details open>
+<summary><b>English summary</b> (the rest of this README is in Chinese)</summary>
+
+**XIOM** is a Windows desktop app that turns the model access you already have — accounts you are signed into, plus API keys you paste in — into one local **OpenAI / Anthropic-compatible endpoint** at `http://127.0.0.1:8326/v1`.
+
+Point any client that accepts a custom base URL at it (Cherry Studio, Cline, Cursor, Claude Code, Open WebUI, your own scripts). It handles per-channel rate limiting by rotating accounts, circuit-breaks dead channels, and keeps a per-call usage ledger.
+
+- **Local only.** The gateway binds to loopback. Nothing is proxied through us, and there is no account to create.
+- **Free tier is not crippled.** Unlimited use, no time limit. Pro ($7 / $56 / $98 / $210 equivalent, billed in CNY) only lifts scale limits: routes per chain, upstream count, concurrent keys, LAN sharing, ledger retention.
+- **Offline license.** Pro is an Ed25519-signed string you paste in. Verification happens on your machine with a bundled public key — no activation server that can be shut down.
+
+```bash
+# 30-second check once it is running
+curl http://127.0.0.1:8326/v1/models -H "Authorization: Bearer <your-master-key>"
+```
+
+**Download:** [latest release](https://github.com/junagent/xiom/releases/latest) (Windows installer or portable exe) · **Site:** [junagent.github.io/xiom](https://junagent.github.io/xiom/) · **Guides:** [configuration](https://junagent.github.io/xiom/guide/)
+
+> The installer is unsigned, so Windows SmartScreen will warn about an unknown publisher. Compare `SHA256SUMS.txt` from the release, or build it yourself with `npm run dist`.
+
+</details>
+
 **[下载最新版本](https://github.com/junagent/xiom/releases/latest)** · **[官网 / 介绍页](https://junagent.github.io/xiom/)** · [功能与边界说明](XIOM-功能与边界.md) · **[先白用 14 天](https://junagent.github.io/xiom/buy/#trial)** · **[购买 Pro](https://junagent.github.io/xiom/buy/)** · **[配置指南](https://junagent.github.io/xiom/guide/)** · [购买与激活](购买与激活.md) · [更新记录](CHANGELOG.md)
 
 **把你在各家平台上能用的模型，变成一个本机的 OpenAI / Anthropic 兼容端点。**
