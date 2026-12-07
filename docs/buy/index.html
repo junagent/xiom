@@ -419,7 +419,7 @@
       <div class="box" style="margin-top:26px">
         <h3>付完多久能拿到？</h3>
         <p>现在的收款方式是<strong>支付宝 / 微信个人收款码</strong>，这类码没有付款回调，所以到账由作者<strong>手工确认</strong>：工作时间内通常 <strong>10 分钟内</strong>，最迟 24 小时。确认的那一刻，你开着的那一页会自动出卡，不用刷新。</p>
-        <p>超过 24 小时没收到，直接在 <a href="https://github.com/junagent/xiom/issues/new">GitHub issue</a> 里贴订单号，或回你付款的那条消息。</p>
+        <p>超过 24 小时没收到，直接在 <a href="https://github.com/junagent/xiom/issues/new?template=buy-pro.yml">GitHub issue</a> 里贴订单号，或回你付款的那条消息。</p>
       </div>
     </div>
   </section>
@@ -490,7 +490,7 @@
           <button class="btn btn-ghost" id="copy">复制</button>
           <a class="btn btn-ghost" id="payAfdian" href="#" target="_blank" rel="noopener" style="display:none">去爱发电付款</a>
           <a class="btn btn-ghost" id="payMbd" href="#" target="_blank" rel="noopener" style="display:none">去面包多付款</a>
-          <a class="btn btn-ghost" id="payManual" href="https://github.com/junagent/xiom/issues/new?labels=buy-pro" target="_blank" rel="noopener">在 GitHub 留个凭证（可选）</a>
+          <a class="btn btn-ghost" id="payManual" href="https://github.com/junagent/xiom/issues/new?template=buy-pro.yml" target="_blank" rel="noopener">在 GitHub 留个凭证（可选）</a>
         </div>
         <p class="hint" id="channelNote" style="margin:12px 0 0">正在检查可用付款渠道…</p>
         <div class="out" id="out"></div>
@@ -525,7 +525,7 @@
           <p class="hint" style="margin:10px 0 0" id="payHint"></p>
         </div>
         <p class="hint" style="margin-top:14px">
-          下单只要两步：<strong>选档位 + 填联系方式 → 生成订单信息</strong>，单子就进到作者那边了，作者会回你收款方式，付完当场发卡。上面有转账账号或平台渠道时直接付更快。
+          下单只要两步：<strong>选档位 + 填联系方式 → 生成订单信息</strong>；只有页面提示「已登记成功」时，单子才进到作者那边。售卖台离线时请把订单信息复制到 GitHub issue 发给作者，否则作者看不到这张单。上面有转账账号或平台渠道时直接付更快。
         </p>
       </div>
 
@@ -592,7 +592,7 @@
         </details>
         <details>
           <summary>能开发票 / 对公转账吗？</summary>
-          <p>团队版可以走对公，请在 <a href="https://github.com/junagent/xiom/issues/new">issue</a> 里说明需求。个人档位暂时只走平台上的一次性付款。</p>
+          <p>团队版可以走对公，请在 <a href="https://github.com/junagent/xiom/issues/new?template=buy-pro.yml">issue</a> 里说明需求。个人档位暂时只走平台上的一次性付款。</p>
         </details>
         <details>
           <summary>不满意能退吗？</summary>
@@ -669,9 +669,22 @@
     return t
   }
 
+  /* P0-2: 所有网络请求 5 秒超时。AbortController 超时后走各处的失败分支，
+     绝不让页面无限停在“正在检查可用付款渠道…”或“正在登记订单…”上。 */
+  function fetchWithTimeout(url, opts, ms) {
+    var timeout = ms || 5000
+    if (typeof AbortController === 'undefined') return fetch(url, opts)
+    var ctrl = new AbortController()
+    var timer = setTimeout(function () { ctrl.abort() }, timeout)
+    var o = opts || {}
+    o.signal = ctrl.signal
+    return fetch(url, o).then(function (r) { clearTimeout(timer); return r },
+      function (e) { clearTimeout(timer); throw e })
+  }
+
   function shopUrl() {
     if (shopBase !== null) return Promise.resolve(shopBase)
-    return fetch('../order-lookup.json', { cache: 'no-store' })
+    return fetchWithTimeout('../order-lookup.json', { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.json() : null })
       .then(function (cfg) {
         shopBase = cfg && cfg.shopUrl ? trimSlash(cfg.shopUrl) : ''
@@ -680,9 +693,9 @@
       .catch(function () { shopBase = ''; return '' })
   }
 
-  var qrCache = null
-
   /* 售卖台上放了 public/qr.png 就把它显示出来，买家扫码即付；没放就退回平台链接。 */
+  /* P0-1: qrCache 门已删除 —— 它只声明为 null、全文没有任何地方赋值，
+     导致 showQr() 永远不执行、扫码区永远不显示。本地收款码本身就是付款入口。 */
   var qrAlipay = ''
   var qrWechat = ''
   /* MOBILE-PAY: 两条收款码背后的付款链接。手机点按钮直接跳 App，不用扫码。 */
@@ -762,9 +775,12 @@
     var lw = document.getElementById('payQrWechat')
     if (la) la.src = '../qr/alipay.jpg'
     if (lw) lw.src = '../qr/wechat.jpg'
+    /* P0-1: 本地码一设好就直接显示扫码区，不再等售卖台的远程码。
+       showQr() 在下面定义，函数声明会提升，这里调用是安全的。 */
+    showQr()
     shopUrl().then(function (base) {
       if (base === '') return
-      fetch(base + '/api/config', { cache: 'no-store' })
+      fetchWithTimeout(base + '/api/config', { cache: 'no-store' })
         .then(function (r) { return r.ok ? r.json() : null })
         .then(function (cfg) {
           if (!cfg) return
@@ -779,8 +795,9 @@
           var w = document.getElementById('payQrWechat')
           if (a && qrAlipay) { a.onerror = function () { a.onerror = null; a.src = '../qr/alipay.jpg' }; a.src = qrAlipay }
           if (w && qrWechat) { w.onerror = function () { w.onerror = null; w.src = '../qr/wechat.jpg' }; w.src = qrWechat }
-          if (w && !qrWechat) { var f = w.parentNode; if (f) f.style.display = 'none' }
+          /* P0-1: 远程没给微信码也不隐藏本地微信码 —— 本地码就是可用的付款入口。 */
         })
+        /* P0-2: 远程配置拿不到就静默退回本地码（扫码区已经显示了），不吞掉页面状态。 */
         .catch(function () {})
     })
   }
@@ -807,12 +824,17 @@
     var w = document.getElementById('payQrWechat')
     if (a && (qrAlipay || src)) a.src = qrAlipay || src
     if (w && qrWechat) w.src = qrWechat
-    if (w && !qrWechat) { var f = w.parentNode; if (f) f.style.display = 'none' }
-    if (!qrAlipay && !qrWechat && !src) return
+    /* P0-1: 远程码没回来也不隐藏本地微信码；本地码已由 loadQr() 设好，
+       只要本地码在，就必须显示扫码区 —— 以前这里只认远程码，导致永远不显示。 */
+    var hasLocal = (a && a.getAttribute('src')) || (w && w.getAttribute('src'))
+    if (!qrAlipay && !qrWechat && !src && !hasLocal) return
     paintMobile()
     paintAmount(currentPlan, current) /* PAY-AMOUNT */
-    if (hint) hint.textContent = '扫码后手动填 ' + (PRICE[currentPlan] !== undefined ? '¥' + PRICE[currentPlan] : '金额')
-      + '，备注里务必写订单号 ' + (current || '') + ' —— 作者确认到账后这页会自动出卡。'
+    /* P0-1: 页面刚加载、还没生成订单时也别写“填 金额 / 订单号 ___”这种空话。 */
+    var hintPlan = currentPlan || planEl.value
+    if (hint) hint.textContent = '扫码后手动填 ' + (PRICE[hintPlan] !== undefined ? '¥' + PRICE[hintPlan] : '金额')
+      + (current ? '，备注里务必写订单号 ' + current + ' —— 作者确认到账后这页会自动出卡。'
+        : '；先点「生成订单信息」拿到订单号，付款备注里务必写它 —— 作者确认到账后这页会自动出卡。')
     box.style.display = 'block'
   }
 
@@ -825,7 +847,7 @@
   function loadTransfer() {
     shopUrl().then(function (base) {
       if (base === '') return
-      fetch(base + '/api/config', { cache: 'no-store' })
+      fetchWithTimeout(base + '/api/config', { cache: 'no-store' })
         .then(function (r) { return r.ok ? r.json() : null })
         .then(function (cfg) {
           if (!cfg || !cfg.transfer) return
@@ -839,6 +861,7 @@
           if (hint) hint.textContent = '付款备注里务必写订单号 ' + (current || '（先点上面的「生成订单信息」）') + '。'
           if (box) box.style.display = 'block'
         })
+        /* P0-2: 远程配置超时/拿不到，转账区就不显示，扫码区仍可用；不静默卡住页面。 */
         .catch(function () {})
     })
   }
@@ -887,7 +910,7 @@
     var note = document.getElementById('channelNote')
     var a = document.getElementById('payAfdian')
     var m = document.getElementById('payMbd')
-    fetch('../order-lookup.json', { cache: 'no-store' })
+    fetchWithTimeout('../order-lookup.json', { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.json() : null })
       .then(function (cfg) {
         var ch = (cfg && cfg.channels) || {}
@@ -898,37 +921,28 @@
         else { m.style.display = 'none' }
         if (!note) return
         if (opened.length > 0) {
-          note.innerHTML = '可用付款渠道：<strong>' + opened.join(' / ') + '</strong>。也可以走人工通道。'
+          note.innerHTML = '可用付款渠道：<strong>' + opened.join(' / ') + '</strong>。也可以直接用下方支付宝 / 微信收款码付款。'
         } else {
-          note.innerHTML = '选好档位、填上联系方式，点「生成订单信息」就<strong>已经下单成功</strong> —— 作者能看到这张单，会通过你留的联系方式把 <strong>收款方式（支付宝 / 微信）</strong> 发给你，付完当场发卡。没有 GitHub 账号也完全没问题。'
+          /* P0-3: 诚实文案。点「生成订单信息」本身不等于下单成功 ——
+             只有售卖台登记返回成功时作者才能看到这张单；离线时订单只在买家本页。 */
+          note.innerHTML = '目前没有开通平台付款渠道，可直接用下方支付宝 / 微信收款码付款。点「生成订单信息」后若提示售卖台离线，请复制订单信息并通过 GitHub issue 发给作者，否则作者看不到这张单。'
         }
       })
       .catch(function () {
-        if (note) note.textContent = '渠道状态读取失败。可先走人工通道（GitHub issue）联系作者。'
+        /* P0-2: 5 秒超时/失败时给明确说法，不再无限停在“正在检查可用付款渠道…”。 */
+        if (note) note.textContent = '付款渠道状态读不到（网络或售卖台离线，5 秒未响应），但仍可扫码付款：下方支付宝 / 微信收款码可用，付完请在 GitHub issue 留凭证。'
       })
   }
 
   loadChannels()
 
-  // 一键下单：把订单信息塞进 GitHub issue 的标题和正文，买家不用复制粘贴。
-  // 没有开通任何收款渠道时，这是唯一能真的把订单送到卖家眼前的路。
+  // P0-4: 一键下单只带 buy-pro 表单模板，不再预填标题/正文。
+  // GitHub 的 template 参数和预填 body 不能两全：带 body 会覆盖模板正文、
+  // 绕过 12 月 6 日修好的表单字段（付款方式/时间/金额/订单号）。
+  // 所以这里只返回模板链接，让买家在表单里填字段；订单信息仍在页面上，
+  // 买家点「复制」即可粘贴进表单。参数保留签名不变，供调用方传入。
   function issueUrl(plan, id, contact, machine) {
-    var title = '[买 Pro] ' + LABEL[plan] + ' · ' + id
-    var body = [
-      '档位：' + LABEL[plan] + '（¥' + PRICE[plan] + ' / ' + DAYS[plan] + ' 天）',
-      '订单号：' + id,
-      '联系方式：' + contact,
-      '机器指纹：' + (machine === '' ? '不绑定' : machine),
-      '',
-      '---',
-      '提交后作者会在这个 issue 里回你付款方式。付款完成、作者确认后，',
-      '卡密会出现在「找回卡密」区（用订单号 + 联系方式查）。',
-      '也可以直接在 XIOM 里点右上角胶囊，免费领 14 天试用先用起来。'
-    ].join('\n')
-    return 'https://github.com/junagent/xiom/issues/new'
-      + '?labels=buy-pro'
-      + '&title=' + encodeURIComponent(title)
-      + '&body=' + encodeURIComponent(body)
+    return 'https://github.com/junagent/xiom/issues/new?template=buy-pro.yml'
   }
 
   function buildPayload(plan, id, contact, machine) {
@@ -986,7 +1000,7 @@
     function tick() {
       waitTries += 1
       var u = base + '/api/lookup?order=' + encodeURIComponent(id) + '&contact=' + encodeURIComponent(contact)
-      fetch(u, { cache: 'no-store' })
+      fetchWithTimeout(u, { cache: 'no-store' })
         .then(function (r) {
           return r.json()
             .then(function (d) { return { s: r.status, d: d } })
@@ -1001,9 +1015,16 @@
             waitSay('付好了 —— 卡密在下面。整段复制，粘进 XIOM 的授权面板即可。', 'ok')
             return
           }
-          if (res.s === 403 || res.s === 404) {
+          /* P0-5: 403 和 404 分开说。403 也可能是隧道返回的 Cloudflare 拦截页，
+             不等于“订单不存在”；404 才是售卖台明确说查无此单。 */
+          if (res.s === 404) {
             stopWait()
-            waitSay('这张单在售卖台上查不到（' + ((res.d && res.d.error) || res.s) + '）。请把订单号 ' + id + ' 发给作者。', 'warn')
+            waitSay('这张单在售卖台上查不到（' + ((res.d && res.d.error) || '404') + '）。请核对订单号 ' + id + ' 和下单时留的联系方式，或把订单号发给作者。', 'warn')
+            return
+          }
+          if (res.s === 403) {
+            stopWait()
+            waitSay('售卖台返回了 403 拦截，没法确认这张单是否存在 —— 可能是隧道拦截页，不是订单不存在。请把订单号 ' + id + ' 发给作者，或稍后再查。', 'warn')
             return
           }
           if (res.s === 200 && res.d && res.d.ok === true) {
@@ -1024,6 +1045,8 @@
             waitSay('连不上售卖台。稍后用下面的「找回卡密」再查一次。', 'warn')
             return
           }
+          /* P0-5: 网络/超时失败也要告诉买家在重试，而不是无声地等 24 小时。 */
+          waitSay('连不上售卖台（网络或售卖台离线），正在重试…（已等 ' + waitElapsed() + '）付过款就不会丢。', 'warn')
           waitTimer = setTimeout(tick, waitTries <= WAIT_FAST_TRIES ? 5000 : 30000)
         })
     }
@@ -1046,35 +1069,39 @@
     if (pm) { pm.href = issueUrl(plan, id, contact, machine) }
     say(outEl, '正在登记订单…')
 
-    /* 有收款码就顺便显示出来，买家不用跳平台 */
-    if (qrCache !== null) showQr(qrCache)
+    /* P0-1: 扫码区已在页面加载时显示；生成订单后刷新一次金额/备注，
+       让付款区显示这次的订单号和应付金额。 */
+    showQr()
 
     /* 先在售卖台建单：这样平台回调一进来就能立刻定位到这张单并出卡。
        售卖台连不上也不算失败 —— 回调侧有「按金额补建」的兜底，钱不会白付。 */
     shopUrl()
       .then(function (base) {
         if (base === '') {
-          say(outEl, '订单信息已生成（自助发卡当前离线）。复制后去付款，备注里填 ' + id + '；出卡可能要人工，最迟 24 小时。')
+          /* P0-3: 诚实文案。售卖台离线时这张单只保存在买家本页，作者看不到。 */
+          say(outEl, '订单信息已生成，但售卖台当前离线，这张单只保存在本页、作者看不到。请复制订单信息，通过「在 GitHub 留个凭证」发给作者，再扫码付款，备注里填 ' + id + '；出卡人工确认，最迟 24 小时。')
           return null
         }
-        return fetch(base + '/api/register', {
+        return fetchWithTimeout(base + '/api/register', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ orderId: id, plan: plan, contact: contact, machine: machine }),
         })
-          .then(function (r) { return r.json().then(function (d) { return { s: r.status, d: d } }) })
+          .then(function (r) { return r.json().catch(function () { return null }).then(function (d) { return { s: r.status, d: d } }) })
           .then(function (res) {
-            if (res.s === 200 && res.d.ok === true) {
+            if (res.s === 200 && res.d && res.d.ok === true) {
               /* REGISTER-CTA: 收款码就在同一页，别再叫买家去等邮件 —— 那等于让他关掉页面。 */
               say(outEl, '订单 ' + id + ' 已登记成功 —— 下一步就是付钱：往上滑到收款码，扫码付款，备注里填 ' + id + '。付完作者确认到账，这一页会自动出卡。', 'ok')
               startWait(base, id, contact)
             } else {
-              say(outEl, '订单信息已生成（登记没成功：' + (res.d && res.d.error ? res.d.error : res.s) + '）。照常去付款，备注里填 ' + id + '，出卡可能稍慢。')
+              /* P0-3: 登记没成功时作者同样看不到这张单，必须让买家自己发过去。 */
+              say(outEl, '订单信息已生成，但登记没成功（' + (res.d && res.d.error ? res.d.error : '售卖台返回 HTTP ' + res.s) + '），作者暂时看不到这张单。请复制订单信息发到 GitHub issue，照常去付款，备注里填 ' + id + '，出卡可能稍慢。')
             }
           })
       })
       .catch(function () {
-        say(outEl, '订单信息已生成（售卖台连不上）。复制后去付款，备注里填 ' + id + '，出卡可能稍慢。')
+        /* P0-3: 同上，售卖台连不上 = 作者看不到这张单。 */
+        say(outEl, '订单信息已生成，但售卖台连不上（5 秒未响应），这张单只保存在本页、作者看不到。请复制订单信息，通过「在 GitHub 留个凭证」发给作者，再扫码付款，备注里填 ' + id + '，出卡可能稍慢。')
       })
   })
 
@@ -1101,7 +1128,7 @@
     btn.disabled = true
     trialSay('正在发卡…')
     card.style.display = 'none'
-    fetch('../order-lookup.json', { cache: 'no-store' })
+    fetchWithTimeout('../order-lookup.json', { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.json() : null })
       .then(function (cfg) {
         var base = cfg && cfg.shopUrl ? String(cfg.shopUrl).replace(/\/+$/, '') : ''
@@ -1110,7 +1137,7 @@
           btn.disabled = false
           return
         }
-        return fetch(base + '/api/trial', {
+        return fetchWithTimeout(base + '/api/trial', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({ contact: contact, machine: machine }),
@@ -1160,19 +1187,32 @@
     if (order === '' || contact === '') { say(qOut, '订单号和联系方式都要填。', 'warn'); return }
     say(qOut, '正在查…')
     qCard.style.display = 'none'
-    fetch('../order-lookup.json', { cache: 'no-store' })
+    fetchWithTimeout('../order-lookup.json', { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.json() : null })
       .then(function (cfg) {
         var base = cfg && cfg.shopUrl ? String(cfg.shopUrl).replace(/\/+$/, '') : ''
         if (base === '') {
-          say(qOut, '自动查询当前未开启。请把订单号 ' + order + ' 发到 GitHub issue，作者会手工把卡密发给你。', 'warn')
+          /* P0-5 ① 售卖台地址没读到：不是“查无此单”，是根本没法查。 */
+          say(qOut, '售卖台地址没读到（离线），没法自动查这张单是否存在。请把订单号 ' + order + ' 发到 GitHub issue，作者会手工把卡密发给你。', 'warn')
           return
         }
         var u = base + '/api/lookup?order=' + encodeURIComponent(order) + '&contact=' + encodeURIComponent(contact)
-        return fetch(u, { cache: 'no-store' }).then(function (r) { return r.json().then(function (d) { return { s: r.status, d: d } }) })
+        return fetchWithTimeout(u, { cache: 'no-store' }).then(function (r) { return r.json().catch(function () { return null }).then(function (d) { return { s: r.status, d: d } }) })
           .then(function (res) {
-            if (res.s !== 200 || res.d.ok !== true) {
-              say(qOut, '没查到：' + (res.d && res.d.error ? res.d.error : '订单号或联系方式不对'), 'warn')
+            /* P0-5: 三种情况分开说 ——
+               ① 连不上/返回错误（403、非 200、解析失败）：没法确认单是否存在；
+               ② 404 / 明确 not-found：单不存在或联系方式对不上；
+               ③ 已登记但未确认到账：保持原有文案。 */
+            if (res.s === 403) {
+              say(qOut, '售卖台返回了 403 拦截，没法确认这张单是否存在 —— 可能是隧道拦截页，不是订单不存在。请稍后再查，或把订单号 ' + order + ' 发到 GitHub issue。', 'warn')
+              return
+            }
+            if (res.s === 404 || (res.d && /not[-_ ]?found|不存在|no such/i.test(String(res.d.error || '')))) {
+              say(qOut, '没查到这张单：订单号或联系方式对不上。请核对订单号 ' + order + ' 和下单时留的联系方式。', 'warn')
+              return
+            }
+            if (res.s !== 200 || !res.d || res.d.ok !== true) {
+              say(qOut, '查询失败：售卖台返回了 HTTP ' + res.s + '（' + (res.d && res.d.error ? res.d.error : '无法解析的响应') + '），没法确认这张单是否存在。请稍后再查，或把订单号 ' + order + ' 发到 GitHub issue。', 'warn')
               return
             }
             if (res.d.status !== 'paid') {
@@ -1185,7 +1225,8 @@
           })
       })
       .catch(function () {
-        say(qOut, '查询失败（网络或售卖台离线）。请把订单号 ' + order + ' 发到 GitHub issue。', 'warn')
+        /* P0-5 ① 网络/超时：没法确认单是否存在，不是“查无此单”。 */
+        say(qOut, '售卖台连不上（网络或售卖台离线，5 秒未响应），没法确认这张单是否存在。请稍后再查，或把订单号 ' + order + ' 发到 GitHub issue。', 'warn')
       })
   })
 })()
