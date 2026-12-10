@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>XIOM — All your AI accounts. One local endpoint.</title>
+<meta name="description" content="XIOM is a Windows desktop router that connects 24 subscription sign-in channels and 77 API providers behind one local OpenAI-compatible endpoint.">
+<style>
+:root{--ink:#17202b;--muted:#5b6b7c;--accent:#2563eb;--accent2:#0ea5a4;--bg:#f7fafc;--card:#fff;--line:#e2e8f0}
+*{box-sizing:border-box}body{margin:0;font-family:-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;color:var(--ink);background:var(--bg);line-height:1.65}
+a{color:var(--accent);text-decoration:none}a:hover{text-decoration:underline}
+.wrap{max-width:1020px;margin:0 auto;padding:0 22px}
+header{padding:22px 0;display:flex;justify-content:space-between;align-items:center}
+.logo{font-weight:800;font-size:22px;letter-spacing:.5px;color:var(--ink)}
+nav a{margin-left:20px;color:var(--muted);font-size:15px}
+.hero{padding:64px 0 48px;text-align:center}
+.hero h1{font-size:46px;line-height:1.15;margin:0 0 18px}
+.hero p{font-size:19px;color:var(--muted);max-width:760px;margin:0 auto 28px}
+code{background:#eef2f7;padding:2px 7px;border-radius:6px;font-size:.92em}
+.btn{display:inline-block;padding:13px 26px;border-radius:10px;font-weight:600;margin:4px}
+.btn-primary{background:var(--accent);color:#fff}.btn-primary:hover{background:#1d4fd0;text-decoration:none}
+.btn-ghost{border:1px solid var(--line);background:#fff;color:var(--ink)}
+.trust{margin-top:20px;color:var(--muted);font-size:14px}
+section{padding:38px 0}
+h2{font-size:30px;margin:0 0 14px}
+.lead{color:var(--muted);max-width:780px}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:18px;margin-top:24px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:24px}
+.card h3{margin:0 0 8px;font-size:18px}.card p{margin:0;color:var(--muted)}
+.steps{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px;margin-top:22px}
+.step{background:#fff;border:1px solid var(--line);border-radius:14px;padding:22px}
+.step b{display:inline-block;background:var(--accent2);color:#fff;width:28px;height:28px;line-height:28px;text-align:center;border-radius:50%;margin-bottom:10px}
+.price-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:18px;margin-top:24px}
+.plan{background:#fff;border:1px solid var(--line);border-radius:14px;padding:26px}
+.plan.featured{border:2px solid var(--accent)}
+.plan h3{margin:0 0 6px}.amount{font-size:34px;font-weight:800}.per{color:var(--muted);font-size:14px}
+.plan ul{padding-left:18px;color:var(--muted)}
+.note{color:var(--muted);font-size:14px;margin-top:16px}
+.faq details{background:#fff;border:1px solid var(--line);border-radius:12px;padding:16px 20px;margin-bottom:12px}
+.faq summary{font-weight:600;cursor:pointer}.faq p{color:var(--muted)}
+.cta{text-align:center;background:linear-gradient(135deg,#eff6ff,#ecfdf5);border:1px solid var(--line);border-radius:18px;padding:44px 24px}
+footer{border-top:1px solid var(--line);padding:30px 0 44px;color:var(--muted);font-size:14px;margin-top:30px}
+footer a{margin-right:18px;color:var(--muted)}
+@media(max-width:640px){.hero h1{font-size:34px}nav a{margin-left:12px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<header>
+  <a class="logo" href="./">XIOM</a>
+  <nav><a href="#features">Features</a><a href="#pricing">Pricing</a><a href="#faq">FAQ</a><a href="https://github.com/junagent/xiom">GitHub</a></nav>
+</header>
+
+<div class="hero">
+  <h1>All your AI accounts.<br>One local endpoint.</h1>
+  <p>XIOM is a Windows desktop router that connects 24 subscription sign-in channels and 77 API providers behind a single OpenAI-compatible gateway on your own machine — <code>http://127.0.0.1:8326/v1</code>. Point Claude Code, Codex, OpenCode, or any OpenAI-compatible tool at it, and use the plans and keys you already pay for.</p>
+  <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">Start free 14-day trial</a>
+  <a class="btn btn-ghost" href="#how">See how it works</a>
+  <div class="trust">Runs 100% locally · Your keys never leave your PC · No Docker, no server to maintain</div>
+</div>
+
+<section>
+  <h2>You're paying for AI three times over.</h2>
+  <p class="lead">A Claude subscription here, a ChatGPT plan there, API credits somewhere else — and every coding tool wants its own config file, its own key, its own base URL. When one account hits its limit, your workflow stops.</p>
+  <p class="lead">XIOM sits between your tools and your providers. One endpoint in, every account and key you own behind it. When a channel is rate-limited or down, XIOM fails over to the next one automatically.</p>
+</section>
+
+<section id="features">
+  <h2>Features</h2>
+  <div class="grid">
+    <div class="card"><h3>Subscription channels + API keys, together</h3><p>Sign in to 24 subscription channels, or paste API keys from 77 providers — OpenAI, Anthropic, DeepSeek, Kimi, GLM, Qwen, OpenRouter, and more. XIOM routes across all of them.</p></div>
+    <div class="card"><h3>One OpenAI-compatible endpoint</h3><p><code>http://127.0.0.1:8326/v1</code> — drop it into Claude Code, Codex, OpenCode, Cursor, or your own scripts. Switch models and providers in XIOM's UI, not by editing config files in five tools.</p></div>
+    <div class="card"><h3>Automatic failover</h3><p>Rate limit hit? Provider down? XIOM retries on the next channel in your priority list so your agent keeps working instead of erroring out mid-task.</p></div>
+    <div class="card"><h3>Local-first and private</h3><p>The gateway runs on your PC. Your credentials stay on your PC. Requests go directly from your machine to the provider you configured — XIOM has no cloud in the middle.</p></div>
+    <div class="card"><h3>Zero-ops Windows app</h3><p>No Docker. No Postgres. No YAML archaeology. Install, sign in, copy one endpoint, done. XIOM starts with Windows and lives in your system tray.</p></div>
+    <div class="card"><h3>Usage visibility</h3><p>See which channel served each request, token usage, and remaining quota where providers expose it — so you know what you're actually consuming across all your plans.</p></div>
+  </div>
+</section>
+
+<section id="how">
+  <h2>How it works</h2>
+  <div class="steps">
+    <div class="step"><b>1</b><h3>Install XIOM</h3><p>Download the Windows installer or portable build from GitHub Releases and start the local gateway.</p></div>
+    <div class="step"><b>2</b><h3>Connect your accounts</h3><p>Sign in to your subscriptions and/or add your API keys. Connect accounts and keys you own, and always respect each provider's terms of service.</p></div>
+    <div class="step"><b>3</b><h3>Point your tools at XIOM</h3><p>Set the base URL to <code>http://127.0.0.1:8326/v1</code> and pick a model. That's it.</p></div>
+  </div>
+</section>
+
+<section id="pricing">
+  <h2>Pricing</h2>
+  <p class="lead"><strong>Free trial — 14 days, full Pro features. No card required.</strong> Every paid plan is covered by a 14-day money-back guarantee (see our <a href="refund.html">Refund Policy</a>).</p>
+  <div class="price-grid">
+    <div class="plan"><h3>Pro Monthly</h3><div class="amount">$9<span class="per">/month</span></div><ul><li>All 24 sign-in channels + 77 API providers</li><li>Automatic failover</li><li>Usage dashboard</li><li>Updates included while subscribed</li></ul></div>
+    <div class="plan featured"><h3>Pro Yearly</h3><div class="amount">$59<span class="per">/year</span></div><ul><li>Everything in Monthly</li><li>Save 45% vs monthly</li><li>Best value for daily drivers</li></ul></div>
+    <div class="plan"><h3>Lifetime</h3><div class="amount">$99<span class="per"> one-time</span></div><ul><li>Use XIOM forever — it never expires</li><li>Includes 12 months of updates</li><li>Optional update renewal $29/year after that, or keep using your version</li></ul></div>
+    <div class="plan"><h3>Team</h3><div class="amount">$199<span class="per">/year · 5 seats</span></div><ul><li>Everything in Yearly for 5 seats</li><li>Shared configuration templates</li><li>Priority support</li></ul></div>
+  </div>
+  <p class="note">Prices in USD; taxes may apply and are calculated at checkout. XIOM is a router for accounts and keys you own — model usage is billed by your providers, not by XIOM.</p>
+  <p class="note"><strong>How to buy:</strong> global checkout is being set up. In the meantime, download the free trial from <a href="https://github.com/junagent/xiom/releases/latest">GitHub Releases</a>, and for purchase questions open an issue in the <a href="https://github.com/junagent/xiom/issues">XIOM GitHub repository</a> — that's also our support channel.</p>
+</section>
+
+<section id="faq" class="faq">
+  <h2>FAQ</h2>
+  <details><summary>Is XIOM a model provider? Do I still need subscriptions or API keys?</summary><p>No, XIOM doesn't sell model access. It routes requests to the subscriptions and API keys you already have. You keep your existing plans; XIOM makes them work together.</p></details>
+  <details><summary>Which tools work with XIOM?</summary><p>Anything that accepts an OpenAI-compatible base URL — Claude Code, Codex, OpenCode, Cursor, Continue, and your own code via the OpenAI SDK.</p></details>
+  <details><summary>Does my data go through XIOM's servers?</summary><p>No. XIOM runs locally on <code>127.0.0.1</code>. Requests go from your machine directly to the provider you configured. Your keys are stored on your PC. See our <a href="privacy.html">Privacy Policy</a>.</p></details>
+  <details><summary>Windows only? What about macOS/Linux?</summary><p>XIOM is Windows-first today. macOS and Linux are on the roadmap — follow the <a href="https://github.com/junagent/xiom">GitHub repository</a> to be notified.</p></details>
+  <details><summary>What does "Lifetime" mean exactly?</summary><p>You can use the version you bought forever — it never stops working. Your purchase includes 12 months of updates; after that you can renew updates for $29/year or simply keep using your version.</p></details>
+  <details><summary>Can I get a refund?</summary><p>Yes — 14-day money-back guarantee, no questions asked, on top of the free trial. Details in our <a href="refund.html">Refund Policy</a>.</p></details>
+  <details><summary>Is using my subscription through XIOM allowed?</summary><p>XIOM connects accounts and keys that belong to you, from your own machine. You're responsible for using each provider in line with its terms of service.</p></details>
+</section>
+
+<section>
+  <div class="cta">
+    <h2>Stop juggling accounts. Start routing.</h2>
+    <p class="lead" style="margin:0 auto 20px">Download XIOM, connect your first channel in two minutes, and give every AI tool you own one endpoint to talk to.</p>
+    <a class="btn btn-primary" href="https://github.com/junagent/xiom/releases/latest">Start free 14-day trial</a>
+    <a class="btn btn-ghost" href="https://github.com/junagent/xiom">View on GitHub</a>
+  </div>
+</section>
+
+<footer>
+  <a href="terms.html">Terms of Service</a>
+  <a href="privacy.html">Privacy Policy</a>
+  <a href="refund.html">Refund Policy</a>
+  <a href="https://github.com/junagent/xiom/issues">Contact / Support (GitHub Issues)</a>
+  <div style="margin-top:10px">© 2026 XIOM · Developed by Jun (junagent)</div>
+</footer>
+</div>
+</body>
+</html>
