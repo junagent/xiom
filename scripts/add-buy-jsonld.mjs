@@ -67,7 +67,7 @@ const ld = {
           priceCurrency: 'CNY',
           availability: 'https://schema.org/InStock',
           url: SITE + '/buy/#plans',
-          description: '10 年有效，一次性，含一年更新。',
+          description: '终身授权，一次性，含 12 个月更新。',
         },
         {
           '@type': 'Offer',

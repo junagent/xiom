@@ -121,7 +121,8 @@
       if (d.id) rows.push('卡号 ' + String(d.id))
       if (d.order) rows.push('订单 ' + String(d.order))
       if (d.email) rows.push('邮箱 ' + String(d.email))
-      if (d.expiresAt) rows.push('有效期至 ' + String(d.expiresAt).slice(0, 10) + (d.daysLeft > 0 ? '（还有 ' + String(d.daysLeft) + ' 天）' : '（已到期）'))
+      if (d.lifetime) rows.push('终身授权' + (d.updatesUntil ? '，更新至 ' + String(d.updatesUntil).slice(0, 10) : ''))
+      else if (d.expiresAt) rows.push('有效期至 ' + String(d.expiresAt).slice(0, 10) + (d.daysLeft > 0 ? '（还有 ' + String(d.daysLeft) + ' 天）' : '（已到期）'))
       rows.push(d.machineLocked ? '绑定本机' : '不绑机：换机器也能用')
       for (const r of rows) now.appendChild(el('div', 'color:' + c.dim + ';font:11px/1.6 ui-monospace,Consolas,monospace;word-break:break-all', r))
     }
@@ -131,7 +132,7 @@
 
     // EXPIRY-BANNER ---- 快到期时在软件里直接提醒。这是真提醒：不依赖邮件或微信，
     // 打开面板就看见；文案里也从没承诺过会往外发消息。
-    if (isPro) {
+    if (isPro && !d.lifetime) {
       const left = Number(d.daysLeft) || 0
       if (left > 0 && left <= 7) {
         const rush = left <= 3
@@ -298,7 +299,7 @@
     call({ action: 'verify', token: draft }).then((r) => r.json()).then((d) => {
       busy = false
       note = d.ok === true
-        ? ('这张卡可用：' + String(d.planLabel ?? '') + (d.daysLeft > 0 ? '，还有 ' + String(d.daysLeft) + ' 天' : '') + '。点「激活」写入本机。')
+        ? ('这张卡可用：' + String(d.planLabel ?? '') + (d.lifetime ? '，终身授权' : (d.daysLeft > 0 ? '，还有 ' + String(d.daysLeft) + ' 天' : '')) + '。点「激活」写入本机。')
         : ('这张卡不能用：' + reasonText(d.reason))
       render()
     }).catch((e) => { busy = false; note = '验证失败：' + String((e && e.message) || e); render() })
@@ -313,7 +314,7 @@
       busy = false
       data = d
       if (d.ok === true) {
-        note = '已激活：' + String(d.planLabel ?? 'Pro') + (d.expiresAt ? '，有效期至 ' + String(d.expiresAt).slice(0, 10) : '') + '。'
+        note = '已激活：' + String(d.planLabel ?? 'Pro') + (d.lifetime ? '，终身授权' : (d.expiresAt ? '，有效期至 ' + String(d.expiresAt).slice(0, 10) : '')) + '。'
         draft = ''
         /* app.js 缓了一份「能建几条链」，激活后必须让它重新问一次 —— 否则刚买的人还要重启
            才能建第 2 条链，那是最伤人的一种「买了没用」。 */
@@ -403,9 +404,9 @@
     // 试用档位别写成「Pro」—— 否则试用用户会以为自己白拿了永久 Pro，到期那天才是真掉预期。
     const trial = d.plan === 'trial'
     const head = trial ? '试用' : 'Pro'
-    chip.textContent = days > 0 ? (head + ' · 还有 ' + days + ' 天') : (head + ' 已到期')
-    chip.className = days > 14 && !trial ? 'pro' : ''
-    chip.title = String(d.planLabel ?? 'Pro') + (d.expiresAt ? '，有效期至 ' + String(d.expiresAt).slice(0, 10) : '') + (trial ? '。到期后自动退回免费版，不会扣费' : '') + (days <= 7 ? '。快到期了，点开看续费' : '') + '。点这里管理授权'
+    chip.textContent = d.lifetime ? 'Pro · 终身' : (days > 0 ? (head + ' · 还有 ' + days + ' 天') : (head + ' 已到期'))
+    chip.className = (d.lifetime || days > 14) && !trial ? 'pro' : ''
+    chip.title = String(d.planLabel ?? 'Pro') + (d.lifetime ? '，终身授权' + (d.updatesUntil ? '，更新至 ' + String(d.updatesUntil).slice(0, 10) : '') : (d.expiresAt ? '，有效期至 ' + String(d.expiresAt).slice(0, 10) : '')) + (trial ? '。到期后自动退回免费版，不会扣费' : '') + (!d.lifetime && days <= 7 ? '。快到期了，点开看续费' : '') + '。点这里管理授权'
   }
 
   const open = () => {

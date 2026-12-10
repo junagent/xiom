@@ -34,7 +34,7 @@ export const PLANS = Object.freeze({
   trial:      { label: '试用版（14 天）', price: 0,    days: 14,   features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM] },
   monthly:    { label: 'Pro 月付', price: 4900, days: 31,  features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES] },
   yearly:     { label: 'Pro 年付', price: 39900, days: 366, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM, FEATURES.PRIORITY_SUPPORT] },
-  perpetual:  { label: 'Pro 买断（含一年更新）', price: 69900, days: 3650, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM] },
+  perpetual:  { label: 'Pro 买断（终身授权，含 12 个月更新）', price: 69900, days: null, updateDays: 366, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM] },
   team:       { label: '团队版（5 席位 / 年）', price: 149900, days: 366, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM, FEATURES.PRIORITY_SUPPORT] },
 })
 
@@ -71,6 +71,26 @@ export function machineFingerprint() {
 }
 
 /* ------------------------------------------------------------- 签发 */
+/**
+ * 按档位组装待签 payload。买断（perpetual）是终身授权：不写 exp，
+ * 只写 updatesUntil（签发后 12 个月，更新期满不影响继续使用已购版本）；
+ * 其余档位 exp = iat + days。售卖台/手动发卡都应走这里，避免各写一套天数。
+ */
+export function buildLicensePayload({ plan = 'yearly', now = Date.now(), ...fields } = {}) {
+  const def = PLANS[plan]
+  if (!def) throw new Error('unknown plan: ' + plan)
+  const iat = new Date(now).toISOString()
+  const payload = { ...fields, plan, iat }
+  delete payload.exp
+  delete payload.updatesUntil
+  if (def.days === null) {
+    payload.updatesUntil = new Date(now + (def.updateDays ?? 366) * 86400000).toISOString()
+  } else {
+    payload.exp = new Date(now + def.days * 86400000).toISOString()
+  }
+  return payload
+}
+
 export function signLicense(payload, privateKeyPem) {
   const body = canonical({ ...payload, v: LICENSE_VERSION, product: payload.product ?? PRODUCT_ID })
   const key = createPrivateKey(privateKeyPem)
@@ -105,10 +125,14 @@ export function verifyLicense(token, publicKeyPem, opts = {}) {
 
   const now = Number.isFinite(opts.now) ? opts.now : Date.now()
   const iat = Date.parse(payload.iat)
-  const exp = Date.parse(payload.exp)
-  if (!Number.isFinite(exp)) return fail('no-expiry')
   if (Number.isFinite(iat) && iat > now + 86400_000) return fail('not-yet-valid')
-  if (exp < now) return fail('expired')
+  /* 买断是终身授权：不查 exp。新卡不写 exp、只写 updatesUntil；
+     旧卡带的是 3650 天 exp，按 grandfather 同样永不过期。 */
+  if (payload.plan !== 'perpetual') {
+    const exp = Date.parse(payload.exp)
+    if (!Number.isFinite(exp)) return fail('no-expiry')
+    if (exp < now) return fail('expired')
+  }
 
   if (Array.isArray(payload.machine) && payload.machine.length > 0) {
     const fp = opts.fingerprint ?? machineFingerprint()

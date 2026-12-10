@@ -59,7 +59,7 @@
           "priceCurrency": "CNY",
           "availability": "https://schema.org/InStock",
           "url": "https://junagent.github.io/xiom/buy/#plans",
-          "description": "10 年有效，一次性，含一年更新。"
+          "description": "终身授权，一次性，含 12 个月更新。"
         },
         {
           "@type": "Offer",
@@ -379,8 +379,8 @@
         <div class="plan">
           <div class="name">Pro 买断</div>
           <div class="price">&yen;699</div>
-          <div class="per">10 年有效</div>
-          <ul><li>7 项 Pro 能力</li><li>一次性，不再续费</li><li>含一年更新</li></ul>
+          <div class="per">终身授权</div>
+          <ul><li>7 项 Pro 能力</li><li>一次性，不再续费</li><li>含 12 个月更新</li></ul>
           <button class="btn btn-ghost" data-plan="perpetual">选这个</button>
         </div>
         <div class="plan">
@@ -467,7 +467,7 @@
             <select id="plan">
               <option value="monthly">Pro 月付 &yen;49 / 31 天</option>
               <option value="yearly" selected>Pro 年付 &yen;399 / 366 天（最划算）</option>
-              <option value="perpetual">Pro 买断 &yen;699 / 10 年</option>
+              <option value="perpetual">Pro 买断 &yen;699 / 终身授权</option>
               <option value="team">团队版 &yen;1499 / 366 天 / 5 席位</option>
             </select>
           </div>
@@ -621,7 +621,7 @@
 (function () {
   var PRICE = { monthly: 49, yearly: 399, perpetual: 699, team: 1499 }
   var LABEL = { monthly: 'Pro 月付', yearly: 'Pro 年付', perpetual: 'Pro 买断', team: '团队版' }
-  var DAYS = { monthly: 31, yearly: 366, perpetual: 3650, team: 366 }
+  var TERM = { monthly: '31 天', yearly: '366 天', perpetual: '终身授权（含 12 个月更新）', team: '366 天' }
 
   var planEl = document.getElementById('plan')
   var contactEl = document.getElementById('contact')
@@ -811,7 +811,7 @@
     var ref = id || current || ''
     if (!p || PRICE[p] === undefined) { box.style.display = 'none'; return }
     box.innerHTML = '应付 <b>&yen;' + PRICE[p] + '</b>'
-      + '<span>' + LABEL[p] + ' · ' + DAYS[p] + ' 天' + (ref === '' ? '' : ' · 付款备注里填 <strong>' + ref + '</strong>') + '</span>'
+      + '<span>' + LABEL[p] + ' · ' + TERM[p] + (ref === '' ? '' : ' · 付款备注里填 <strong>' + ref + '</strong>') + '</span>'
       /* PAY-AMOUNT-REF: 没有订单号时不说「备注里填 ___」，空话比不说更糟。 */
       + '<span>个人收款码不能带金额，请手动填 <strong>' + PRICE[p] + '</strong> —— 金额对不上要人工核对，出卡会慢。</span>'
     box.style.display = 'block'
@@ -947,7 +947,7 @@
 
   function buildPayload(plan, id, contact, machine) {
     payloadEl.value = [
-      '档位：' + LABEL[plan] + '（¥' + PRICE[plan] + ' / ' + DAYS[plan] + ' 天）',
+      '档位：' + LABEL[plan] + '（¥' + PRICE[plan] + ' / ' + TERM[plan] + '）',
       '订单号：' + id,
       '联系方式：' + contact,
       '机器指纹：' + (machine === '' ? '不绑定' : machine),

@@ -12,11 +12,11 @@ import { join } from 'node:path'
 import { existsSync, readFileSync, unlinkSync } from 'node:fs'
 import {
   LICENSE_VERSION, PRODUCT_ID, FEATURES, PLANS,
-  verifyLicense, currentEntitlement, allow, machineFingerprint, canonical,
+  verifyLicense, currentEntitlement, allow, machineFingerprint, canonical, buildLicensePayload,
   writeLicenseFile, licensePath,
 } from './license.mjs'
 
-export { LICENSE_VERSION, PRODUCT_ID, FEATURES, PLANS, machineFingerprint, canonical }
+export { LICENSE_VERSION, PRODUCT_ID, FEATURES, PLANS, machineFingerprint, canonical, buildLicensePayload }
 
 /* 公钥可以随便公开：它是用来「验」的，不是用来「签」的。 */
 export const PUBLIC_KEY_PEM = [
@@ -46,8 +46,12 @@ export const gate = (entitlement, feature) => allow(entitlement, feature)
 export function describeEntitlement(entitlement, { fingerprint } = {}) {
   const p = entitlement?.payload ?? null
   const plan = p && PLANS[p.plan] ? PLANS[p.plan] : PLANS.free
-  const exp = p?.exp ? Date.parse(p.exp) : 0
+  const lifetime = p?.plan === 'perpetual'
+  const exp = !lifetime && p?.exp ? Date.parse(p.exp) : 0
   const daysLeft = Number.isFinite(exp) && exp > 0 ? Math.ceil((exp - Date.now()) / 86400000) : 0
+  const updatesUntil = typeof p?.updatesUntil === 'string' ? p.updatesUntil : ''
+  const upd = updatesUntil ? Date.parse(updatesUntil) : 0
+  const updateDaysLeft = Number.isFinite(upd) && upd > 0 ? Math.max(0, Math.ceil((upd - Date.now()) / 86400000)) : 0
   const machineLocked = Array.isArray(p?.machine) && p.machine.length > 0
   return {
     ok: entitlement?.ok === true,
@@ -59,8 +63,11 @@ export function describeEntitlement(entitlement, { fingerprint } = {}) {
     email: p?.email ?? '',
     order: p?.order ?? '',
     issuedAt: p?.iat ?? '',
-    expiresAt: p?.exp ?? '',
+    lifetime,
+    expiresAt: lifetime ? '' : (p?.exp ?? ''),
     daysLeft,
+    updatesUntil,
+    updateDaysLeft,
     seats: Number.isFinite(p?.seats) ? p.seats : 1,
     machineLocked,
     machineMatched: machineLocked ? entitlement?.ok === true : true,
@@ -109,7 +116,7 @@ export function deactivate({ dataDir } = {}) {
 export const OFFERS = [
   { plan: 'monthly', label: 'Pro 月付', price: 49, unit: '月', note: '先试一个月，随时停' },
   { plan: 'yearly', label: 'Pro 年付', price: 399, unit: '年', note: '最划算：相当于 ¥33/月', best: true },
-  { plan: 'perpetual', label: 'Pro 买断', price: 699, unit: '永久', note: '含一年更新，之后可继续用' },
+  { plan: 'perpetual', label: 'Pro 买断', price: 699, unit: '终身', note: '终身授权，含 12 个月更新，之后可继续用' },
   { plan: 'team', label: '团队版', price: 1499, unit: '年', note: '5 席位，一台机器给全组用' },
 ]
 

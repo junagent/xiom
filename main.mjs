@@ -827,7 +827,7 @@ async function boot() {
       : ''
     push({ id: 'license', title: 'Pro 授权', ok: true,
       detail: entitlement.ok
-        ? (ent.planLabel + (ent.expiresAt ? '，' + (ent.daysLeft > 0 ? ('还有 ' + ent.daysLeft + ' 天') : '已到期') : '') +
+        ? (ent.planLabel + (ent.lifetime ? '，终身授权' + (ent.updatesUntil ? '（更新至 ' + String(ent.updatesUntil).slice(0, 10) + '）' : '') : (ent.expiresAt ? '，' + (ent.daysLeft > 0 ? ('还有 ' + ent.daysLeft + ' 天') : '已到期') : '')) +
            '（' + String(ent.features.length) + ' 项 Pro 能力已解锁' + (ent.machineLocked ? '，绑本机' : '') + '）' + chainText + warmText)
         : ('免费版 —— 现有功能全部可用；局域网共享、上游/密钥不限、路由链不限、账本导出等 ' + String(Object.keys(FEATURE_LABELS).length) + ' 项属于 Pro' + chainText),
       fix: null })

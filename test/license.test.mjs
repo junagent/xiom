@@ -10,7 +10,7 @@ import { generateKeyPairSync } from 'node:crypto'
 
 import {
   LICENSE_VERSION, PRODUCT_ID, FEATURES, PLANS,
-  canonical, signLicense, verifyLicense, machineFingerprint, allow,
+  canonical, signLicense, verifyLicense, machineFingerprint, allow, buildLicensePayload,
 } from '../license.mjs'
 import {
   PUBLIC_KEY_PEM, OFFERS, FEATURE_LABELS, FREE_LIMITS,
@@ -254,4 +254,59 @@ test('每个 FEATURES 都能在 limitsFor 里找到落点或明确不属于限�
   }
   assert.equal(Object.keys(pro).length >= 4, true)
   assert.equal(pro.chains === 0 && pro.upstreams === 0 && pro.keys === 0 && pro.ledgerDays === 0, true)
+})
+
+/* ---- 买断终身授权（2026-12-11 定版） ---- */
+
+test('买断档位：days 为 null（终身），updateDays 为 12 个月', () => {
+  assert.equal(PLANS.perpetual.days, null)
+  assert.equal(PLANS.perpetual.updateDays, 366)
+  assert.match(PLANS.perpetual.label, /终身授权，含 12 个月更新/)
+})
+
+test('buildLicensePayload：买断不写 exp，只写 updatesUntil；年付照常写 exp', () => {
+  const now = Date.parse('2026-12-11T00:00:00Z')
+  const perp = buildLicensePayload({ plan: 'perpetual', now, id: 'X1', machine: [] })
+  assert.equal('exp' in perp, false)
+  assert.equal(perp.updatesUntil, new Date(now + 366 * 86400000).toISOString())
+  const yearly = buildLicensePayload({ plan: 'yearly', now, id: 'X2', machine: [] })
+  assert.equal(yearly.exp, new Date(now + 366 * 86400000).toISOString())
+  assert.equal('updatesUntil' in yearly, false)
+  assert.throws(() => buildLicensePayload({ plan: 'nope', now }))
+})
+
+test('买断新卡无 exp 也验得过，且 20 年后仍有效（更新期满不锁）', () => {
+  const now = Date.parse('2026-12-11T00:00:00Z')
+  const token = signLicense(payload(buildLicensePayload({ plan: 'perpetual', now })), privatePem)
+  assert.equal(verifyLicense(token, publicPem, { now }).ok, true)
+  const far = verifyLicense(token, publicPem, { now: Date.parse('2046-12-11T00:00:00Z') })
+  assert.equal(far.ok, true)
+  assert.equal(far.tier, 'pro')
+})
+
+test('旧 3650 天买断卡 grandfather：exp 已过也仍有效', () => {
+  const old = signLicense(payload({ plan: 'perpetual', iat: '2016-01-01T00:00:00Z', exp: '2025-12-31T00:00:00Z' }), privatePem)
+  const out = verifyLicense(old, publicPem, { now: Date.parse('2026-12-11T00:00:00Z') })
+  assert.equal(out.ok, true)
+  assert.deepEqual(out.features, PLANS.perpetual.features.slice())
+})
+
+test('非买断档位无 exp 仍拒绝（终身豁免只给 perpetual）', () => {
+  const p = payload({ plan: 'yearly' }); delete p.exp
+  const token = signLicense(p, privatePem)
+  assert.equal(verifyLicense(token, publicPem).reason, 'no-expiry')
+})
+
+test('describeEntitlement：买断报 lifetime、无 expiresAt，旧卡也不报到期', () => {
+  const now = Date.parse('2026-12-11T00:00:00Z')
+  const ent = { ok: true, reason: 'ok', tier: 'pro', features: PLANS.perpetual.features.slice(),
+    payload: { ...payload(buildLicensePayload({ plan: 'perpetual', now })) } }
+  const d = describeEntitlement(ent, { fingerprint: 'fp1' })
+  assert.equal(d.lifetime, true)
+  assert.equal(d.expiresAt, '')
+  assert.equal(d.daysLeft, 0)
+  assert.equal(d.updatesUntil, new Date(now + 366 * 86400000).toISOString())
+  const old = describeEntitlement({ ...ent, payload: { ...payload({ plan: 'perpetual', exp: '2020-01-01T00:00:00Z' }) } }, {})
+  assert.equal(old.lifetime, true)
+  assert.equal(old.expiresAt, '')
 })
