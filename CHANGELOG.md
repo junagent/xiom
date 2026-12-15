@@ -57,7 +57,7 @@ XIOM 的版本号为三段式：**主版本.次版本.修订**。任何能改变
 
 ### 测试
 
-178 条（新增 40 条：`test/relay-guard.test.mjs` 14 条；`test/gateway-resilience.test.mjs` 6 条（含 CRLF 分帧端到端流式回归）；`test/snapshot.test.mjs` 5 条（含缓存失效回归）；`test/repair-accounts.test.mjs` 2 条；`test/model-probe.test.mjs` 2 条；`test/dsh-models.test.mjs` 新增 2 条；`test/usage-report.test.mjs` 新增 4 条；`test/usage-attribution.test.mjs` 1 条；`test/upstreams-resilience.test.mjs` 3 条；覆盖变化保存、恢复可撤销、校验和与删除边界；另有 accounts 刷新判定 1 条与 capabilities 并集断言）。
+184 条（本分支新增 40 条：`test/relay-guard.test.mjs` 14 条；`test/gateway-resilience.test.mjs` 6 条（含 CRLF 分帧端到端流式回归）；`test/snapshot.test.mjs` 5 条（含缓存失效回归）；`test/repair-accounts.test.mjs` 2 条；`test/model-probe.test.mjs` 2 条；`test/dsh-models.test.mjs` 新增 2 条；`test/usage-report.test.mjs` 新增 4 条；`test/usage-attribution.test.mjs` 1 条；`test/upstreams-resilience.test.mjs` 3 条；覆盖变化保存、恢复可撤销、校验和与删除边界；另有 accounts 刷新判定 1 条与 capabilities 并集断言）。
 
 ## 1.3.4 — 2026-12-06
 
