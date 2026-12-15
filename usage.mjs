@@ -114,7 +114,9 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
   }
 
   function windowDays(days = 7, now = Date.now()) {
-    const want = Math.max(1, Math.min(90, Math.round(Number(days) || 7)))
+    /* MAX_KEEP, not 90: Pro can keep years and report/CSV accept up to 365 days. Capping
+       the window here silently truncated a 365-day report to its last 90 days. */
+    const want = Math.max(1, Math.min(MAX_KEEP, Math.round(Number(days) || 7)))
     const out = []
     for (let i = want - 1; i >= 0; i -= 1) out.push(dayKey(now - i * 86400000))
     return out
@@ -215,14 +217,19 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
   }
 
   function recent(limit = 40, now = Date.now()) {
+    const want = Math.max(0, Math.trunc(Number(limit) || 0))
+    if (want === 0) return []
     const out = []
-    const days = windowDays(3, now)
-    for (let i = days.length - 1; i >= 0; i -= 1) {
-      const rows = readDay(days[i])
-      for (let j = rows.length - 1; j >= 0 && out.length < limit; j -= 1) out.push(rows[j])
-      if (out.length >= limit) break
+    const today = dayKey(now)
+    /* Walk every retained day, not just the last three: a user who opens the panel after a
+       quiet week still has a ledger, and "最近调用" must not be blank while totals are not. */
+    for (const day of daysAvailable().slice().reverse()) {
+      if (day > today) continue
+      const rows = readDay(day)
+      for (let j = rows.length - 1; j >= 0 && out.length < want; j -= 1) out.push(rows[j])
+      if (out.length >= want) break
     }
-    return out
+    return out.sort((a, b) => b.t - a.t).slice(0, want)
   }
 
   function csv(days = 30, now = Date.now()) {
@@ -231,14 +238,16 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
     for (const day of windowDays(days, now)) {
       const buckets = new Map()
       for (const row of readDay(day)) {
-        const name = row.model === '' ? '(none)' : row.model
-        let bucket = buckets.get(name)
-        if (bucket === undefined) { bucket = empty(); buckets.set(name, bucket) }
-        add(bucket, row)
+        const model = row.model === '' ? '(none)' : row.model
+        const channel = row.channel === '' ? channelOf(model) : row.channel
+        const key = model + '\u0000' + channel
+        let item = buckets.get(key)
+        if (item === undefined) { item = { model, channel, bucket: empty() }; buckets.set(key, item) }
+        add(item.bucket, row)
       }
-      for (const [model, bucket] of buckets) {
+      for (const { model, channel, bucket } of buckets.values()) {
         const stat = finish(bucket)
-        const row = [day, model, channelOf(model), stat.accounts.map((a) => a.name + ':' + a.calls).join('; '), stat.calls, stat.failed, stat.inputTokens, stat.outputTokens,
+        const row = [day, model, channel, stat.accounts.map((a) => a.name + ':' + a.calls).join('; '), stat.calls, stat.failed, stat.inputTokens, stat.outputTokens,
           stat.reasoningTokens, stat.cachedTokens, stat.avgTps ?? '', stat.avgTtfbMs ?? '', stat.avgMs ?? '']
         lines.push(row.map((cell) => {
           const value = String(cell)
@@ -322,7 +331,8 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
     if (!ready) return 0
     /* 用可变窗口，不是初始常量：Pro 把 keep 拉长之后，prune 必须照着新窗口删，
        否则「保留更久」只是面板上的一句话。 */
-    const cutoff = dayKey(now - Math.max(1, keep) * 86400000)
+    /* Keep exactly N calendar days including today, matching windowDays(N)/report(N). */
+    const cutoff = dayKey(now - (Math.max(1, keep) - 1) * 86400000)
     let removed = 0
     for (const day of daysAvailable()) {
       if (day >= cutoff) continue

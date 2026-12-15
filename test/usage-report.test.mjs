@@ -104,3 +104,56 @@ test('报表只读：生成十次也不往目录里多写一个文件', () => {
     assert.equal(existsSync(join(dir, 'reports')), false)
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('超过 90 天的窗口不被悄悄截断', () => {
+  const dir = workDir()
+  try {
+    const usage = createUsage({ dir })
+    const now = Date.now()
+    const day = 86400000
+    usage.record({ t: now - 120 * day, model: 'old:model', status: 200, ms: 100, outputTokens: 5 })
+    usage.record({ t: now, model: 'new:model', status: 200, ms: 100, outputTokens: 5 })
+    assert.equal(usage.totals(365, now).calls, 2, '365-day totals must include the 120-day-old row')
+    assert.equal(usage.perDay(365, now).length, 365)
+    const md = usage.report(365, now)
+    assert.match(md, /最近 365 天/u)
+    assert.match(md, /\| 调用次数 \| 2 \|/u)
+    assert.match(usage.csv(365, now), /old:model/u)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('prune 正好保留 N 个自然日（含今天）', () => {
+  const dir = workDir()
+  try {
+    const usage = createUsage({ dir, keepDays: 1 })
+    const now = Date.now()
+    writeFileSync(join(dir, 'usage-' + dayKey(now - 86400000) + '.jsonl'), '')
+    writeFileSync(join(dir, 'usage-' + dayKey(now) + '.jsonl'), '')
+    assert.equal(usage.prune(now), 1)
+    assert.deepEqual(usage.daysAvailable(), [dayKey(now)])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('recent 跨过三天空窗仍返回最近调用，并按时间倒序', () => {
+  const dir = workDir()
+  try {
+    const usage = createUsage({ dir })
+    const now = Date.now()
+    const day = 86400000
+    usage.record({ t: now - 10 * day, model: 'old:ten', status: 200, ms: 20 })
+    usage.record({ t: now - 5 * day, model: 'old:five', status: 200, ms: 20 })
+    const recent = usage.recent(10, now)
+    assert.deepEqual(recent.map((row) => row.model), ['old:five', 'old:ten'])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('CSV 的渠道列用账本里记下的别名，不把通用上游写成空', () => {
+  const dir = workDir()
+  try {
+    const usage = createUsage({ dir })
+    usage.record({ t: Date.now(), model: 'myalias/kmodel', channel: 'myalias', status: 200, ms: 100 })
+    const line = usage.csv(1).split('\n').find((row) => row.includes('myalias/kmodel'))
+    assert.ok(line !== undefined)
+    assert.ok(line.includes(',myalias,'), 'channel column should be myalias: ' + line)
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

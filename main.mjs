@@ -6,14 +6,15 @@ import { fileURLToPath } from 'node:url'
 import { randomBytes, createHash } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
 import { request as httpRequest } from 'node:http'
-import { startBackend, enableRelay } from './backend.mjs'
+import { startBackend, enableRelay, readRelay } from './backend.mjs'
+import { ensureRelay as ensurePoolRelay, RELAY_RETRY_MS } from './relay-guard.mjs'
 import { portIsFree, findFreePort, portOwner, describeOwner } from './ports.mjs'
 import { createGateway } from './gateway.mjs'
 import { createSnapshots, defaultFiles } from './snapshot.mjs'
 import { createUsage } from './usage.mjs'
 import { createCatalog } from './catalog.mjs'
 import { createCapabilities, packRpc } from './capabilities.mjs'
-import { createAccounts } from './accounts.mjs'
+import { createAccounts, refreshOutcome } from './accounts.mjs'
 import { createUpstreams } from './upstreams.mjs'
 import { renderModels, syncProfile, readTable, driftOf } from './dsh-models.mjs'
 import { collectLogs, jsonEntry, readmeText, writeBundle } from './diagnostics.mjs'
@@ -216,6 +217,9 @@ let accounts = null
 /* ③ A probe run is started by the UI and then polled: 70 models at 6 in parallel takes minutes,
    longer than any sane HTTP request. One run at a time keeps the measurement honest. */
 let probeJob = null
+/* The relay guard, reachable from the tray menu: the timer below repairs on its own within 20
+   seconds, but someone staring at a red 自检 row wants a button, not a promise. */
+let relayRepair = null
 // Closing the window must NOT kill the gateway: XIOM is a router, and every client that points at
 // 127.0.0.1:8326 would drop the moment the last window went away. '×' hides to the tray instead;
 // the tray menu carries the real 退出. Users who want the old behaviour uncheck the tray item.
@@ -245,7 +249,25 @@ let rearmChainLimit = () => {}
 
 const stateFile = () => join(app.getPath('userData'), 'window-state.json')
 function readWindowState() {
-  try { return JSON.parse(readFileSync(stateFile(), 'utf8')) } catch { return {} }
+  try {
+    const raw = JSON.parse(readFileSync(stateFile(), 'utf8'))
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
+    const out = {}
+    const num = (value) => {
+      const n = Number(value)
+      return Number.isFinite(n) ? Math.round(n) : null
+    }
+    const width = num(raw.width)
+    const height = num(raw.height)
+    if (width !== null && width > 0) out.width = Math.max(1024, width)
+    if (height !== null && height > 0) out.height = Math.max(680, height)
+    const x = num(raw.x)
+    const y = num(raw.y)
+    if (x !== null && Math.abs(x) < 100000) out.x = x
+    if (y !== null && Math.abs(y) < 100000) out.y = y
+    if (raw.maximized === true) out.maximized = true
+    return out
+  } catch { return {} }
 }
 // The caption colour has to be known before the window exists, i.e. before the renderer can tell us
 // anything, so the shell remembers the client's last choice itself. It is deliberately NOT kept in
@@ -363,6 +385,72 @@ async function boot() {
   const ws = backend.webServer
   const origin = 'http://127.0.0.1:' + ws.port
   writeUiPort(ws.port)
+
+  /* ---- 中继守护 -------------------------------------------------------------------------
+     The pool relay is XIOM's own upstream: the gateway forwards to it, so a relay that is not
+     listening is not "one self-check row is red", it is every channel call failing. And it is
+     not a listener this process can see — it lives inside the pool plugin, its port lives in a
+     document the pool also writes, and a bind failure there is recorded as a sentence in a
+     status document nobody polls.
+
+     The way it breaks is worth spelling out, because it is not exotic. The pool's relay port
+     falls back to 8326 when the saved number is missing, and 8326 is exactly the port XIOM's
+     gateway publishes — a number XIOM deliberately shows the 网关 card, since the card talks to
+     the gateway. One save that carries that number back into the relay document therefore leaves
+     the relay unable to bind (EADDRINUSE 8326), switched off in effect, while the gateway keeps
+     dialling the port it was started with. Measured 2026-12-11 22:45: 自检 said
+     「连不上池子中继：connect ECONNREFUSED 127.0.0.1:8332」 and /health carried the same errno
+     for buddy and minimax; restarting the app was the only thing that fixed it.
+
+     So: keep the port XIOM chose, re-assert it when the document says otherwise, and only move
+     — letting the gateway follow, since its upstream base is read per request — when the port is
+     genuinely held by somebody else. Declared up here because the route handlers below can run
+     while boot is still in flight. */
+  let relay = null
+  let relayWanted = null
+  let relayCooldownUntil = 0
+  let relayTimer = null
+  let relayRepairs = 0
+  let relayGuardInFlight = null
+  async function guardRelay(why, { force = false } = {}) {
+    /* One repair at a time. The timer, a self-check and the tray item can all arrive while a POST
+       to the pool is in flight; overlapping enableRelay calls race inside the pool's un-serialised
+       relay.sync(), and the loser's EADDRINUSE is then misread as a third party holding our port.
+       Reuse the run that is already happening rather than starting a second one. */
+    if (relayGuardInFlight !== null) return relayGuardInFlight
+    if (relayWanted === null) return null
+    if (!force && Date.now() < relayCooldownUntil) return null
+    const run = ensurePoolRelay({
+      wanted: relayWanted,
+      read: () => readRelay(backend.root),
+      enable: (port) => enableRelay(backend.root, { port, host: '127.0.0.1' }),
+      findPort: (from, options) => findFreePort(from, options),
+      avoid: [gateway === null ? 0 : gateway.state.port],
+      note: (line) => console.warn('[xiom] ' + line),
+    }).then((answer) => {
+      if (answer.ok !== true) {
+        /* Not "wait 20 seconds and try the same failing bind again": a log filled with one line is
+           how the original silence happened. Five minutes, and say it once. Return the failed
+           answer (not null) so the tray can show the ports and errno instead of guessing. */
+        relayCooldownUntil = Date.now() + RELAY_RETRY_MS
+        console.warn('[xiom] pool relay still down (' + why + '): ' + (answer.error || '原因未知'))
+        return answer
+      }
+      /* Keep the two numbers the gateway reads — port and key — in step with the pool's answer. */
+      relay = { ...(relay ?? {}), port: answer.port, key: answer.key || (relay && relay.key) || '', endpoint: answer.endpoint }
+      relayCooldownUntil = 0
+      if (answer.repaired === true) {
+        relayWanted = answer.port
+        relayRepairs += 1
+        console.warn('[xiom] pool relay ' + (answer.moved ? 'moved to ' : 're-asserted on ') +
+          '127.0.0.1:' + answer.port + ' (' + why + ')')
+      }
+      return answer
+    }).finally(() => { relayGuardInFlight = null })
+    relayGuardInFlight = run
+    return run
+  }
+  relayRepair = guardRelay
 
   const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.png': 'image/png', '.svg': 'image/svg+xml' }
   const serveFile = (path, res) => {
@@ -560,6 +648,21 @@ async function boot() {
       return { status: res.status, body, text }
     } finally { clearTimeout(timer) }
   }
+  /* Put the side effects of a newly valid entitlement into effect immediately. Activation, the
+     in-app trial and a manual refresh all move entitlement from free to Pro; missing any one of
+     these used to leave usage retention at the free 30 days until the next restart. */
+  const applyEntitlementRuntime = (why) => {
+    gateNotes = []
+    try { rearmChainLimit(why) } catch (e) { console.warn('[xiom] chain rearm failed: ' + String(e?.message ?? e)) }
+    try { if (gate(entitlement, FEATURES.POOL_WARM)) void rearmPoolWarm(why) } catch {}
+    try {
+      if (usage !== null) {
+        const keep = limitsFor(entitlement).ledgerDays
+        usage.setKeepDays(keep > 0 ? keep : 3650)
+        console.log('[xiom] ledger keep: ' + usage.keepDays + ' days')
+      }
+    } catch (e) { console.warn('[xiom] ledger keep not applied: ' + String(e?.message ?? e)) }
+  }
   const claimTrial = async (contact) => {
     const who = String(contact ?? '').trim()
     if (who === '') return { ok: false, error: '留一个邮箱或微信号，续费时好联系你' }
@@ -586,10 +689,8 @@ async function boot() {
     const applied = activateLicense({ dataDir, token: card, fingerprint: machineId })
     if (!applied.ok) return { ok: false, error: '卡拿到了但激活失败：' + String(applied.reason ?? '') + '（可以手动粘到上面那个框里试试）', card }
     entitlement = readEntitlement({ dataDir, fingerprint: machineId })
-    gateNotes = []
     console.log('[xiom] trial activated: ' + String(applied.planLabel ?? '') + ' (' + who + ')')
-    try { rearmChainLimit('trial') } catch (e) { console.warn('[xiom] chain rearm failed: ' + String(e?.message ?? e)) }
-    try { if (gate(entitlement, FEATURES.POOL_WARM)) void rearmPoolWarm('trial') } catch {}
+    applyEntitlementRuntime('trial')
     return {
       ok: true,
       already: r.body?.already === true,
@@ -626,21 +727,9 @@ async function boot() {
         /* 激活成功才替换内存里的授权；失败保留原来那份，免得一张坏卡把好授权顶掉。 */
         if (answer.ok) {
           entitlement = readEntitlement({ dataDir, fingerprint: machineId })
-          gateNotes = []
           console.log('[xiom] license activated: ' + (answer.planLabel ?? ''))
-          /* 刚买的人不该还带着免费版的限制：先放开链的上限（备份文件留着，不自动还原 ——
-             用户是自己删的还是被裁的，我们不知道，不替他做决定），再补一次预热。
-             两件事都是尽力而为，失败只记日志，不撤掉刚激活的授权。 */
-          try { rearmChainLimit('activate') } catch (e) { console.warn('[xiom] chain rearm failed: ' + String(e?.message ?? e)) }
-          try { if (gate(entitlement, FEATURES.POOL_WARM)) void rearmPoolWarm('activate') } catch {}
-          /* 账本也别再按免费版的 30 天删了：刚买的人最想看的正是「上个月到底用了多少」。 */
-          try {
-            if (usage !== null) {
-              const keep = limitsFor(entitlement).ledgerDays
-              usage.setKeepDays(keep > 0 ? keep : 3650)
-              console.log('[xiom] ledger keep: ' + usage.keepDays + ' days')
-            }
-          } catch (e) { console.warn('[xiom] ledger keep not applied: ' + String(e?.message ?? e)) }
+          /* 刚买的人不该还带着免费版的限制：放开链上限（备份保留）、补预热、延长账本保留。 */
+          applyEntitlementRuntime('activate')
         }
         return json(res, 200, { ...answer, ...licenseBody() })
       }
@@ -668,6 +757,7 @@ async function boot() {
       }
       if (action === 'refresh') {
         entitlement = readEntitlement({ dataDir, fingerprint: machineId })
+        applyEntitlementRuntime('refresh')
         return json(res, 200, { ok: true, ...licenseBody() })
       }
       return json(res, 400, { error: 'unknown action: ' + action })
@@ -773,6 +863,11 @@ async function boot() {
   }
   ws.register({ kind: 'exact', path: '/xiom/selfcheck', handler: async (req, res) => {
     if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    /* Look at the relay before trusting the rows built from it. 「账号池连通」 is the row that goes
+       red when a shared document was rewritten underneath XIOM, and the repair is one HTTP call
+       inside this process — so make it, then report what is actually true. Costs one GET when
+       nothing is wrong; the guard itself is idle (and rate-limited) when it is. */
+    try { await guardRelay('selfcheck') } catch (e) { console.warn('[xiom] relay guard failed: ' + String(e?.message ?? e)) }
     const checks = []
     const push = (row) => checks.push({ ok: false, skipped: false, fix: null, ...row })
     let accountSnap = null
@@ -795,7 +890,8 @@ async function boot() {
        three ports, and the failure users actually hit is two of them wanting the same number. */
     push({ id: 'ports', title: '监听端口', ok: gateway !== null && gateway.state.error === '',
       detail: '界面 ' + ws.port + ' · 网关 ' + (gateway === null ? '未启动' : gateway.state.port) +
-        ' · 中继 ' + ((relay && relay.port) || RELAY_PORT) + (gatewayNote === '' ? '' : '；' + gatewayNote) })
+        ' · 中继 ' + ((relay && relay.port) || RELAY_PORT) + (gatewayNote === '' ? '' : '；' + gatewayNote) +
+        (relayRepairs > 0 ? '；本次运行已自动修复中继 ' + relayRepairs + ' 次' : '') })
     push({ id: 'key', title: '调用密钥', ok: hasKey,
       detail: hasKey ? ('主密钥已设置' + (extraKeys > 0 ? '，另有 ' + extraKeys + ' 个附加密钥' : '')) : '没有任何可用的网关密钥，客户端会全部拿到 401',
       fix: hasKey ? null : { kind: 'tab', tab: '网关', label: '去网关页生成密钥' } })
@@ -850,12 +946,14 @@ async function boot() {
   /* Chosen here, not by the pool: its own default relay port is 8326 — the very number XIOM's
      gateway publishes — so letting it choose is how the gateway ends up dead on a warn line while
      the relay answers every client request with 401. */
-  let relay = null
   try {
-    const port = await pickRelayPort({ avoid: gatewayPortWanted, hint: Number(saved.relayPort) })
-    relay = await enableRelay(backend.root, { port, host: '127.0.0.1' })
+    relayWanted = await pickRelayPort({ avoid: gatewayPortWanted, hint: Number(saved.relayPort) })
+    relay = await enableRelay(backend.root, { port: relayWanted, host: '127.0.0.1' })
     console.log('[xiom] pool relay on ' + relay.endpoint)
   } catch (e) {
+    /* The wanted port is left standing even though the bind failed: that is still the port XIOM
+       owns, and the guard retries it — a previous process holding it for another second or two
+       used to cost a restart, and a document rewritten to 8326 costs the same. */
     relay = null
     console.warn('[xiom] pool relay not started: ' + (e?.message ?? e))
   }
@@ -891,7 +989,10 @@ async function boot() {
   /* 窗口定好之后再剪一次，这才是启动时该跑的那一次 prune。 */
   try { usage.prune() } catch (e) { console.warn('[xiom] usage prune failed', e?.message) }
   gateway = createGateway({
-    upstreamBase: 'http://127.0.0.1:' + (relay?.port ?? RELAY_PORT) + '/v1',
+    /* A getter, not a string: the relay guard may have to move the relay (see the top of boot),
+       and an upstream frozen at boot is how a moved relay turns into "gateway is broken until
+       you restart" — the exact shape of the outage this version fixes. */
+    upstreamBase: () => 'http://127.0.0.1:' + (relayWanted ?? relay?.port ?? RELAY_PORT) + '/v1',
     upstreamKey: () => (relay && relay.key) || '',
     embeddingsUpstream: readEmbeddingsUpstream(),
     getKey: () => gatewayKey,
@@ -966,6 +1067,13 @@ async function boot() {
   }
   /* No key characters in here: this line goes to a log file, and log files end up in support bundles. */
   console.log('[xiom] gateway ' + gateway.endpoint() + ' key configured' + (relay ? '' : ' (no upstream relay)'))
+
+  /* 中继守护的两条起动线：立刻一次（启动时那一轮如果没绑上，这里就补上），然后每 20 秒一次。
+     20 秒是「用户还没开始怀疑」与「日志里不会写出一个循环」之间的折中；绑定失败另有 5 分钟冷却。
+     unref 与其它定时器一致：它不该拦着进程退出。 */
+  void guardRelay('boot').catch((e) => console.warn('[xiom] relay guard failed: ' + String(e?.message ?? e)))
+  relayTimer = setInterval(() => { void guardRelay('tick').catch((e) => console.warn('[xiom] relay guard failed: ' + String(e?.message ?? e))) }, 20000)
+  if (typeof relayTimer.unref === 'function') relayTimer.unref()
 
   /* ---- ⑥ 路由链与渠道预热（Pro） --------------------------------------------------------------
      这两项原先只活在价格表里，产品中没有对应的闸门 —— 等于卖了个空位。现在补实：
@@ -1278,6 +1386,7 @@ async function boot() {
   let dshDrift = null
   let dshResyncs = 0
   let dshWriting = 0
+  let dshResyncBusy = false
   /* Kept outside dshDrift, which is recomputed on every check and would drop it. */
   let dshRepairedAt = 0
   /* Set once the repair budget is gone, so the warning is not repeated on every watch tick. */
@@ -1295,13 +1404,14 @@ async function boot() {
     const before = dshDrift
     dshDrift = { at: Date.now(), mode, disk: table === null ? 0 : table.ids.length,
       rungs: table === null ? 0 : table.rungs, written: writtenIds.length, reason, resyncs: dshResyncs }
-    if (mode === 'reverted') void dshResync('drift')
+    if (mode === 'reverted') void dshResync('drift').catch((error) => console.warn('[xiom] dsh-models: auto re-sync failed: ' + String(error?.message ?? error)))
     else if (before === null || before.mode !== mode) {
       console.log('[xiom] dsh-models: profile on disk is ' + mode + ' (' + (table === null ? 'provider section gone' : table.ids.length + ' models, ' + table.rungs + ' with thinking rungs') + ')')
     }
     return dshDrift
   }
   const dshResync = async (because) => {
+    if (dshResyncBusy) return
     if (dshResyncs >= 3) {
       if (!dshGaveUp) {
         dshGaveUp = true
@@ -1311,22 +1421,25 @@ async function boot() {
     }
     const target = profilePath()
     if (!existsSync(target)) return
-    const { models } = await dshUsable()
-    if (models.length === 0) return
-    dshResyncs += 1
-    dshGaveUp = false
-    dshWriting += 1
+    dshResyncBusy = true
     try {
+      const { models } = await dshUsable()
+      if (models.length === 0) return
+      dshResyncs += 1
+      dshGaveUp = false
       const before = profileCount(target)
-      const result = await syncProfile({ profilePath: target, models })
-      writeSyncStamp(models, target, because)
-      console.log('[xiom] dsh-models: DSH wrote its own table back over ours (' + String(before ?? '?') + ' models, no rungs) → re-synced ' + result.count)
-      dshRepairedAt = Date.now()
-      dshDrift = { at: dshRepairedAt, mode: 'same', disk: result.count, rungs: models.filter((model) => Array.isArray(model.efforts) && model.efforts.length > 0).length,
-        written: result.count, reason: because, resyncs: dshResyncs, repairedAt: dshRepairedAt }
+      dshWriting += 1
+      try {
+        const result = await syncProfile({ profilePath: target, models })
+        writeSyncStamp(models, target, because)
+        console.log('[xiom] dsh-models: DSH wrote its own table back over ours (' + String(before ?? '?') + ' models, no rungs) → re-synced ' + result.count)
+        dshRepairedAt = Date.now()
+        dshDrift = { at: dshRepairedAt, mode: 'same', disk: result.count, rungs: models.filter((model) => Array.isArray(model.efforts) && model.efforts.length > 0).length,
+          written: result.count, reason: because, resyncs: dshResyncs, repairedAt: dshRepairedAt }
+      } finally { dshWriting -= 1 }
     } catch (error) {
       console.warn('[xiom] dsh-models: re-sync after write-back failed: ' + String(error?.message ?? error))
-    } finally { dshWriting -= 1 }
+    } finally { dshResyncBusy = false }
   }
   const dshWatch = () => {
     const target = profilePath()
@@ -1541,16 +1654,13 @@ async function boot() {
       answer = await packRpc('http://127.0.0.1:' + (ws?.port ?? 8325), 'account.refresh', { provider, accountId }, 20000)
     } catch (e) { answer = { error: String(e?.message ?? e) } }
     const after = accounts.accountOf(accountId)
-    const moved = before === null || after === null ? null : after.expiresAt > before.expiresAt
-    const note = moved === true
-      ? '上游确实把有效期往后推了。'
-      : moved === false
-        ? '上游说成功了，但 expiresAt 一个毫秒都没动 —— 这是假成功：请到「登录通道」重新授权这个账号。'
-        : '没能读到刷新前后的有效期（账号记录可能不存在）。'
-    return json(res, 200, { ok: true, refreshed: moved === true, provider, accountId,
+    const outcome = refreshOutcome(before, after, answer)
+    return json(res, 200, { ok: true, refreshed: outcome.refreshed, provider, accountId,
       before: before === null ? null : { expiresAt: before.expiresAt, state: before.state, expiresInMs: before.expiresInMs },
       after: after === null ? null : { expiresAt: after.expiresAt, state: after.state, expiresInMs: after.expiresInMs },
-      upstream: answer, note, accounts: accounts.snapshot() })
+      /* Fresh, not the 30s cache: the panel replaces its whole account list with this answer,
+         so a cached snapshot would show the just-refreshed account as expired again. */
+      upstream: answer, note: outcome.note, accounts: accounts.snapshot(Date.now(), true) })
   }})
 
   // The catalogue: what each model was measured to do, plus the user's alias / favourite / hidden.
@@ -1749,6 +1859,30 @@ function createTray(origin) {
       void dialog.showMessageBox({ type: 'info', title: '账号凭据健康', message: head, detail: lines.join('\n') +
         '\n\n过期后那个渠道的模型会从 /v1/models 消失（「模型」面板会标成「凭据过期」）。' +
         '\n到「登录通道」重新授权即可；XIOM 只读这份凭据文件，不会自己去改账号。' })
+    } },
+    /* 中继是 XIOM 自己的上游：它一旦没在监听，网关每个渠道调用都会 ECONNREFUSED，而界面上
+       只有自检那一行会红。守护定时器 20 秒一次会自动修；这个菜单项是给「正在看着红点的人」
+       一个能点的东西（顺带把原因说出来，而不是只把灯变绿）。 */
+    { label: '检查 / 修复池子中继', click: () => {
+      if (relayRepair === null) { void dialog.showMessageBox({ type: 'warning', title: '池子中继', message: '网关还没起来，暂时没有可检查的中继。' }); return }
+      void relayRepair('tray', { force: true }).then((answer) => {
+        if (answer === null) {
+          void dialog.showMessageBox({ type: 'warning', title: '池子中继', message: '中继守护还没就绪，稍等片刻再试。' })
+          return
+        }
+        if (answer.ok !== true) {
+          void dialog.showMessageBox({ type: 'error', title: '池子中继', message: '池子中继修复失败',
+            detail: (answer.error || '原因未知') + '\n\n详细日志在「打开日志目录」里的今天那份文件。\n' +
+              '如果是端口被别的程序占用，关掉占用者后再点一次，或重启 XIOM。' })
+          return
+        }
+        void dialog.showMessageBox({ type: 'info', title: '池子中继',
+          message: answer.repaired === true
+            ? ('已修复：中继现在监听 127.0.0.1:' + answer.port + (answer.moved ? '（原端口被别人占了，已换号，网关跟着改）' : ''))
+            : ('中继正常：127.0.0.1:' + answer.port),
+          detail: '网关会把模型请求转发到这个私有中继，它不对外暴露。\n如果这一项反复变红，说明有别的程序在改写池子的 relay 配置（~/.xdpool/aggregate.json），' +
+            '把端口写成了 XIOM 网关自己在用的号。' })
+      }, (e) => { void dialog.showMessageBox({ type: 'error', title: '池子中继', message: String(e?.message ?? e) }) })
     } },
     { label: '打开日志目录', click: () => { try { mkdirSync(logDir(), { recursive: true }) } catch {} void shell.openPath(logDir()) } },
     /* Whoever reports a bug is the least equipped person to collect evidence. One click, one zip,

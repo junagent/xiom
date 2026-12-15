@@ -125,6 +125,18 @@ export function createCatalog({ file, log = () => {} } = {}) {
       return entry
     },
 
+    /** Capability evidence without another traffic sample. Gateway calls markModelOk (which
+     *  already feeds note) and then learns the tool/reasoning flags separately; routing those
+     *  through note({ok:true,...}) counted one successful call twice. */
+    learn({ model, reasoningOnly, toolCall } = {}) {
+      const entry = entryOf(model)
+      if (entry === null) return null
+      if (toolCall === true) entry.supportsTools = true
+      if (reasoningOnly === true) entry.reasoningOnly = true
+      schedule()
+      return entry
+    },
+
     /** A probe is a deliberate measurement of one model; keep it separate from live traffic. */
     probeResult({ model, ok, ms, error } = {}) {
       const entry = entryOf(model)
@@ -133,17 +145,9 @@ export function createCatalog({ file, log = () => {} } = {}) {
       entry.lastProbeOk = ok === true
       entry.lastProbeMs = Number.isFinite(Number(ms)) ? Math.round(Number(ms)) : null
       entry.lastProbeNote = text(error)
-      if (ok === true) {
-        entry.okCount += 1
-        entry.lastOkAt = Date.now()
-        if (entry.lastProbeMs !== null) {
-          entry.ttfbMs = entry.ttfbMs === null ? entry.lastProbeMs : Math.round(entry.ttfbMs * 0.6 + entry.lastProbeMs * 0.4)
-        }
-      } else {
-        entry.failCount += 1
-        entry.lastFailAt = Date.now()
-        entry.lastError = text(error)
-      }
+      /* The live counters belong to traffic. gateway.probe() already calls markModelOk/Fail,
+         which feeds note(); incrementing okCount/failCount here too counted every probe twice
+         and smoothed ttfb with the same sample twice. Probe evidence stays in lastProbe*. */
       schedule()
       return entry
     },

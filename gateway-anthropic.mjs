@@ -281,7 +281,9 @@ export function createAnthropicTranslator(deps) {
       try { completion = await chatOnce(chat, res) } catch (error) {
         state.stats.failed += 1
         state.error = String(error?.message ?? error)
-        return anthropicError(res, 502, state.error, 'api_error')
+        const explicit = Number.isInteger(error?.xiomStatus) ? error.xiomStatus : null
+        const status = explicit ?? (error?.upstreamStatus === 429 ? 429 : 502)
+        return anthropicError(res, status, state.error, status === 429 ? 'rate_limit_error' : 'api_error')
       }
       return json(res, 200, responseFromChat(completion, body, id))
     }

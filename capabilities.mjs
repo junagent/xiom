@@ -153,7 +153,10 @@ export function createCapabilities({ base, stateFile, exposed = async () => [], 
       /* Only the pool lanes describe pool ids: a general upstream that happens to serve a model of
          the same name must not inherit the pool's context window or its effort rungs. */
       const lane = channel === '' ? undefined : lanes.get(bare.toLowerCase())
-      const reasons = entry === undefined ? (lane !== undefined && lane.efforts.length > 0) : entry?.reasoning === true
+      /* Two independent sources know reasoning: channel-pack says the adapter declares efforts,
+         and the pool lane lists the exact rungs. Either one is enough — an entry that merely
+         lacks the boolean must not erase rungs the lane explicitly advertises. */
+      const reasons = entry?.reasoning === true || (lane !== undefined && lane.efforts.length > 0)
       const efforts = reasons ? (lane?.efforts?.length > 0 ? lane.efforts : DEFAULT_EFFORTS) : []
       const input = Array.isArray(entry?.inputModalities) && entry.inputModalities.length > 0 ? entry.inputModalities : (lane?.input ?? ['text'])
       models.push({

@@ -145,7 +145,11 @@ function createSseFold() {
   }
   return {
     push(chunk) {
-      buf += chunk
+      /* SSE 的行分隔符可以是 LF、CRLF，甚至是单独的 CR（WHATWG Event Stream 明文允许）。
+         过去这里只认 '\n\n'，于是合规但用 CRLF 回答的中转整段压在 buf 里，直到上游 end
+         才一次性吐出 —— 客户端看到的是「卡住 1.5 秒再全量返回」，流式等于没有。
+         每次把整段缓冲折成 LF：JSON 里的 CR 一定是转义过的 '\r' 两字符，不会被误伤。 */
+      buf = (buf + chunk).replace(/\r\n?/g, '\n')
       let out = ''
       for (;;) {
         const cut = buf.indexOf('\n\n')
@@ -220,11 +224,28 @@ export function accountTag(raw) {
   return ''
 }
 
+/* A probe should park only a model that is demonstrably gone (logged out, no entitlement,
+   no balance, dead service). A timeout or an unreadable/empty two-token answer is not proof
+   the model is dead — transient slowness must not remove it for ten minutes. */
+const PROBE_HARD_FAILURE = /(not found|unavailable|not service info|no usable credential|insufficient_balance|无权调用|余额|logged out|not logged in|credential (expired|dead)|token expired|unauthorized|forbidden)/i
+export function probeFailureParks(reason, status = undefined) {
+  if (Number.isInteger(status) && [401, 403, 404, 410].includes(status)) return true
+  return PROBE_HARD_FAILURE.test(String(reason ?? ''))
+}
+
 export function createGateway(options) {
   // Callers pass either the relay root or its /v1 endpoint; normalise to the origin so a
   // request path is appended exactly once.
   const { getKey, log = () => {} } = options
-  const upstreamBase = String(options.upstreamBase ?? '').replace(/\/v1\/?$/, '')
+  /* The relay root. Either a string (every caller until 1.3.5, and every test) or a getter —
+     because the pool relay can be moved after boot: its port lives in a document XIOM shares
+     with the pool, and when that document comes back with the pool's default 8326 the relay
+     either fails to bind or lands somewhere the gateway was never told about. A getter lets the
+     relay guard re-point the upstream without a restart; a string keeps the old contract. */
+  const upstreamBaseOf = () => {
+    const raw = typeof options.upstreamBase === 'function' ? options.upstreamBase() : options.upstreamBase
+    return String(raw ?? '').replace(/\/v1\/?$/, '')
+  }
   /* Direct upstreams (upstreams.mjs): endpoints that are not the pool. A model addressed as
      `别名/模型` is routed there and the alias is stripped before it reaches the endpoint, so one
      gateway can serve pool channels and hand-registered APIs side by side. Anything else keeps
@@ -235,7 +256,7 @@ export function createGateway(options) {
     if (direct !== null && typeof direct.base === 'string' && direct.base !== '') {
       return { base: String(direct.base).replace(/\/v1\/?$/, ''), key: String(direct.key ?? ''), model: String(direct.model ?? model), alias: String(direct.alias ?? '') }
     }
-    return { base: upstreamBase, key: options.upstreamKey?.() ?? '', model, alias: '' }
+    return { base: upstreamBaseOf(), key: options.upstreamKey?.() ?? '', model, alias: '' }
   }
   const state = {
     enabled: true, host: '127.0.0.1', port: 8326, key: '', error: '', errorCode: '',
@@ -575,16 +596,54 @@ export function createGateway(options) {
   }
   /* Waiting beats refusing for the ordinary case (five requests on a channel capped at four): the
      caller sees latency, not an error. Past that, say exactly what is full and why. */
+  /* 等槽位是事件驱动的，不是轮询。旧实现每 100ms 重看一次计数：上一个请求早已结束、槽位明明
+     空着，排队者还要干等下一次 tick —— 2026-12-15 基线里排队请求多出上百毫秒的纯睡眠延迟。
+     现在 release 直接唤醒队首；等待方同时挂 close 与超时，客户端提前挂断立刻退出（不再占着
+     队列位置），channelWaitMs 的拒绝语义保持不变。 */
+  const channelWaiters = new Map()
+  const dequeueWaiter = (channel, entry) => {
+    const q = channelWaiters.get(channel)
+    if (q === undefined) return
+    const at = q.indexOf(entry)
+    if (at >= 0) q.splice(at, 1)
+    if (q.length === 0) channelWaiters.delete(channel)
+  }
+  const wakeChannel = (channel) => {
+    const q = channelWaiters.get(channel)
+    if (q === undefined || q.length === 0) return
+    const entry = q.shift()
+    if (q.length === 0) channelWaiters.delete(channel)
+    entry()
+  }
+  const waitForSlot = (channel, ms, res) => new Promise((resolve) => {
+    const settle = () => { clearTimeout(timer); res.off('close', settle); dequeueWaiter(channel, settle); resolve() }
+    const timer = setTimeout(settle, ms)
+    res.once('close', settle)
+    const q = channelWaiters.get(channel)
+    if (q === undefined) channelWaiters.set(channel, [settle])
+    else q.push(settle)
+  })
   const enterChannel = async (model, res) => {
     const channel = channelNameOf(model)
     if (channel === '' || channelLimits.perChannel <= 0) return null
     const deadline = Date.now() + channelWaitMs
     while ((channelInFlight.get(channel) ?? 0) >= channelLimits.perChannel) {
-      if (Date.now() >= deadline) {
+      if (res.destroyed || res.writableEnded) {
+        return { status: 499, type: 'client_closed', retryAfter: 0, disconnected: true,
+          message: 'the client closed while waiting for a channel slot' }
+      }
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
         return { status: 429, type: 'channel_busy', retryAfter: 2,
           message: 'channel “' + channel + '” is already running ' + (channelInFlight.get(channel) ?? 0) + ' request(s) (cap ' + channelLimits.perChannel + '); retry shortly, or pick another model' }
       }
-      await new Promise((resolve) => { setTimeout(resolve, 100) })
+      await waitForSlot(channel, remaining, res)
+    }
+    /* A client that disconnected during the wait must not take a slot nobody will ever release:
+       its 'close' event has already fired, so release listeners attached below would never run. */
+    if (res.destroyed || res.writableEnded) {
+      return { status: 499, type: 'client_closed', retryAfter: 0, disconnected: true,
+        message: 'the client closed while waiting for a channel slot' }
     }
     channelInFlight.set(channel, (channelInFlight.get(channel) ?? 0) + 1)
     let released = false
@@ -592,6 +651,7 @@ export function createGateway(options) {
       if (released) return
       released = true
       channelInFlight.set(channel, Math.max(0, (channelInFlight.get(channel) ?? 1) - 1))
+      wakeChannel(channel)
     }
     res.once('finish', release)
     res.once('close', release)
@@ -666,8 +726,16 @@ export function createGateway(options) {
   const reasonText = (raw) => {
     /* 400, not 160: the pool puts the blamed account tag inside this message and it must survive
        into the ledger — the tag is the only account-level attribution an upstream failure gives. */
-    try { return String(JSON.parse(raw)?.error?.message ?? '').slice(0, 400) } catch { return '' }
+    try {
+      const parsed = JSON.parse(raw)
+      const message = parsed?.error?.error?.message ?? parsed?.error?.message ?? parsed?.message ?? ''
+      return typeof message === 'string' ? message.slice(0, 400) : ''
+    } catch { return '' }
   }
+  /* Some upstreams dress a dead model as a 400 rather than a 5xx. Only those count as the
+     channel's fault; a malformed caller body must never park a healthy model. */
+  const parkableAnswer = (status, reason) => status >= 500 || status === 429 || status === 408
+    || /(not found|unavailable|not service info|no usable credential|insufficient_balance|无权调用|余额)/i.test(String(reason ?? ''))
 
   /* The one upstream failure every client shows as a bare "400 Bad Request": the prompt did not
      fit. Channels word it a dozen ways and none of it survives into a client's error toast, so it
@@ -725,6 +793,23 @@ export function createGateway(options) {
       if (ok) markModelOk(model, firstByteMs)
       else markModelFail(model, reason, false, status)
     }
+    /* One way to end a request whose upstream broke: JSON before headers go out, an SSE error
+       frame after them. Ending the client response is the part that matters — a dead upstream
+       must never leave the caller waiting on a socket nobody will ever write to again. */
+    const failNow = (message, status = 502, type = 'upstream_error') => {
+      if (done) return
+      state.error = message
+      traceOf(res).error = message
+      state.stats.failed += 1
+      settle(false, message, status)
+      if (!res.headersSent) {
+        if (!res.destroyed) openaiError(res, status, message, type)
+        return
+      }
+      if (res.destroyed || res.writableEnded) return
+      try { res.write('data: ' + JSON.stringify({ error: { message, type, code: type } }) + '\n\n') } catch { /* client gone */ }
+      try { res.end() } catch { try { res.destroy() } catch { /* already gone */ } }
+    }
     let upstreamAnswer = null
     /* A caller that hits Esc (or whose app crashes) must not keep paying for tokens. Closing
        the client socket tears down the upstream leg as soon as the answer is still in flight. */
@@ -741,6 +826,8 @@ export function createGateway(options) {
     res.on('close', hangUp)
     const out = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname + url.search, method: req.method, headers }, (up) => {
       upstreamAnswer = up
+      up.on('error', (e) => failNow(String(e?.message ?? e), 502, 'upstream_error'))
+      up.on('aborted', () => failNow('upstream aborted the answer', 502, 'upstream_aborted'))
       const code = up.statusCode ?? 502
       const failed = code >= 400
       const parkable = code >= 500 || code === 429 || code === 408
@@ -760,30 +847,35 @@ export function createGateway(options) {
         let tailWindow = ''
         res.writeHead(code, up.headers)
         up.on('data', (chunk) => {
+          if (done) return
           const raw = chunk.toString('utf8')
           tailWindow = (tailWindow + raw).slice(-4096)
           const out1 = fold.push(raw)
           if (out1 !== '' && !res.destroyed) res.write(out1)
         })
         up.on('end', () => {
+          if (done) return
           const tail = fold.flush()
           if (tail !== '' && !res.destroyed) res.write(tail)
           if (!res.destroyed) res.end()
           applyUsage(traceOf(res), usageOf(tailWindow))
-          if (failed) traceOf(res).error = reasonText(tailWindow) || 'upstream answered ' + code
-          settle(!parkable, 'upstream answered ' + code, code)
+          const reason = failed ? (reasonText(tailWindow) || 'upstream answered ' + code) : ''
+          if (failed) traceOf(res).error = reason
+          const parked = parkable || (failed && parkableAnswer(code, reason))
+          settle(!parked, reason, code)
         })
         return
       }
       /* Not streaming: buffer so the answer can be repaired and the length is honest. */
       const chunks = []
-      up.on('data', (chunk) => chunks.push(chunk))
+      up.on('data', (chunk) => { if (!done) chunks.push(chunk) })
       up.on('end', () => {
+        if (done) return
         let payload = Buffer.concat(chunks)
         const outHeaders = { ...up.headers }
         let reason = ''
         if (failed) {
-          try { reason = String(JSON.parse(payload.toString('utf8'))?.error?.message ?? '').slice(0, 160) } catch { /* keep empty */ }
+          reason = reasonText(payload.toString('utf8')).slice(0, 160)
           /* Rewrite the one 400 a caller can act on, in the body it will actually read. */
           const readable = readableUpstream(reason, model)
           if (readable !== reason && readable !== '') {
@@ -812,7 +904,7 @@ export function createGateway(options) {
               if (message !== undefined && message !== null) {
                 const calledTool = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
                 const thinkingOnly = typeof message.content !== 'string' && typeof message.reasoning_content === 'string'
-                if (calledTool || thinkingOnly) options.catalog.note({ model, ok: true, toolCall: calledTool, reasoningOnly: thinkingOnly })
+                if (calledTool || thinkingOnly) options.catalog.learn?.({ model, toolCall: calledTool, reasoningOnly: thinkingOnly })
               }
             } catch { /* a body we cannot parse teaches us nothing */ }
           }
@@ -826,57 +918,39 @@ export function createGateway(options) {
         /* A 400 that says the model is gone (logged out channel, lost entitlement, no balance)
            is as final as a 500, so those park too — while a 400 caused by the caller's own
            malformed body must not take a healthy model out of service. */
-        const parked = parkable || (failed && /(not found|unavailable|not service info|no usable credential|insufficient_balance|无权调用|余额)/i.test(reason))
+        const parked = parkable || (failed && parkableAnswer(code, reason))
         settle(!parked, reason !== '' ? reason : 'upstream answered ' + code, code)
       })
-      up.on('error', (e) => settle(false, String(e?.message ?? e)))
     })
     /* Streaming callers notice silence immediately, so bound the wait for the first byte. A
        non-streaming caller cannot tell a slow answer from a dead channel, so it gets a longer
        deadline of the same kind: the first byte is the whole answer there. */
     if (streaming) {
       firstByteTimer = setTimeout(() => {
-        if (firstByteMs !== null || res.headersSent) return
+        if (firstByteMs !== null || done) return
         const seconds = Math.round(FIRST_BYTE_TIMEOUT_MS / 1000)
-        state.error = 'upstream silent for ' + seconds + 's'
-        traceOf(res).error = 'no first byte within ' + seconds + 's'
-        state.stats.failed += 1
-        settle(false, 'no first byte within ' + seconds + 's', 504)
-        if (!res.headersSent) openaiError(res, 504, 'the channel for ' + (model === '' ? 'this request' : model) + ' did not start answering within ' + seconds + 's', 'upstream_slow')
+        failNow('the channel for ' + (model === '' ? 'this request' : model) + ' did not start answering within ' + seconds + 's', 504, 'upstream_slow')
         out.destroy(new Error('first byte timeout'))
       }, FIRST_BYTE_TIMEOUT_MS)
     } else {
       answerTimer = setTimeout(() => {
-        if (firstByteMs !== null || res.headersSent) return
+        if (firstByteMs !== null || done) return
         const seconds = Math.round(NONSTREAM_TIMEOUT_MS / 1000)
-        state.error = 'upstream silent for ' + seconds + 's'
-        traceOf(res).error = 'no answer within ' + seconds + 's'
-        state.stats.failed += 1
-        settle(false, 'no answer within ' + seconds + 's', 504)
-        if (!res.headersSent) {
-          openaiError(res, 504, 'the channel for ' + (model === '' ? 'this request' : model) + ' sent nothing in '
-            + seconds + 's, which means the channel is dead rather than slow; use another model or raise XIOM_GATEWAY_NONSTREAM_MS', 'upstream_slow')
-        }
+        failNow('the channel for ' + (model === '' ? 'this request' : model) + ' sent nothing in '
+          + seconds + 's, which means the channel is dead rather than slow; use another model or raise XIOM_GATEWAY_NONSTREAM_MS', 504, 'upstream_slow')
         out.destroy(new Error('answer timeout'))
       }, NONSTREAM_TIMEOUT_MS)
     }
     out.setTimeout(streaming ? STREAM_IDLE_TIMEOUT_MS : TOTAL_TIMEOUT_MS, () => {
+      if (done) return
       const seconds = Math.round((streaming ? STREAM_IDLE_TIMEOUT_MS : TOTAL_TIMEOUT_MS) / 1000)
-      state.error = 'upstream idle for ' + seconds + 's'
-      traceOf(res).error = 'silent for ' + seconds + 's'
-      state.stats.failed += 1
-      settle(false, 'silent for ' + seconds + 's', 504)
-      if (!res.headersSent) openaiError(res, 504, 'the upstream channel did not answer within ' + seconds + 's', 'upstream_timeout')
+      failNow('the upstream channel did not answer within ' + seconds + 's', 504, 'upstream_timeout')
       out.destroy(new Error('upstream idle timeout'))
     })
     out.on('error', (e) => {
       if (done) return
       const message = String(e?.message ?? e)
-      const selfInflicted = message === 'first byte timeout' || message === 'upstream idle timeout' || message === 'answer timeout'
-      if (!selfInflicted) state.error = message
-      traceOf(res).error = message
-      settle(false, message, 504)
-      if (!res.headersSent) { state.stats.failed += 1; openaiError(res, 502, message, 'upstream_error') }
+      failNow(message, 502, 'upstream_error')
     })
     if (payload !== undefined) out.end(payload)
     else req.pipe(out)
@@ -955,9 +1029,10 @@ export function createGateway(options) {
       /* Three sources, in order: a direct upstream named by the model alias, the explicit vectors
          endpoint (embeddings.json), then the pool relay, which has no vector route. */
       const embedRoute = routeFor(typeof body.model === 'string' ? body.model : '')
+      if (embedRoute.alias !== '') traceOf(res).channel = embedRoute.alias
       const embedOverride = embedRoute.alias !== '' ? { base: embedRoute.base, key: embedRoute.key } : embeddingsTarget
       const payload = JSON.stringify({ ...body, ...(embedRoute.alias !== '' && embedRoute.model !== body.model ? { model: embedRoute.model } : {}), stream: undefined })
-      const url = new URL((embedOverride?.base ?? upstreamBase) + '/v1/embeddings')
+      const url = new URL((embedOverride?.base ?? upstreamBaseOf()) + '/v1/embeddings')
       const headers = { 'content-type': 'application/json', 'content-length': String(Buffer.byteLength(payload)) }
       const upstreamKey = embedOverride !== null ? embedOverride.key : (options.upstreamKey?.() ?? '')
       if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
@@ -966,6 +1041,9 @@ export function createGateway(options) {
           const chunks = []
           up.on('data', (c) => chunks.push(c))
           up.on('end', () => resolve({ status: up.statusCode ?? 502, text: Buffer.concat(chunks).toString('utf8') }))
+          const cut = (e) => resolve({ status: 502, text: JSON.stringify({ error: { message: String(e?.message ?? e) } }) })
+          up.on('error', cut)
+          up.on('aborted', () => cut(new Error('upstream aborted the answer')))
         })
         out.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => { out.destroy(new Error('upstream idle timeout')) })
         out.on('error', (e) => resolve({ status: 502, text: JSON.stringify({ error: { message: String(e?.message ?? e) } }) }))
@@ -1115,12 +1193,18 @@ export function createGateway(options) {
     return new Promise((resolve, reject) => {
       /* Same contract as proxy(): if the caller hangs up, stop the upstream generation. */
       let request = null
+      let upstreamAnswer = null
       let hungUp = false
+      let settled = false
+      let sawByte = false
+      let answerTimer = null
       const hangUp = () => {
         if (hungUp) return
         hungUp = true
         state.stats.aborted += 1
+        if (clientRes) traceOf(clientRes).aborted = true
         try { request?.destroy(new Error('client disconnected')) } catch { /* already gone */ }
+        try { upstreamAnswer?.destroy() } catch { /* already gone */ }
       }
       if (clientRes) clientRes.on('close', hangUp)
       /* Success here is as healthy as a proxied success: clear the stale error and feed the
@@ -1133,6 +1217,9 @@ export function createGateway(options) {
         trace.channel = onceModel.includes(':') ? onceModel.slice(0, onceModel.indexOf(':')) : ''
       }
       const finish = (ok, value) => {
+        if (settled) return
+        settled = true
+        if (answerTimer !== null) { clearTimeout(answerTimer); answerTimer = null }
         if (clientRes) clientRes.off('close', hangUp)
         if (trace !== null) {
           if (ok) {
@@ -1143,7 +1230,7 @@ export function createGateway(options) {
               trace.cachedTokens = Math.max(0, Math.round(Number(usage.prompt_tokens_details?.cached_tokens ?? usage.prompt_cache_hit_tokens ?? 0)) || 0)
               trace.reasoningTokens = Math.max(0, Math.round(Number(usage.completion_tokens_details?.reasoning_tokens ?? 0)) || 0)
             }
-          } else trace.error = String(value?.message ?? value).slice(0, 200)
+          } else if (!hungUp) trace.error = String(value?.message ?? value).slice(0, 200)
         }
         if (ok) {
           state.error = ''
@@ -1155,27 +1242,53 @@ export function createGateway(options) {
             const calledTool = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
             const thinkingOnly = typeof message.content !== 'string' && typeof message.reasoning_content === 'string'
             if (calledTool || thinkingOnly) {
-              options.catalog.note({ model: onceModel, ok: true, toolCall: calledTool, reasoningOnly: thinkingOnly })
+              options.catalog.learn?.({ model: onceModel, toolCall: calledTool, reasoningOnly: thinkingOnly })
             }
           }
           resolve(value)
           return
         }
-        markModelFail(onceModel, String(value?.message ?? value))
+        const message = String(value?.message ?? value)
+        if (!hungUp && !/client disconnected/.test(message)) {
+          const status = Number.isInteger(value?.xiomStatus) ? value.xiomStatus : value?.upstreamStatus
+          markModelFail(onceModel, message, false, status)
+        }
         reject(value)
       }
       const onceRoute = routeFor(onceModel)
+      /* Direct upstreams are addressed alias/model; the alias is the channel in every report. */
+      if (trace !== null && onceRoute.alias !== '') trace.channel = onceRoute.alias
       const url = new URL(onceRoute.base + '/v1/chat/completions')
       const payload = Buffer.from(JSON.stringify(onceRoute.alias === '' || onceRoute.model === onceModel ? body : { ...body, model: onceRoute.model }))
       const headers = { 'content-type': 'application/json', 'content-length': payload.length, accept: 'text/event-stream, application/json' }
       if (onceRoute.key !== '') headers.authorization = 'Bearer ' + onceRoute.key
       const req = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
+        upstreamAnswer = up
         const chunks = []
+        up.on('error', (error) => {
+          if (!Number.isInteger(error?.xiomStatus) && !Number.isInteger(error?.upstreamStatus)) {
+            error.xiomStatus = 502
+            error.xiomType = 'upstream_error'
+          }
+          finish(false, error)
+        })
+        up.on('aborted', () => {
+          const error = new Error('upstream aborted the answer')
+          error.xiomStatus = 502
+          error.xiomType = 'upstream_error'
+          finish(false, error)
+        })
         up.on('data', (c) => {
+          if (settled) return
+          if (!sawByte) {
+            sawByte = true
+            if (answerTimer !== null) { clearTimeout(answerTimer); answerTimer = null }
+          }
           if (trace !== null && trace.ttfbMs === null) trace.ttfbMs = Date.now() - startedAt
           chunks.push(c)
         })
         up.on('end', () => {
+          if (settled) return
           const text = Buffer.concat(chunks).toString('utf8')
           if ((up.statusCode ?? 500) >= 400) {
             const failure = new Error(readableUpstream(upstreamErrorText(text), onceModel))
@@ -1224,10 +1337,33 @@ export function createGateway(options) {
         })
       })
       request = req
-      req.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => { req.destroy(new Error('upstream idle for ' + Math.round(UPSTREAM_IDLE_TIMEOUT_MS / 1000) + 's')) })
+      answerTimer = setTimeout(() => {
+        if (settled || sawByte) return
+        const seconds = Math.round(NONSTREAM_TIMEOUT_MS / 1000)
+        const failure = new Error('the channel for ' + (onceModel === '' ? 'this request' : onceModel) + ' sent nothing in '
+          + seconds + 's, which means the channel is dead rather than slow; use another model or raise XIOM_GATEWAY_NONSTREAM_MS')
+        failure.xiomStatus = 504
+        failure.xiomType = 'upstream_slow'
+        finish(false, failure)
+        try { request?.destroy(failure) } catch { /* already gone */ }
+        try { upstreamAnswer?.destroy() } catch { /* already gone */ }
+      }, NONSTREAM_TIMEOUT_MS)
+      req.setTimeout(TOTAL_TIMEOUT_MS, () => {
+        if (settled) return
+        const failure = new Error('upstream idle for ' + Math.round(TOTAL_TIMEOUT_MS / 1000) + 's')
+        failure.xiomStatus = 504
+        failure.xiomType = 'upstream_timeout'
+        finish(false, failure)
+        req.destroy(failure)
+      })
       req.on('error', (error) => {
         const message = String(error?.message ?? error)
         if (message !== '' && error?.code !== undefined) state.error = message
+        if (!Number.isInteger(error?.xiomStatus) && !Number.isInteger(error?.upstreamStatus)
+          && !/client disconnected|timeout|timed out|idle/i.test(message)) {
+          error.xiomStatus = 502
+          error.xiomType = 'upstream_error'
+        }
         finish(false, error)
       })
       req.end(payload)
@@ -1242,11 +1378,40 @@ export function createGateway(options) {
     /* Streaming traffic used to teach the health table nothing: only the one-shot path marked a
        model good or bad, so a channel that hung on every streamed call stayed "unknown" for ever. */
     let streamSettled = false
+    let finished = false
+    let clientGone = false
+    let firstByteSeen = false
+    let firstByteTimer = null
+    let upstreamAnswer = null
+    const clearFirstByte = () => { if (firstByteTimer !== null) { clearTimeout(firstByteTimer); firstByteTimer = null } }
     const streamOk = () => {
       if (streamSettled) return
       streamSettled = true
       if (trace !== null && trace.error !== '') return
       markModelOk(streamModel, trace === null ? undefined : (trace.ttfbMs ?? undefined))
+    }
+    const finishOk = () => {
+      if (finished) return
+      finished = true
+      clearFirstByte()
+      streamOk()
+      onDone()
+    }
+    const finishFail = (error, status = undefined) => {
+      if (finished) return
+      finished = true
+      clearFirstByte()
+      const message = String(error?.message ?? error)
+      const callerLeft = clientGone || /client disconnected/.test(message)
+      if (trace !== null && trace.error === '' && !callerLeft) trace.error = message
+      /* A caller who hangs up is not a sick channel. */
+      if (!callerLeft && !streamSettled) {
+        streamSettled = true
+        const code = Number.isInteger(status) ? status
+          : (Number.isInteger(error?.xiomStatus) ? error.xiomStatus : (/timeout|idle|no first byte/i.test(message) ? 504 : undefined))
+        markModelFail(streamModel, message, false, code)
+      }
+      onError(error)
     }
     if (trace !== null) {
       trace.stream = true
@@ -1256,14 +1421,15 @@ export function createGateway(options) {
       }
     }
     const streamRoute = routeFor(streamModel)
+    if (trace !== null && streamRoute.alias !== '') trace.channel = streamRoute.alias
     const url = new URL(streamRoute.base + '/v1/chat/completions')
     const payload = Buffer.from(JSON.stringify({ ...body, ...(streamRoute.alias !== '' && streamRoute.model !== streamModel ? { model: streamRoute.model } : {}), stream: true }))
     const headers = { 'content-type': 'application/json', 'content-length': payload.length, accept: 'text/event-stream' }
     if (streamRoute.key !== '') headers.authorization = 'Bearer ' + streamRoute.key
-    let upstreamAnswer = null
     if (clientRes) {
       clientRes.on('close', () => {
         if (clientRes.writableEnded) return
+        clientGone = true
         state.stats.aborted += 1
         if (trace !== null) trace.aborted = true
         try { req.destroy(new Error('client disconnected')) } catch { /* already gone */ }
@@ -1272,6 +1438,12 @@ export function createGateway(options) {
     }
     const req = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
       upstreamAnswer = up
+      up.on('error', (error) => finishFail(error))
+      up.on('aborted', () => {
+        const error = new Error('upstream aborted the answer')
+        error.xiomStatus = 502
+        finishFail(error, 502)
+      })
       if ((up.statusCode ?? 500) >= 400) {
         const chunks = []
         up.on('data', (c) => chunks.push(c))
@@ -1279,17 +1451,20 @@ export function createGateway(options) {
           const detail = Buffer.concat(chunks).toString('utf8')
           const rawReason = upstreamErrorText(detail)
           const reason = readableUpstream(rawReason, streamModel)
-          streamSettled = true
           if (trace !== null) trace.error = reason
-          markModelFail(streamModel, reason, false, up.statusCode ?? 500)
-          onError(new Error((reason === rawReason ? detail.slice(0, 400) : reason).slice(0, 600)))
+          finishFail(new Error((reason === rawReason ? detail.slice(0, 400) : reason).slice(0, 600)), up.statusCode ?? 500)
         })
         return
       }
       let buffer = ''
       up.setEncoding('utf8')
       up.on('data', (chunk) => {
-        if (trace !== null && trace.ttfbMs === null) trace.ttfbMs = Date.now() - streamStarted
+        if (finished) return
+        if (!firstByteSeen) {
+          firstByteSeen = true
+          clearFirstByte()
+          if (trace !== null && trace.ttfbMs === null) trace.ttfbMs = Date.now() - streamStarted
+        }
         buffer += chunk
         let index
         while ((index = buffer.indexOf('\n')) >= 0) {
@@ -1297,7 +1472,7 @@ export function createGateway(options) {
           buffer = buffer.slice(index + 1)
           if (!line.startsWith('data:')) continue
           const data = line.slice(5).trim()
-          if (data === '[DONE]') { streamOk(); onDone(); return }
+          if (data === '[DONE]') { finishOk(); return }
           let event = null
           try { event = JSON.parse(data) } catch { /* keep-alive or partial frame */ }
           if (event === null) continue
@@ -1310,17 +1485,26 @@ export function createGateway(options) {
           try { onEvent(event) } catch { /* a handler that throws must not kill the stream */ }
         }
       })
-      up.on('end', () => { streamOk(); onDone() })
+      up.on('end', () => finishOk())
     })
-    req.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => { req.destroy(new Error('upstream idle for ' + Math.round(UPSTREAM_IDLE_TIMEOUT_MS / 1000) + 's')) })
+    firstByteTimer = setTimeout(() => {
+      if (firstByteSeen || finished) return
+      const seconds = Math.round(FIRST_BYTE_TIMEOUT_MS / 1000)
+      const error = new Error('the channel for ' + (streamModel === '' ? 'this request' : streamModel) + ' did not start answering within ' + seconds + 's')
+      error.xiomStatus = 504
+      finishFail(error, 504)
+      try { req.destroy(error) } catch { /* already gone */ }
+      try { upstreamAnswer?.destroy() } catch { /* already gone */ }
+    }, FIRST_BYTE_TIMEOUT_MS)
+    req.setTimeout(STREAM_IDLE_TIMEOUT_MS, () => {
+      if (finished) return
+      const error = new Error('upstream idle for ' + Math.round(STREAM_IDLE_TIMEOUT_MS / 1000) + 's')
+      error.xiomStatus = 504
+      finishFail(error, 504)
+      req.destroy(error)
+    })
     req.on('error', (error) => {
-      const message = String(error?.message ?? error)
-      /* A caller who hangs up is not a sick channel. */
-      if (!/client disconnected/.test(message) && !streamSettled) {
-        streamSettled = true
-        markModelFail(streamModel, message, false, /timeout|idle/i.test(message) ? 504 : undefined)
-      }
-      onError(error)
+      finishFail(error, /timeout|idle/i.test(String(error?.message ?? error)) ? 504 : undefined)
     })
     req.end(payload)
   }
@@ -1627,7 +1811,7 @@ export function createGateway(options) {
     if (req.method !== 'GET') return openaiError(res, 405, 'method not allowed', 'invalid_request_error')
     const asked = new URL(req.url ?? '/v1/models', 'http://127.0.0.1')
     const healthyOnly = ['1', 'true', 'yes'].includes(String(asked.searchParams.get('healthy') ?? '').toLowerCase())
-    const target = new URL(upstreamBase)
+    const target = new URL(upstreamBaseOf())
     const headers = { host: target.host, accept: 'application/json' }
     const upstreamKey = options.upstreamKey?.() ?? ''
     if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
@@ -1728,7 +1912,7 @@ export function createGateway(options) {
   }
   /** Ask the relay what it knows. The probe needs the same menu the gateway serves. */
   async function listModels() {
-    const target = new URL(upstreamBase)
+    const target = new URL(upstreamBaseOf())
     const headers = { host: target.host, accept: 'application/json' }
     const upstreamKey = options.upstreamKey?.() ?? ''
     if (upstreamKey !== '') headers.authorization = 'Bearer ' + upstreamKey
@@ -1765,17 +1949,19 @@ export function createGateway(options) {
       if (probeRoute.key !== '') headers.authorization = 'Bearer ' + probeRoute.key
       let settled = false
       let ttfbMs = null
-      const finish = (ok, error) => {
+      const finish = (ok, error, status = undefined) => {
         if (settled) return
         settled = true
-        resolve({ model, ok, ms: Date.now() - started, ttfbMs, error: String(error ?? '').slice(0, 160) })
+        resolve({ model, ok, ms: Date.now() - started, ttfbMs, error: String(error ?? '').slice(0, 160), status: Number.isInteger(status) ? status : null })
       }
       const call = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
         const chunks = []
         up.on('data', (c) => { if (ttfbMs === null) ttfbMs = Date.now() - started; chunks.push(c) })
+        up.on('error', (error) => finish(false, String(error?.message ?? error)))
+        up.on('aborted', () => finish(false, 'upstream aborted the answer'))
         up.on('end', () => {
           const raw = Buffer.concat(chunks).toString('utf8')
-          if ((up.statusCode ?? 500) >= 400) return finish(false, upstreamErrorText(raw) || 'HTTP ' + up.statusCode)
+          if ((up.statusCode ?? 500) >= 400) return finish(false, upstreamErrorText(raw) || 'HTTP ' + up.statusCode, up.statusCode ?? 500)
           let spoken = ''
           let reasoning = ''
           let tools = 0
@@ -1831,10 +2017,8 @@ export function createGateway(options) {
         const model = ids[cursor]
         cursor += 1
         const outcome = await probeOne(model, timeoutMs)
-        /* A probe failure parks the model exactly like live traffic would: the point of the
-           button is that a dead channel stops being offered to clients. */
         if (outcome.ok) markModelOk(model, outcome.ttfbMs ?? outcome.ms)
-        else markModelFail(model, outcome.error, true)
+        else markModelFail(model, outcome.error, probeFailureParks(outcome.error, outcome.status), outcome.status ?? undefined)
         options.catalog?.probeResult({ model, ok: outcome.ok, ms: outcome.ttfbMs ?? outcome.ms, error: outcome.error })
         results.push(outcome)
       }
@@ -1934,6 +2118,7 @@ export function createGateway(options) {
         const chatBusy = await enterChannel(typeof body.model === 'string' ? body.model : '', res)
         if (chatBusy !== null) {
           state.stats.failed += 1
+          if (chatBusy.disconnected === true) return
           res.setHeader('retry-after', String(chatBusy.retryAfter))
           return openaiError(res, chatBusy.status, chatBusy.message, chatBusy.type)
         }
@@ -1970,6 +2155,7 @@ export function createGateway(options) {
         const msgBusy = await enterChannel(typeof body.model === 'string' ? body.model : '', res)
         if (msgBusy !== null) {
           state.stats.failed += 1
+          if (msgBusy.disconnected === true) return
           res.setHeader('retry-after', String(msgBusy.retryAfter))
           return anthropicError(res, msgBusy.status, msgBusy.message, 'rate_limit_error')
         }
@@ -1999,6 +2185,7 @@ export function createGateway(options) {
         const respBusy = await enterChannel(typeof body.model === 'string' ? body.model : '', res)
         if (respBusy !== null) {
           state.stats.failed += 1
+          if (respBusy.disconnected === true) return
           res.setHeader('retry-after', String(respBusy.retryAfter))
           return openaiError(res, respBusy.status, respBusy.message, respBusy.type)
         }
@@ -2029,8 +2216,10 @@ export function createGateway(options) {
       if (!res.headersSent) {
         /* An upstream refusal is the pool's problem, not a bug in the router: say so. */
         const upstreamStatus = error?.upstreamStatus
-        const code = upstreamStatus === 429 ? 429 : (upstreamStatus !== undefined ? 502 : 500)
-        openaiError(res, code, state.error, upstreamStatus !== undefined ? 'upstream_error' : 'internal_error')
+        const explicit = Number.isInteger(error?.xiomStatus) ? error.xiomStatus : null
+        const code = explicit ?? (upstreamStatus === 429 ? 429 : (upstreamStatus !== undefined ? 502 : 500))
+        const type = error?.xiomType ?? (upstreamStatus !== undefined ? 'upstream_error' : 'internal_error')
+        openaiError(res, code, state.error, type)
       } else res.end()
     }
   }

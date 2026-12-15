@@ -23,6 +23,8 @@ export function renderModels(models, baseIndent = 6) {
   const modelsIndent = ' '.repeat(baseIndent + 2)
   const entryIndent = ' '.repeat(baseIndent + 4)
   const fieldIndent = ' '.repeat(baseIndent + 6)
+  /* `models:` with nothing after it is YAML null, not an empty list. pi-ai expects an array. */
+  if (!Array.isArray(models) || models.length === 0) return [modelsIndent + 'models: []']
   const lines = [modelsIndent + 'models:']
   for (const model of models) {
     lines.push(entryIndent + '- id: ' + quote(model.id))
@@ -72,7 +74,18 @@ export function spliceModels(text, models, providerKey = 'xiom') {
   }
   const block = renderModels(models, baseIndent)
   const insertAt = modelsIndex === -1 ? end : modelsIndex
-  const removeCount = modelsIndex === -1 ? 0 : end - modelsIndex
+  /* The models block ends at the next sibling key of the provider, not at the end of the
+     provider. Fields such as headers/apiKeyEnv placed after models must survive untouched. */
+  let modelsEnd = end
+  if (modelsIndex !== -1) {
+    const modelsKeyIndent = /^(\s*)/.exec(lines[modelsIndex])[1].length
+    for (let index = modelsIndex + 1; index < end; index += 1) {
+      const line = lines[index]
+      if (line.trim() === '' || /^\s*#/.test(line)) continue
+      if (/^(\s*)/.exec(line)[1].length <= modelsKeyIndent) { modelsEnd = index; break }
+    }
+  }
+  const removeCount = modelsIndex === -1 ? 0 : modelsEnd - modelsIndex
   const out = [...lines.slice(0, insertAt), ...block, ...lines.slice(insertAt + removeCount)]
   return { text: out.join(newline), baseIndent, replaced: modelsIndex !== -1, count: models.length }
 }

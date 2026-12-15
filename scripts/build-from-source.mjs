@@ -96,14 +96,15 @@ if (SKIP_INSTALL) {
 // electron-builder then dies with "The specified electronDist does not exist", so fetch
 // the binary ourselves before packaging.
 const electronDir = join(ROOT, 'node_modules', 'electron')
-if (!existsSync(join(electronDir, 'dist'))) {
+const electronBinary = join(electronDir, 'dist', process.platform === 'win32' ? 'electron.exe' : 'electron')
+if (!existsSync(electronBinary)) {
   if (!existsSync(join(electronDir, 'install.js'))) {
     fail('node_modules/electron is incomplete; run without --skip-install')
   }
   log('fetching the Electron binary (node_modules/electron/dist is missing)')
   const mirror = process.env.ELECTRON_MIRROR || 'https://npmmirror.com/mirrors/electron/'
   run('electron', NODE, [join(electronDir, 'install.js')], { ELECTRON_MIRROR: mirror })
-  if (!existsSync(join(electronDir, 'dist'))) {
+  if (!existsSync(electronBinary)) {
     fail('the Electron binary is still missing; point ELECTRON_MIRROR at a reachable mirror')
   }
 }
@@ -146,7 +147,9 @@ const buildEnv = {
     ? { ELECTRON_BUILDER_BINARIES_MIRROR: process.env.ELECTRON_BUILDER_BINARIES_MIRROR }
     : {}),
 }
-const pack = (args) => run('package', NODE, [builder, ...args], buildEnv)
+/* Honour --out for the actual electron-builder output too. Previously OUT_DIR was only used
+   for post-build lookups, so --out custom failed after packaging into the default release/. */
+const pack = (args) => run('package', NODE, [builder, ...args, '--config.directories.output=' + OUT_DIR], buildEnv)
 
 if (SKIP_PACK) {
   log('skipping electron-builder (--skip-pack)')

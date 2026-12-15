@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { classify, createAccounts, SOON_MS } from '../accounts.mjs'
+import { classify, createAccounts, refreshOutcome, SOON_MS } from '../accounts.mjs'
 
 const HOUR = 3600000
 const temp = () => mkdtempSync(join(tmpdir(), 'xiom-accounts-'))
@@ -24,6 +24,32 @@ test('凭据判定：过期 / 24 小时内 / 正常 / 没有有效期', () => {
   assert.equal(classify(0, now).expiresInMs, null)
   assert.ok(classify(now + HOUR, now).expiresInMs > 0)
   assert.ok(classify(now - HOUR, now).expiresInMs < 0)
+  assert.equal(classify(new Date(now + 2 * HOUR).toISOString(), now).state, 'expiring', 'ISO timestamps from fresh credentials mean the same thing')
+  assert.equal(classify(new Date(now - HOUR).toISOString(), now).state, 'expired')
+})
+
+test('刷新结果：只认有效期真的后移；RPC 失败不等同于假成功', () => {
+  const before = { expiresAt: 1000, state: 'expired', expiresInMs: -1 }
+  const moved = refreshOutcome(before, { expiresAt: 2000, state: 'ok', expiresInMs: 1000 }, { success: true })
+  assert.equal(moved.refreshed, true)
+  assert.match(moved.note, /确实/u)
+
+  const fake = refreshOutcome(before, { ...before }, { success: true })
+  assert.equal(fake.refreshed, false)
+  assert.match(fake.note, /假成功/u)
+
+  const failed = refreshOutcome(before, { ...before }, null)
+  assert.equal(failed.refreshed, false)
+  assert.match(failed.note, /失败或超时/u)
+  assert.ok(!/假成功/u.test(failed.note), 'a lost RPC is unknown, not proof of fake success')
+
+  const unconfirmed = refreshOutcome(before, { ...before }, {})
+  assert.equal(unconfirmed.refreshed, false)
+  assert.match(unconfirmed.note, /没有确认/u)
+
+  const unknown = refreshOutcome(null, { ...before }, { success: true })
+  assert.equal(unknown.refreshed, false)
+  assert.match(unknown.note, /没能读到/u)
 })
 
 test('凭据哨兵：按渠道汇总、全过期才算死、缓存与变更节流', () => {

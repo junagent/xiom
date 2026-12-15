@@ -12,7 +12,16 @@ import { existsSync, readFileSync } from 'node:fs'
  * Read-only by design: XIOM never writes to the pool's credential store.
  */
 
-const num = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0)
+/* Expiry timestamps arrive as epoch milliseconds from the pool index, but fresh credentials
+   (CODEARTS, for one) carry an ISO-8601 string. Both mean the same thing; parse both instead
+   of letting an ISO date silently classify as "unknown". */
+const time = (value) => {
+  const direct = Number(value)
+  if (Number.isFinite(direct)) return direct
+  if (typeof value !== 'string' || value.trim() === '') return 0
+  const parsed = Date.parse(value)
+  return Number.isFinite(parsed) ? parsed : 0
+}
 const text = (value, max = 160) => String(value ?? '').slice(0, max)
 
 /** Default: warn a full day ahead, because refreshing usually needs a browser and a human. */
@@ -24,7 +33,7 @@ export const SOON_MS = 24 * 60 * 60 * 1000
  * a problem, it is an absence of information, and it must not be shown as healthy either.
  */
 export function classify(expiresAt, now = Date.now(), soonMs = SOON_MS) {
-  const at = num(expiresAt)
+  const at = time(expiresAt)
   if (at <= 0) return { state: 'unknown', expiresInMs: null }
   const left = at - now
   if (left <= 0) return { state: 'expired', expiresInMs: left }
@@ -55,7 +64,7 @@ export function createAccounts({ stateFile = '', soonMs = SOON_MS, staleMs = 300
         nickname: text(entry.nickname ?? entry.login ?? '', 80),
         enabled: entry.enabled !== false,
         refreshable: entry.refreshable === true,
-        expiresAt: num(entry.expiresAt),
+        expiresAt: time(entry.expiresAt),
         ...mark,
       })
     }
@@ -143,4 +152,26 @@ export function createAccounts({ stateFile = '', soonMs = SOON_MS, staleMs = 300
   }
 
   return { stateFile, soonMs, read, snapshot, lines, deadProviders, accountOf, watch }
+}
+
+/**
+ * Interpret what an account.refresh round trip actually proved.
+ *
+ * The pack's RPC answers {ok:true, success:true} whether or not the expiry moved, and a
+ * timeout/HTTP failure reaches us as null. Only a moved expiresAt is evidence of success;
+ * a null RPC is "unknown", not the same thing as the fake-success case.
+ */
+export function refreshOutcome(before, after, rpc) {
+  const moved = before === null || before === undefined || after === null || after === undefined
+    ? null
+    : after.expiresAt > before.expiresAt
+  if (moved === true) return { refreshed: true, note: '上游确实把有效期往后推了。' }
+  if (moved === null) return { refreshed: false, note: '没能读到刷新前后的有效期（账号记录可能不存在）。' }
+  if (rpc === null || rpc === undefined) {
+    return { refreshed: false, note: '刷新请求失败或超时，上游没有返回结果 —— 这不代表凭据没问题；请稍后重试，或到「登录通道」重新授权。' }
+  }
+  if (rpc.success !== true) {
+    return { refreshed: false, note: '上游没有确认刷新成功；请查看上面的上游返回，或到「登录通道」重新授权。' }
+  }
+  return { refreshed: false, note: '上游说成功了，但 expiresAt 一个毫秒都没动 —— 这是假成功：请到「登录通道」重新授权这个账号。' }
 }

@@ -321,9 +321,21 @@ async function warmModelCatalog(root) {
  *  gateway publishes, so a relay that picks its own number evicts the gateway. And the answer is
  *  read, not assumed — the pool returns 200 even when its listener refused the port, and trusting
  *  the status code made XIOM print "pool relay on …" for a relay that was not there. */
+/** The pool's relay document, as the plugin reports it right now.
+ *
+ *  Read on its own so the guard (relay-guard.mjs) can ask "is this the relay XIOM wants" without
+ *  also asking the pool to change something — a repair that always writes would oscillate against
+ *  a user who deliberately switched the relay off. */
+export async function readRelay(root) {
+  const base = `http://127.0.0.1:${root.webServer.port}/plugins/dsh-xdpool/relay`
+  const answer = await fetch(base)
+  if (answer.ok !== true) throw new Error('中继文档回了 HTTP ' + answer.status)
+  return await answer.json()
+}
+
 export async function enableRelay(root, { port = 8331, host = '127.0.0.1', lan = false } = {}) {
   const base = `http://127.0.0.1:${root.webServer.port}/plugins/dsh-xdpool/relay`
-  const cur = await (await fetch(base)).json()
+  const cur = await readRelay(root)
   if (cur.enabled && cur.port === port && cur.listening !== false) return cur
   const key = cur.key || randomBytes(24).toString('base64url')
   const r = await fetch(base, {

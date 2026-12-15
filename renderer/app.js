@@ -648,6 +648,8 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     head.appendChild(snapEl('div', 'flex:1'))
     head.appendChild(usageSegment('7 天', usageDays === 7, () => { usageDays = 7; usageLoad() }))
     head.appendChild(usageSegment('30 天', usageDays === 30, () => { usageDays = 30; usageLoad() }))
+    if ((usageData?.keepDays ?? 30) >= 90) head.appendChild(usageSegment('90 天', usageDays === 90, () => { usageDays = 90; usageLoad() }))
+    if ((usageData?.keepDays ?? 30) >= 365) head.appendChild(usageSegment('365 天', usageDays === 365, () => { usageDays = 365; usageLoad() }))
     const csv = snapButton('导出 CSV', false, () => {
       fetch('/xiom/usage.csv?days=' + String(usageDays), { credentials: 'same-origin', headers: uiHeaders() })
         .then((r) => r.text())

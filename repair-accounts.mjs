@@ -37,11 +37,25 @@ function expiryOf(payload) {
     const raw = payload?.[key]
     if (raw === undefined || raw === null || raw === '') continue
     let n = Number(raw)
-    if (!Number.isFinite(n) || n <= 0) continue
+    if (!Number.isFinite(n) || n <= 0) {
+      /* CODEARTS stores expires_at as an ISO-8601 string while the other providers use epoch
+         milliseconds. Without this branch a rebuilt CODEARTS row gets expiresAt=0 and the
+         credential sentinel calls an expired token "unknown" instead of expired. */
+      const parsed = typeof raw === 'string' ? Date.parse(raw) : NaN
+      if (!Number.isFinite(parsed) || parsed <= 0) continue
+      n = parsed
+    }
     if (n < 1e12) n *= 1000
-    return n
+    return Math.trunc(n)
   }
   return 0
+}
+
+function refreshableOf(payload) {
+  if (payload?.refreshable === true) return true
+  const token = payload?.refresh_token ?? payload?.refreshToken
+    ?? payload?.refresh?.refresh_token ?? payload?.refresh?.refreshToken
+  return typeof token === 'string' && token.trim() !== ''
 }
 
 function parseCredential(value) {
@@ -58,10 +72,17 @@ export function repairChannelAccounts(dshHome, options) {
   const stateFile = join(home, 'channel-pack', 'state.json')
   if (!existsSync(credFile) || !existsSync(stateFile)) return { added: [], reason: 'missing file' }
 
-  const refs = YAML.parse(readFileSync(credFile, 'utf8'))?.refs ?? {}
-  const state = JSON.parse(readFileSync(stateFile, 'utf8'))
+  let refs = {}
+  let state = null
+  try { refs = YAML.parse(readFileSync(credFile, 'utf8'))?.refs ?? {} } catch (e) {
+    return { added: [], reason: 'credentials unreadable: ' + String(e?.message ?? e) }
+  }
+  try { state = JSON.parse(readFileSync(stateFile, 'utf8')) } catch (e) {
+    return { added: [], reason: 'index unreadable: ' + String(e?.message ?? e) }
+  }
+  if (refs === null || typeof refs !== 'object' || Array.isArray(refs)) refs = {}
   const accounts = Array.isArray(state.accounts) ? state.accounts : []
-  const known = new Set(accounts.map(a => a.credentialRef).filter(Boolean))
+  const known = new Set(accounts.map((a) => a?.credentialRef).filter(Boolean))
 
   const added = []
   for (const [ref, value] of Object.entries(refs)) {
@@ -75,7 +96,9 @@ export function repairChannelAccounts(dshHome, options) {
       provider,
       credentialRef: ref,
       enabled: true,
-      refreshable: true,
+      /* LOOMY and other non-refreshing providers have no refresh_token. Hard-coding true made
+         a rebuilt row claim a refresh was possible when the only way forward is re-login. */
+      refreshable: refreshableOf(payload),
       nickname: payload.nickname || payload.email || payload.phone || (provider + ' account'),
       createdAt: 0,
       expiresAt: expiryOf(payload),

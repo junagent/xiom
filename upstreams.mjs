@@ -161,10 +161,15 @@ export function createUpstreams(options = {}) {
         const chunks = []
         res.on('data', (c) => chunks.push(c))
         res.on('end', () => finish({ code: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8'), error: '' }))
+        res.on('aborted', () => finish({ code: 0, text: '', error: '响应中断' }))
         res.on('error', (e) => finish({ code: 0, text: '', error: String(e?.message ?? e) }))
+        res.on('close', () => { if (!res.complete) finish({ code: 0, text: '', error: '响应中断' }) })
       })
     } catch (e) { finish({ code: 0, text: '', error: String(e?.message ?? e) }); return }
-    req.setTimeout(timeoutMs, () => { try { req.destroy(new Error('超时 ' + Math.round(timeoutMs / 1000) + 's')) } catch {} })
+    req.setTimeout(timeoutMs, () => {
+      finish({ code: 0, text: '', error: '超时 ' + Math.round(timeoutMs / 1000) + 's' })
+      try { req.destroy() } catch {}
+    })
     req.on('error', (e) => finish({ code: 0, text: '', error: String(e?.message ?? e) }))
     if (typeof body === 'string' && body !== '') req.end(body)
     else req.end()
@@ -190,6 +195,8 @@ export function createUpstreams(options = {}) {
     }
     let parsed = null
     try { parsed = JSON.parse(answer.text) } catch { throw new Error('返回的不是 JSON') }
+    const remoteError = typeof parsed?.error === 'string' ? parsed.error : parsed?.error?.message
+    if (typeof remoteError === 'string' && remoteError !== '') throw new Error(text(remoteError, 160))
     const rows = Array.isArray(parsed?.data) ? parsed.data : (Array.isArray(parsed) ? parsed : [])
     const ids = rows.map((row) => text(typeof row === 'string' ? row : row?.id, 200)).filter((m) => m !== '')
     return { models: [...new Set(ids)], ms: answer.ms }
@@ -205,6 +212,7 @@ export function createUpstreams(options = {}) {
          write the reason into lastCheck and show it on the row. */
       try {
         const found = await discover(id)
+        if (found.models.length === 0) return { ok: false, ms: found.ms, models: 0, sample: '', error: '端点没有列出任何模型' }
         return { ok: true, ms: found.ms, models: found.models.length, sample: '', note: '已连上，读取到 ' + found.models.length + ' 个模型' }
       } catch (e) {
         return { ok: false, ms: 0, models: 0, sample: '', error: String(e?.message ?? e) }
@@ -219,12 +227,46 @@ export function createUpstreams(options = {}) {
       try { detail = String(JSON.parse(answer.text)?.error?.message ?? '').slice(0, 160) } catch {}
       return { ok: false, ms: answer.ms, models: entry.models.length, sample: '', error: 'HTTP ' + answer.code + (detail === '' ? '' : '：' + detail) }
     }
-    let sample = ''
-    try {
-      const parsed = JSON.parse(answer.text)
-      const message = parsed?.choices?.[0]?.message ?? {}
-      sample = text(typeof message.content === 'string' ? message.content : '', 60)
-    } catch {}
+    /* Some compatible gateways always answer SSE even when stream:false was requested. Read
+       both shapes; a body that is neither (an HTML error page, a truncated reply) is a failure. */
+    const rawText = String(answer.text ?? '')
+    if (rawText.trimStart().startsWith('data:')) {
+      let saw = false
+      let sample = ''
+      for (const line of rawText.split('\n')) {
+        const row = line.trim()
+        if (!row.startsWith('data:')) continue
+        const data = row.slice(5).trim()
+        if (data === '[DONE]') break
+        let event = null
+        try { event = JSON.parse(data) } catch { continue }
+        saw = true
+        const remoteError = typeof event?.error === 'string' ? event.error : event?.error?.message
+        if (typeof remoteError === 'string' && remoteError !== '') {
+          return { ok: false, ms: answer.ms, models: entry.models.length, sample: '', error: text(remoteError, 160) }
+        }
+        const delta = event?.choices?.[0]?.delta
+        if (typeof delta?.content === 'string') sample += delta.content
+        if (typeof delta?.reasoning_content === 'string') sample += delta.reasoning_content
+      }
+      if (!saw) return { ok: false, ms: answer.ms, models: entry.models.length, sample: '', error: '回答不是可读的 JSON 或 SSE' }
+      return { ok: true, ms: answer.ms, models: entry.models.length, sample: text(sample, 60), note: '连通，' + model + ' 已应答' }
+    }
+    let parsed = null
+    try { parsed = JSON.parse(rawText) } catch {
+      return { ok: false, ms: answer.ms, models: entry.models.length, sample: '', error: '回答不是可读的 JSON 或 SSE' }
+    }
+    /* Plenty of compatible gateways answer HTTP 200 with {error:{message}} for a bad key or a
+       missing model. Treating that as a successful ping paints a green row that cannot answer. */
+    const remoteError = typeof parsed?.error === 'string' ? parsed.error : parsed?.error?.message
+    if (typeof remoteError === 'string' && remoteError !== '') {
+      return { ok: false, ms: answer.ms, models: entry.models.length, sample: '', error: text(remoteError, 160) }
+    }
+    const message = parsed?.choices?.[0]?.message
+    if (message === undefined || message === null) {
+      return { ok: false, ms: answer.ms, models: entry.models.length, sample: '', error: '回答缺少 choices[0].message' }
+    }
+    const sample = text(typeof message.content === 'string' ? message.content : '', 60)
     return { ok: true, ms: answer.ms, models: entry.models.length, sample, note: '连通，' + model + ' 已应答' }
   }
 
@@ -259,7 +301,8 @@ export function createUpstreams(options = {}) {
       if (entry.models.length === 0) {
         const found = await discover(entry.id)
         entry.models = found.models
-        stamp(entry, { ok: true, ms: found.ms, note: '已连通，读取到 ' + found.models.length + ' 个模型' })
+        if (found.models.length === 0) stamp(entry, { ok: false, error: '端点没有列出任何模型' })
+        else stamp(entry, { ok: true, ms: found.ms, note: '已连通，读取到 ' + found.models.length + ' 个模型' })
       } else {
         const checked = await test(entry.id)
         stamp(entry, checked)
@@ -275,32 +318,40 @@ export function createUpstreams(options = {}) {
   const update = async (id, patch = {}) => {
     const entry = find(id)
     if (entry === null) throw new Error('没有这个上游')
-    if (patch.name !== undefined) entry.name = text(patch.name, 60) || entry.name
+    /* Validate every field on a candidate first. Previously a bad alias/baseUrl threw after
+       earlier fields had already been mutated in memory, so the rejected change lingered and
+       was written by the next unrelated save. */
+    const next = { ...entry }
+    if (patch.name !== undefined) next.name = text(patch.name, 60) || next.name
     if (patch.alias !== undefined || patch.label !== undefined) {
       const alias = aliasFrom(patch)
       if (!ALIAS_RE.test(alias)) throw new Error('别名只能用 a-z 0-9 - _，以字母或数字开头，最长 32（收到的是「' + alias + '」）')
       const other = byAlias(alias)
       if (other !== null && other.id !== entry.id) throw new Error('别名 ' + alias + ' 已经用过')
-      entry.alias = alias
+      next.alias = alias
     }
     /* 改地址也认 OpenAI 习惯的 baseURL：add() 早就认了，update() 不认就是同一类静默失败 ——
        传 baseURL 的人会拿到 200 和一句没变的旧地址。 */
     if (patch.baseUrl !== undefined || patch.baseURL !== undefined || patch.base_url !== undefined) {
       const baseUrl = normaliseBase(patch.baseUrl ?? patch.baseURL ?? patch.base_url)
       if (baseUrl === '') throw new Error('填一个 http(s):// 开头的地址')
-      entry.baseUrl = baseUrl
+      next.baseUrl = baseUrl
     }
-    if (patch.enabled !== undefined) entry.enabled = patch.enabled !== false
+    if (patch.enabled !== undefined) next.enabled = patch.enabled !== false
     const newKey = keyFrom(patch)
+    let secretAction = ''
     if (newKey !== '') {
-      entry.keyEnc = wrapKey(newKey)
-      secrets.set(entry.id, newKey)
+      next.keyEnc = wrapKey(newKey)
+      secretAction = 'set'
     }
-    if (patch.clearKey === true) { entry.keyEnc = ''; secrets.delete(entry.id) }
+    if (patch.clearKey === true) { next.keyEnc = ''; secretAction = 'clear' }
     if (patch.models !== undefined) {
       const list = Array.isArray(patch.models) ? patch.models : text(patch.models, 2000).split(/[\n,]/)
-      entry.models = [...new Set(list.map((m) => text(m, 200)).filter((m) => m !== ''))]
+      next.models = [...new Set(list.map((m) => text(m, 200)).filter((m) => m !== ''))]
     }
+    Object.assign(entry, next)
+    if (secretAction === 'set') secrets.set(entry.id, newKey)
+    else if (secretAction === 'clear') secrets.delete(entry.id)
     save()
     return view(entry)
   }

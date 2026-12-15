@@ -106,3 +106,43 @@ test('渲染：id 一律带引号，挡位表带 off: null', () => {
   assert.ok(lines.includes('off: null'))
   assert.ok(!lines.includes('undefined'))
 })
+
+test('models 后面的同级字段不会被同步删掉', async () => {
+  const dir = temp()
+  const file = join(dir, 'cordis.patch.yml')
+  const profile = [
+    '- type: llm-pi-ai',
+    '  config:',
+    '    providers:',
+    '      xiom:',
+    '        baseURL: http://127.0.0.1:8326/v1',
+    '        models:',
+    '          - id: "old:model"',
+    '            name: "old"',
+    '        headers:',
+    '          X-Keep: yes',
+    '        apiKeyEnv: KEEP_ME',
+    '',
+  ].join('\n')
+  writeFileSync(file, profile)
+  try {
+    await syncProfile({ profilePath: file, models: MODELS })
+    const text = readFileSync(file, 'utf8')
+    assert.ok(text.includes('        headers:\n          X-Keep: yes\n'), 'headers 留在原处')
+    assert.ok(text.includes('        apiKeyEnv: KEEP_ME'), 'models 之后的 apiKeyEnv 留在原处')
+    assert.deepEqual(modelIdsOf(text), MODELS.map((model) => model.id))
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('空模型表写成 [] 而不是 YAML null', async () => {
+  assert.deepEqual(renderModels([]), ['        models: []'])
+  const dir = temp()
+  const file = join(dir, 'cordis.patch.yml')
+  writeFileSync(file, PROFILE)
+  try {
+    await syncProfile({ profilePath: file, models: [] })
+    const text = readFileSync(file, 'utf8')
+    assert.ok(text.includes('        models: []'), '空列表要能解析成数组')
+    assert.deepEqual(modelIdsOf(text), [])
+  } finally { rmSync(dir, { recursive: true, force: true }) }
+})

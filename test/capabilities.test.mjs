@@ -21,7 +21,11 @@ const startMock = async () => {
         const provider = envelope?.payload?.payload?.provider
         asked.push(provider)
         const models = provider === 'trae'
-          ? [{ id: 'glm-5.1', name: 'GLM-5.1 · x0.83', contextWindow: 200000, maxTokens: 32000, inputModalities: ['text'], reasoning: true }]
+          ? [
+              { id: 'glm-5.1', name: 'GLM-5.1 · x0.83', contextWindow: 200000, maxTokens: 32000, inputModalities: ['text'], reasoning: true },
+              /* channel-pack said nothing about reasoning for this one; the lane knows the rungs. */
+              { id: 'lane-effort', name: 'Lane Effort', contextWindow: 64000, maxTokens: 8000, inputModalities: ['text'], reasoning: false },
+            ]
           : provider === 'buddy'
             ? [{ id: 'hy4flash-free', name: 'Hy4 flash · x0', contextWindow: 960000, maxTokens: 64000, inputModalities: ['text', 'image'], reasoning: true }]
             : []
@@ -37,6 +41,7 @@ const startMock = async () => {
           { id: 'glm-5.1', name: 'GLM lane', supportedEfforts: ['low', 'high'], contextWindow: 200000, maxOutputTokens: 32000 },
           /* 只有泳道知道的模型：池子那边没有镜像条目，名字该取自泳道。 */
           { id: 'only-lane', name: 'Only lane', supportedEfforts: ['medium'], contextWindow: 128000 },
+          { id: 'lane-effort', name: 'Lane effort lane', supportedEfforts: ['low', 'high'], contextWindow: 64000, maxOutputTokens: 8000 },
         ],
       }))
       return
@@ -48,7 +53,7 @@ const startMock = async () => {
   return { port: server.address().port, asked, close: () => new Promise((resolve) => server.close(resolve)) }
 }
 
-const SERVED = ['buddy:hy4flash-free', 'trae:glm-5.1', 'trae:only-lane', 'mock/mock-small', 'two/glm-5.1']
+const SERVED = ['buddy:hy4flash-free', 'trae:glm-5.1', 'trae:only-lane', 'trae:lane-effort', 'mock/mock-small', 'two/glm-5.1']
 
 const build = async () => {
   const mock = await startMock()
@@ -101,6 +106,12 @@ test('清单里池子模型带可读名与渠道，通用上游的别名只出�
     assert.equal(laneOnly.contextWindow, 128000)
     assert.deepEqual(laneOnly.efforts, ['medium'])
     assert.equal(laneOnly.unknown, false)
+
+    /* pack 条目没有声明 reasoning，但泳道明确给了挡位：两边的知识要取并集。 */
+    const laneEffort = run.byId.get('trae:lane-effort')
+    assert.equal(laneEffort.reasoning, true)
+    assert.deepEqual(laneEffort.efforts, ['low', 'high'])
+    assert.equal(laneEffort.contextWindow, 64000)
   } finally { await run.close() }
 })
 
