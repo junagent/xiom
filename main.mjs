@@ -1594,7 +1594,13 @@ async function boot() {
         ok: true, days, by, keepDays: usage.keepDays,
         stats: usage.stats(), totals: usage.totals(days),
         perDay: usage.perDay(days), breakdown: usage.breakdown(days, by),
-        recent: usage.recent(24),
+        recent: usage.recent(50, Date.now(), {
+          alias: url.searchParams.get('alias') ?? '',
+          channel: url.searchParams.get('channel') ?? '',
+          degraded: url.searchParams.get('degraded') === '1',
+          blocked: url.searchParams.get('blocked') === '1',
+        }),
+        metrics: usage.metrics(days),
       })
     } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
   }})
@@ -1613,6 +1619,27 @@ async function boot() {
       res.setHeader('content-disposition', 'attachment; filename="xiom-usage-' + new Date().toISOString().slice(0, 10) + '.csv"')
       res.end(body)
     } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+  /* 031 轨迹逐行导出 + 033 查看计数/清除本地指标. 导出含渠道成本, 不含 prompt/密钥. */
+  ws.register({ kind: 'exact', path: '/xiom/usage/traces.csv', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1')
+    const asked = daysParam(url.searchParams.get('days'), 30)
+    const window = asked > 30 && !proGate(FEATURES.LEDGER_EXPORT, '导出超过 30 天轨迹') ? 30 : asked
+    res.setHeader('content-type', 'text/csv; charset=utf-8')
+    res.setHeader('content-disposition', 'attachment; filename="xiom-traces-' + new Date().toISOString().slice(0, 10) + '.csv"')
+    res.end(usage.traceCsv(window))
+  }})
+  ws.register({ kind: 'exact', path: '/xiom/usage/trace-viewed', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    return json(res, 200, { ok: true, traceViews: usage.noteTraceView() })
+  }})
+  ws.register({ kind: 'exact', path: '/xiom/usage/clear-metrics', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    return json(res, 200, { ok: true, removed: usage.clearLocalMetrics() })
   }})
   /* 报表落盘：reports/ 下一天一份，重复生成就覆盖当天的（而不是越攒越多）。
      目录建不出来 / 盘满 / 权限不对都不抛给调用方 —— 报表是附加价值，不该弄坏主流程。 */

@@ -1,5 +1,6 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { createHash } from 'node:crypto'
 
 /*
  * usage.mjs — the call ledger.
@@ -22,6 +23,95 @@ export const dayKey = (at = Date.now()) => {
 const int = (value) => (Number.isFinite(Number(value)) ? Math.max(0, Math.round(Number(value))) : 0)
 const num = (value) => (Number.isFinite(Number(value)) ? Number(value) : 0)
 const text = (value, max = 200) => String(value ?? '').slice(0, max)
+
+
+/* 027 脱敏: 账本 error 只留可读分类, 密钥形状/凭据参数/长令牌一律抹掉.
+   上游错误原文可能带 prompt 片段或 key, 原样落盘就是把秘密写进账本. */
+export function scrubLedgerText(value, max = 200, { keepEmail = false } = {}) {
+  let out = String(value ?? '')
+  out = out.replace(/\b(?:sk|rk|pk|api|key|token|secret)[-_][A-Za-z0-9_\-]{8,}\b/gi, '[redacted]')
+  out = out.replace(/\bBearer\s+[A-Za-z0-9._\-]{8,}/gi, 'Bearer [redacted]')
+  out = out.replace(/\b(api[_-]?key|access[_-]?token|authorization|password|secret)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
+  out = out.replace(/\b[A-Za-z0-9_\-]{32,}\b/g, '[redacted]')
+  if (!keepEmail) out = out.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[account]')
+  return out.slice(0, max)
+}
+export const keyIdHash = (keyId) => {
+  const raw = String(keyId ?? '')
+  if (raw === '') return ''
+  if (/^kh_[0-9a-f]{12}$/.test(raw)) return raw
+  return 'kh_' + createHash('sha256').update(raw).digest('hex').slice(0, 12)
+}
+const boolOrNull = (v) => (v === true ? true : v === false ? false : null)
+const numOrNull = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Number(v))
+const intOrNull = (v) => (v === null || v === undefined || !Number.isFinite(Number(v)) ? null : Math.max(0, Math.round(Number(v))))
+/* 026 routeTrace 白名单塑形: 只收规格§8字段, 大小有上限 (skipped 明细≤20, attempts≤5),
+   未知字段 (prompt/messages/headers 等) 一律丢弃, 这是隐私边界的执行点. */
+export function shapeRouteTrace(rt) {
+  if (rt === null || rt === undefined || typeof rt !== 'object') return null
+  const skippedIn = Array.isArray(rt.skipped) ? rt.skipped : []
+  const skipped = skippedIn.slice(0, 20).map((x) => ({
+    id: text(x?.id, 120), channel: text(x?.channel, 40), reason: text(x?.reason, 40),
+  }))
+  const reasons = {}
+  const agg = rt.skippedReasons && typeof rt.skippedReasons === 'object' && !Array.isArray(rt.skippedReasons)
+    ? rt.skippedReasons : null
+  if (agg) {
+    for (const [k, v] of Object.entries(agg).slice(0, 20)) reasons[text(k, 40)] = int(v)
+  } else {
+    for (const x of skippedIn) { const r = text(x?.reason, 40) || 'unknown'; reasons[r] = (reasons[r] ?? 0) + 1 }
+  }
+  const attempts = (Array.isArray(rt.attempts) ? rt.attempts : []).slice(0, 5).map((a) => ({
+    model: text(a?.model, 120), channel: text(a?.channel, 40),
+    status: int(a?.status), ok: a?.ok === true, ms: int(a?.ms),
+    errorClass: text(a?.errorClass ?? (a?.ok === true ? '' : (int(a?.status) > 0 ? 'http_' + int(a?.status) : 'network')), 40),
+  }))
+  const g = rt.guardrail && typeof rt.guardrail === 'object' ? rt.guardrail : {}
+  const bd = rt.scoreBreakdown && typeof rt.scoreBreakdown === 'object' ? rt.scoreBreakdown : null
+  return {
+    requestId: text(rt.requestId, 80),
+    timestamp: intOrNull(rt.timestamp),
+    alias: rt.alias === null || rt.alias === undefined || rt.alias === '' ? null : text(rt.alias, 40),
+    selectedChannel: text(rt.selectedChannel, 40),
+    selectedModel: text(rt.selectedModel, 120),
+    candidateCount: int(rt.candidateCount),
+    candidateSnapshotAt: intOrNull(rt.candidateSnapshotAt),
+    skippedReasons: reasons,
+    skipped,
+    skippedTruncated: skippedIn.length > skipped.length,
+    attempts,
+    fallbackReason: rt.fallbackReason ? text(rt.fallbackReason, 60) : null,
+    errorCode: rt.errorCode ? text(rt.errorCode, 60) : null,
+    estimatedCost: numOrNull(rt.estimatedCost),
+    actualCost: numOrNull(rt.actualCost),
+    currency: text(rt.currency, 8),
+    priceSource: rt.priceSource ? text(rt.priceSource, 20) : null,
+    costBasis: text(rt.costBasis, 20),
+    costUnknown: rt.costUnknown === true,
+    overEstimate: rt.overEstimate === true,
+    latencyMs: intOrNull(rt.latencyMs),
+    ttftMs: intOrNull(rt.ttftMs),
+    inputTokens: intOrNull(rt.inputTokens),
+    outputTokens: intOrNull(rt.outputTokens),
+    degraded: rt.degraded === true,
+    degradeReason: rt.degradeReason ? text(rt.degradeReason, 60) : null,
+    streamInterrupted: rt.streamInterrupted === true,
+    quotaUnknown: boolOrNull(rt.quotaUnknown),
+    score: numOrNull(rt.score),
+    scoreBreakdown: bd === null ? null : Object.fromEntries(
+      ['quality', 'health', 'latency', 'cost', 'quota', 'affinity'].map((k) => [k, numOrNull(bd[k])])),
+    guardrail: {
+      allowPaidFallback: g.allowPaidFallback === true,
+      maxCostPerRequest: numOrNull(g.maxCostPerRequest),
+      maxCostPerDay: numOrNull(g.maxCostPerDay),
+      currency: text(g.currency, 8),
+      currencyMismatch: g.currencyMismatch === true,
+      unknownPricePolicy: text(g.unknownPricePolicy, 20),
+      blocked: g.blocked === true,
+      blockReason: g.blockReason ? text(g.blockReason, 60) : null,
+    },
+  }
+}
 
 export function channelOf(model) {
   const id = String(model ?? '')
@@ -55,11 +145,11 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       path: text(entry?.path, 64),
       model: text(entry?.model, 120),
       channel: text(entry?.channel ?? channelOf(entry?.model), 40),
-      keyId: text(entry?.keyId, 40),
+      keyId: keyIdHash(entry?.keyId),
       keyLabel: text(entry?.keyLabel, 60),
       /* Which account inside the channel answered (only failures learn this, from the tag the
          pool puts in its error text). Empty means "the upstream never named one". */
-      account: text(entry?.account, 80),
+      account: scrubLedgerText(entry?.account, 80, { keepEmail: true }),
       status: int(entry?.status),
       ms: int(entry?.ms),
       ttfbMs: entry?.ttfbMs == null ? null : int(entry.ttfbMs),
@@ -69,7 +159,7 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       cachedTokens: int(entry?.cachedTokens),
       stream: entry?.stream === true,
       aborted: entry?.aborted === true,
-      error: text(entry?.error),
+      error: scrubLedgerText(entry?.error),
       /* 022/023: 别名成本与 requestId 入账 (M3 routeTrace 的前置字段, 旧行缺省兼容). */
       requestId: text(entry?.requestId, 80),
       alias: text(entry?.alias, 40),
@@ -80,6 +170,7 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       costBasis: text(entry?.costBasis, 20),
       priceSource: text(entry?.priceSource, 20),
       degraded: entry?.degraded === true,
+      routeTrace: shapeRouteTrace(entry?.routeTrace),
     }
   }
 
@@ -226,20 +317,99 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
     return finish(bucket)
   }
 
-  function recent(limit = 40, now = Date.now()) {
+  /* 030 筛选: alias/channel/degraded/blocked, 无筛选时行为与旧版一致. */
+  function rowMatches(row, f = {}) {
+    if (f.alias && row.alias !== f.alias && row.routeTrace?.alias !== f.alias) return false
+    if (f.channel && row.channel !== f.channel && row.routeTrace?.selectedChannel !== f.channel) return false
+    if (f.degraded === true && !(row.degraded || row.routeTrace?.degraded)) return false
+    if (f.blocked === true && !(row.routeTrace?.guardrail?.blocked || ['budget_exceeded', 'price_unknown', 'risk_excluded', 'quota_unavailable'].includes(row.routeTrace?.errorCode))) return false
+    return true
+  }
+  function recent(limit = 40, now = Date.now(), filters = {}) {
     const want = Math.max(0, Math.trunc(Number(limit) || 0))
     if (want === 0) return []
     const out = []
     const today = dayKey(now)
-    /* Walk every retained day, not just the last three: a user who opens the panel after a
-       quiet week still has a ledger, and "最近调用" must not be blank while totals are not. */
     for (const day of daysAvailable().slice().reverse()) {
       if (day > today) continue
       const rows = readDay(day)
-      for (let j = rows.length - 1; j >= 0 && out.length < want; j -= 1) out.push(rows[j])
+      for (let j = rows.length - 1; j >= 0 && out.length < want; j -= 1) {
+        if (rowMatches(rows[j], filters)) out.push(rows[j])
+      }
       if (out.length >= want) break
     }
     return out.sort((a, b) => b.t - a.t).slice(0, want)
+  }
+
+  /* 033 本地指标: 只读账本聚合, 不上报. 轨迹查看次数单独存 metrics.json, 可一键清除. */
+  const metricsFile = () => join(root, 'metrics.json')
+  function readMetrics() {
+    try { const m = JSON.parse(readFileSync(metricsFile(), 'utf8')); return { traceViews: int(m?.traceViews) } }
+    catch { return { traceViews: 0 } }
+  }
+  function noteTraceView() {
+    const m = readMetrics(); m.traceViews += 1
+    try {
+      writeFileSync(metricsFile() + '.tmp', JSON.stringify(m))
+      renameSync(metricsFile() + '.tmp', metricsFile())
+    } catch { /* metrics must not break UI */ }
+    return m.traceViews
+  }
+  function clearLocalMetrics() {
+    let removed = 0
+    for (const f of [metricsFile(), metricsFile() + '.tmp']) {
+      try { unlinkSync(f); removed += 1 } catch { /* absent */ }
+    }
+    return removed
+  }
+  function metrics(days = 30, now = Date.now()) {
+    const rows = rowsIn(days, now)
+    const aliasRows = rows.filter((r) => r.alias !== '' || r.routeTrace?.alias)
+    const withTrace = rows.filter((r) => r.routeTrace !== null)
+    const fallback = aliasRows.filter((r) => (r.routeTrace?.attempts?.length ?? 0) > 1)
+    const fallbackOk = fallback.filter((r) => r.status < 400)
+    const rate = (a, b) => (b === 0 ? null : Math.round((a / b) * 1000) / 10)
+    const views = readMetrics().traceViews
+    return {
+      days, totalCalls: rows.length, aliasCalls: aliasRows.length,
+      aliasRate: rate(aliasRows.length, rows.length),
+      fallbackCalls: fallback.length, fallbackSuccessRate: rate(fallbackOk.length, fallback.length),
+      noCandidate: aliasRows.filter((r) => ['no_candidate', 'all_cooling_down'].includes(r.routeTrace?.errorCode)).length,
+      noCandidateRate: rate(aliasRows.filter((r) => ['no_candidate', 'all_cooling_down'].includes(r.routeTrace?.errorCode)).length, aliasRows.length),
+      budgetBlocked: rows.filter((r) => r.routeTrace?.guardrail?.blocked || r.routeTrace?.errorCode === 'budget_exceeded').length,
+      degraded: aliasRows.filter((r) => r.degraded || r.routeTrace?.degraded).length,
+      degradedRate: rate(aliasRows.filter((r) => r.degraded || r.routeTrace?.degraded).length, aliasRows.length),
+      traceRows: withTrace.length, traceViews: views,
+      traceViewRate: rate(Math.min(views, withTrace.length), withTrace.length),
+      note: '仅本地统计，不上报；口径：别名采用率=别名调用/总调用，fallback=attempts>1，查看率=详情打开次数/有轨迹行数（封顶100%）',
+    }
+  }
+
+  /* 031 轨迹导出: 逐行 CSV, 字段与规格§8一致, 不含 prompt/密钥/完整 keyId. */
+  function traceCsv(days = 30, now = Date.now()) {
+    const header = ['timestamp', 'request_id', 'alias', 'selected_channel', 'selected_model', 'status',
+      'candidate_count', 'skipped_reasons', 'attempts', 'fallback_reason', 'error_code',
+      'estimated_cost', 'actual_cost', 'currency', 'price_source', 'cost_basis', 'cost_unknown',
+      'latency_ms', 'ttft_ms', 'input_tokens', 'output_tokens', 'degraded', 'guardrail_blocked']
+    const lines = [header.join(',')]
+    const cell = (v) => { const t = String(v ?? ''); return /[",\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t }
+    for (const row of rowsIn(days, now)) {
+      const rt = row.routeTrace
+      lines.push([
+        new Date(row.t).toISOString(), row.requestId, rt?.alias ?? row.alias ?? '',
+        rt?.selectedChannel ?? row.channel, rt?.selectedModel ?? row.selectedModel ?? row.model,
+        row.status, rt?.candidateCount ?? '',
+        rt ? Object.entries(rt.skippedReasons).map(([k, v]) => k + ':' + v).join(';') : '',
+        rt ? rt.attempts.map((a) => a.model + '@' + a.status).join(';') : '',
+        rt?.fallbackReason ?? '', rt?.errorCode ?? '',
+        rt?.estimatedCost ?? row.estimatedCost ?? '', rt?.actualCost ?? row.actualCost ?? '',
+        rt?.currency ?? row.currency, rt?.priceSource ?? row.priceSource ?? '', rt?.costBasis ?? row.costBasis,
+        rt?.costUnknown === true ? 'true' : '', rt?.latencyMs ?? row.ms, rt?.ttftMs ?? row.ttfbMs ?? '',
+        rt?.inputTokens ?? row.inputTokens, rt?.outputTokens ?? row.outputTokens,
+        (rt?.degraded ?? row.degraded) ? 'true' : 'false', rt?.guardrail?.blocked ? 'true' : 'false',
+      ].map(cell).join(','))
+    }
+    return lines.join('\n') + '\n'
   }
 
   function csv(days = 30, now = Date.now()) {
@@ -332,6 +502,19 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       }
       out.push('')
     }
+    const m = metrics(win, now)
+    out.push('## 路由轨迹（本地指标，不上报）')
+    out.push('')
+    out.push('| 指标 | 数值 |')
+    out.push('| --- | --- |')
+    out.push('| 别名调用 / 总调用 | ' + m.aliasCalls + ' / ' + m.totalCalls + '（' + pct(m.aliasRate) + '） |')
+    out.push('| fallback 次数 / 成功率 | ' + m.fallbackCalls + ' / ' + pct(m.fallbackSuccessRate) + ' |')
+    out.push('| 无候选率 | ' + pct(m.noCandidateRate) + ' |')
+    out.push('| 预算拦截次数 | ' + m.budgetBlocked + ' |')
+    out.push('| 降级率 | ' + pct(m.degradedRate) + ' |')
+    out.push('')
+    out.push('> 导出含渠道与成本，不含 prompt 与密钥。')
+    out.push('')
     /* 空窗口也要给出结论，否则读者会以为报表坏了。 */
     if (total.calls === 0) out.push('> 这个窗口里没有调用记录。')
     return out.join('\n') + '\n'
@@ -358,7 +541,7 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
     for (const row of readDay(dayKey(now))) {
       if (row.actualCost === null) continue
       if (currency !== '' && row.currency !== currency) continue
-      if (keyId !== '' && row.keyId !== keyId) continue
+      if (keyId !== '' && row.keyId !== keyIdHash(keyId)) continue
       if (alias !== '' && row.alias !== alias) continue
       total += row.actualCost
       calls += 1
@@ -377,6 +560,10 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
     breakdown,
     totals,
     recent,
+    metrics,
+    noteTraceView,
+    clearLocalMetrics,
+    traceCsv,
     csv,
     report,
     prune,

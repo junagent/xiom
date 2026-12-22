@@ -17,7 +17,7 @@ import { randomUUID, createHash, timingSafeEqual } from 'node:crypto'
 import { createAnthropicTranslator } from './gateway-anthropic.mjs'
 import { createToolCallTracker, mergeFragment } from './tool-calls.mjs'
 import { createCandidateCache, isIntentAlias, planAliasCandidates, resolveIntentAlias, stickyKeyOf, coolingSummary } from './routing.mjs'
-import { effectiveGuardrails, normalizeChannelMeta, INTENT_ALIASES } from './routing-config.mjs'
+import { effectiveGuardrails, guardrailSummary, normalizeChannelMeta, INTENT_ALIASES } from './routing-config.mjs'
 import { createPriceTable, estimateCost, actualCost } from './prices.mjs'
 
 const RESPONSES_PATHS = new Set(['/v1/responses', '/v1/responses/'])
@@ -2258,6 +2258,9 @@ export function createGateway(options) {
     const aliasCfg = switches.doc?.aliases?.['xiom/' + alias] ?? {}
     if (!switches.global || aliasCfg.enabled === false) {
       state.stats.failed += 1
+      trace.errorCode = 'alias_disabled'
+      trace.guardrailBlocked = true
+      trace.guardrailBlockReason = 'alias_disabled'
       const message = 'xiom/' + alias + ' 意图别名已在本地开关中关闭，不会静默改走显式模型。请改用显式模型名，或在设置中重新开启别名。'
       return { ok: false, attempts: [], error: { code: 'alias_disabled', status: 503, message } }
     }
@@ -2296,10 +2299,15 @@ export function createGateway(options) {
       estimatedInputTokens: estimateTokens(body), stickyCandidateId,
     })
     trace.candidateCount = plan.candidateCount
+    trace.candidateSnapshotAt = Date.now()
     trace.skippedReasons = plan.skipped
+    trace.skipped = plan.skipped
     if (plan.ranked.length === 0) {
       state.stats.failed += 1
       const classified = classifyNoCandidate(alias, plan, candidates, { exhausted })
+      trace.errorCode = classified.code
+      trace.guardrailBlocked = ['budget_exceeded', 'price_unknown', 'risk_excluded', 'quota_unavailable'].includes(classified.code)
+      trace.guardrailBlockReason = classified.code
       return { ok: false, attempts: [], error: { ...classified, status: ALIAS_ERROR_META[classified.code].status } }
     }
     const maxAttempts = Math.max(1, Math.min(5, Number(options.aliasMaxAttempts ?? 3) || 3))
@@ -2310,7 +2318,12 @@ export function createGateway(options) {
       if (Date.now() >= deadline || res.destroyed || res.writableEnded) break
       trace.channel = candidate.channel ?? ''
       trace.selectedModel = candidate.id
+      trace.selectedChannel = candidate.channel ?? ''
+      trace.score = candidate.score ?? null
+      trace.scoreBreakdown = candidate.breakdown ?? null
+      trace.quotaUnknown = candidate.quotaUnknown === true
       trace.degraded = candidate.degraded === true
+      trace.degradeReason = candidate.degraded === true ? 'below_top_quality_tier' : null
       trace.estimatedCost = candidate.estimatedCost ?? null
       trace.currency = candidate.estimatedCurrency ?? guardrails.currency
       trace.costBasis = candidate.costBasis ?? ''
@@ -2365,6 +2378,7 @@ export function createGateway(options) {
       attempts.push({ model: candidate.id, channel: candidate.channel ?? '', status: outcome.status, ok: outcome.ok, ms: outcome.ms, ...(outcome.ok && !outcome.interrupted ? {} : { error: String(outcome.message ?? '').slice(0, 160) }) })
       trace.attempts = attempts
       if (outcome.ok) {
+        if (attempts.length > 1) trace.fallbackReason = 'attempt_' + (attempts.length - 1) + '_http_' + (attempts[attempts.length - 2]?.status || 'network')
         /* 022 实际成本入单日累计: 按 usage 算, 无 usage/无价标未知不冒充.
            Chat 直写路径已在 res.end 前经 onUsage 记录, 这里幂等补记 collect 路径. */
         const usage = outcome.completion?.usage
@@ -2378,6 +2392,8 @@ export function createGateway(options) {
       if (!outcome.retryable) break
     }
     state.stats.failed += 1
+    trace.errorCode = last?.status === 429 ? 'rate_limit_exceeded' : 'upstream_error'
+    if (attempts.length > 1) trace.fallbackReason = 'all_attempts_failed'
     if (stickyKey && stickyCandidateId && attempts.some((a) => a.model === stickyCandidateId && !a.ok)) stickyStore.delete(stickyKey)
     const status = last?.status === 429 ? 429 : 502
     return { ok: false, attempts, error: { code: status === 429 ? 'rate_limit_exceeded' : 'upstream_error', status,
@@ -2681,6 +2697,40 @@ export function createGateway(options) {
             costBasis: trace.costBasis ?? '',
             priceSource: trace.priceSource ?? '',
             degraded: trace.degraded === true,
+            /* 026 routeTrace 一对一落账; usage.shape 白名单塑形+脱敏, 这里只组装. */
+            routeTrace: {
+              requestId: trace.requestId ?? res.xiomRequestId ?? '',
+              timestamp: startedAt,
+              alias: trace.alias ? 'xiom/' + trace.alias : null,
+              selectedChannel: trace.selectedChannel ?? trace.channel ?? '',
+              selectedModel: trace.selectedModel ?? trace.model ?? '',
+              candidateCount: trace.candidateCount ?? (trace.alias ? 0 : 1),
+              candidateSnapshotAt: trace.candidateSnapshotAt ?? null,
+              skipped: trace.skipped ?? [],
+              skippedReasons: undefined,
+              attempts: trace.attempts ?? [{ model: trace.model ?? '', channel: trace.channel ?? '', status: res.statusCode, ok: res.statusCode < 400, ms: Date.now() - startedAt }],
+              fallbackReason: trace.fallbackReason ?? null,
+              errorCode: trace.errorCode ?? null,
+              estimatedCost: trace.estimatedCost ?? null,
+              actualCost: trace.actualCost ?? null,
+              currency: trace.currency ?? '',
+              priceSource: trace.priceSource ?? null,
+              costBasis: trace.costBasis ?? '',
+              costUnknown: trace.costUnknown === true,
+              overEstimate: trace.overEstimate === true,
+              latencyMs: Date.now() - startedAt,
+              ttftMs: trace.ttfbMs ?? null,
+              inputTokens: trace.inputTokens ?? null,
+              outputTokens: trace.outputTokens ?? null,
+              degraded: trace.degraded === true,
+              degradeReason: trace.degradeReason ?? null,
+              streamInterrupted: trace.streamInterrupted === true,
+              quotaUnknown: trace.quotaUnknown ?? null,
+              score: trace.score ?? null,
+              scoreBreakdown: trace.scoreBreakdown ?? null,
+              guardrail: { ...(trace.guardrail ? guardrailSummary(trace.guardrail) : {}),
+                blocked: trace.guardrailBlocked === true, blockReason: trace.guardrailBlockReason ?? null },
+            },
           })
         } catch { /* the ledger must never break a model call */ }
       }

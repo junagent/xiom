@@ -621,6 +621,8 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   let usageNote = ''
   let usageDays = 7
   let usageBy = 'model'
+  let usageFilter = ''
+  let usageDetail = null
   const usageOnKey = (e) => { if (e.key === 'Escape') usageClose() }
   const usageClose = () => { if (usageBox !== null) { usageBox.remove(); usageBox = null; document.removeEventListener('keydown', usageOnKey) } }
   const usageChip = (text, color) => snapEl('div', 'border-radius:999px;padding:1px 8px;border:1px solid ' + snapColors().line +
@@ -633,6 +635,38 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     b.type = 'button'
     b.addEventListener('click', onClick)
     return b
+  }
+  const usageTraceDetail = (row, c) => {
+    const box = snapEl('div', 'border:1px solid ' + c.line + ';border-radius:9px;padding:9px 11px;margin:4px 0 8px;background:' + c.chip +
+      ';font:11.5px/1.65 system-ui,sans-serif;color:' + c.fg)
+    const rt = row.routeTrace
+    if (!rt) { box.appendChild(snapEl('div', '', '无轨迹（旧版本记录）。新请求会记录选择理由、跳过原因与尝试过程。')); return box }
+    const add = (label, value) => {
+      if (value === null || value === undefined || value === '') return
+      const line = snapEl('div', 'display:flex;gap:8px')
+      line.appendChild(snapEl('div', 'flex:0 0 92px;color:' + c.dim, label))
+      line.appendChild(snapEl('div', 'flex:1;word-break:break-all', String(value)))
+      box.appendChild(line)
+    }
+    add('requestId', rt.requestId)
+    add('选择理由', (rt.alias || '显式模型') + ' → ' + (rt.selectedChannel || '—') + ' / ' + (rt.selectedModel || '—') +
+      (rt.score !== null && rt.score !== undefined ? '（评分 ' + rt.score + '）' : '') +
+      (rt.degraded ? ' · 已降级' + (rt.degradeReason ? '（' + rt.degradeReason + '）' : '') : ''))
+    if (rt.scoreBreakdown) add('评分构成', Object.entries(rt.scoreBreakdown).map(([k, v]) => k + ' ' + (v ?? '—')).join(' · '))
+    add('候选数', rt.candidateCount)
+    const skipped = Object.entries(rt.skippedReasons || {}).map(([k, v]) => k + '×' + v).join('，')
+    add('跳过原因', skipped || '无')
+    if ((rt.skipped || []).length) add('跳过明细', rt.skipped.map((x) => x.id + '（' + x.reason + '）').join('；') + (rt.skippedTruncated ? ' …已截断' : ''))
+    add('尝试过程', (rt.attempts || []).map((a, i) => (i + 1) + '. ' + a.model + ' → ' + a.status + (a.ok ? ' 成功' : ' ' + a.errorClass) + ' ' + a.ms + 'ms').join('；') || '无')
+    add('切换原因', rt.fallbackReason)
+    add('错误码', rt.errorCode)
+    add('成本', '预估 ' + (rt.estimatedCost ?? '未知') + ' / 实际 ' + (rt.actualCost ?? '未知') + ' ' + (rt.currency || '') +
+      (rt.priceSource ? '（' + rt.priceSource + '）' : '') + (rt.costUnknown ? ' · 成本未知' : '') + (rt.overEstimate ? ' · 超预估' : ''))
+    add('延迟/token', usageMs(rt.latencyMs) + ' / 首字 ' + usageMs(rt.ttftMs) + ' / 入 ' + (rt.inputTokens ?? '—') + ' 出 ' + (rt.outputTokens ?? '—'))
+    const g = rt.guardrail || {}
+    add('护栏', '付费fallback ' + (g.allowPaidFallback ? '允许' : '禁止') + ' · 单次上限 ' + (g.maxCostPerRequest ?? '—') +
+      ' · 单日上限 ' + (g.maxCostPerDay ?? '—') + ' ' + (g.currency || '') + (g.blocked ? ' · 已拦截（' + (g.blockReason || '') + '）' : ''))
+    return box
   }
   const usageShow = (note) => {
     if (note !== undefined) usageNote = note
@@ -667,6 +701,20 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
         .catch((e) => usageShow('导出失败：' + String(e && e.message || e)))
     })
     head.appendChild(csv)
+    head.appendChild(snapButton('导出轨迹', false, () => {
+      if (!window.confirm('轨迹导出含渠道与成本，不含 prompt 与密钥。继续导出？')) return
+      fetch('/xiom/usage/traces.csv?days=' + String(usageDays), { credentials: 'same-origin', headers: uiHeaders() })
+        .then((r) => r.text())
+        .then((body) => {
+          const url = URL.createObjectURL(new Blob([body], { type: 'text/csv;charset=utf-8' }))
+          const link = document.createElement('a')
+          link.href = url; link.download = 'xiom-traces-' + String(usageDays) + 'd.csv'
+          document.body.appendChild(link); link.click(); link.remove()
+          setTimeout(() => URL.revokeObjectURL(url), 4000)
+          usageShow('已导出路由轨迹 CSV（不含 prompt 与密钥）。')
+        })
+        .catch((e) => usageShow('轨迹导出失败：' + String(e && e.message || e)))
+    }))
     /* 报表按钮（Pro）：CSV 是「原始数据自己算」，报表是「已经算好的那份摘要」。
        免费版点它拿到 402 与购买区 —— 这是它的入口，不是藏起来的功能。 */
     head.appendChild(snapButton('导出报表', false, () => {
@@ -715,6 +763,20 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     chips.appendChild(usageChip('首字节 ' + usageMs(totals.avgTtfbMs)))
     chips.appendChild(usageChip('全程 ' + usageMs(totals.avgMs)))
     usageBox.appendChild(chips)
+    const lm = usageData.metrics || {}
+    const mchips = snapEl('div', 'display:flex;flex-wrap:wrap;gap:6px;margin-bottom:9px')
+    mchips.appendChild(usageChip('别名采用率 ' + usagePct(lm.aliasRate)))
+    mchips.appendChild(usageChip('fallback 成功率 ' + usagePct(lm.fallbackSuccessRate)))
+    mchips.appendChild(usageChip('无候选率 ' + usagePct(lm.noCandidateRate)))
+    mchips.appendChild(usageChip('预算拦截 ' + usageFmt(lm.budgetBlocked)))
+    mchips.appendChild(usageChip('降级率 ' + usagePct(lm.degradedRate)))
+    mchips.appendChild(snapButton('清除本地指标', false, () => {
+      fetch('/xiom/usage/clear-metrics', { method: 'POST', credentials: 'same-origin', headers: uiHeaders() })
+        .then(() => usageLoad()).catch(() => {})
+    }))
+    usageBox.appendChild(mchips)
+    usageBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:10.5px/1.5 system-ui,sans-serif;margin:-4px 0 8px',
+      '本地指标仅本机统计、不上报：' + String(lm.note || '')))
     // 口径切换：同一份账本，按模型 / 按密钥 / 按渠道 / 按接口看。
     const switcher = snapEl('div', 'display:flex;align-items:center;gap:5px;margin-bottom:6px')
     switcher.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', '归因'))
@@ -765,29 +827,47 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       usageBox.appendChild(dayBox)
     }
     const recent = usageData.recent || []
-    if (recent.length > 0) {
-      const lastBox = snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:7px;padding-top:7px')
-      lastBox.appendChild(snapEl('div', 'font:600 12.5px/1.5 system-ui,sans-serif;margin-bottom:3px', '最近调用'))
-      for (const row of recent.slice(0, 8)) {
-        const line = snapEl('div', 'display:flex;align-items:center;gap:6px;padding:1px 0')
+    const filterBar = snapEl('div', 'display:flex;flex-wrap:wrap;gap:5px;border-top:1px solid ' + c.line + ';margin-top:7px;padding-top:7px')
+    filterBar.appendChild(snapEl('div', 'font:600 12px/1.5 system-ui,sans-serif;margin-right:2px', '最近调用'))
+    for (const [key, label] of [['', '全部'], ['alias:auto', 'xiom/auto'], ['alias:coding', 'xiom/coding'], ['alias:subscription', 'xiom/subscription'], ['degraded', '已降级'], ['blocked', '已拦截']]) {
+      filterBar.appendChild(usageSegment(label, usageFilter === key, () => { usageFilter = key; usageDetail = null; usageLoad() }))
+    }
+    usageBox.appendChild(filterBar)
+    if (recent.length === 0) {
+      usageBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;padding:6px 0',
+        usageFilter ? '当前筛选下没有记录。换个筛选，或先发一次别名请求产生轨迹。' : '还没有调用记录。发一次请求（显式模型或 xiom/auto 等别名）后，这里会出现逐行轨迹。'))
+    } else {
+      for (const row of recent.slice(0, 12)) {
+        const line = snapEl('button', 'display:flex;align-items:center;gap:6px;padding:2px 0;width:100%;text-align:left;cursor:pointer;border:0;background:none;color:' + c.fg)
+        line.type = 'button'
         line.appendChild(snapEl('div', 'font:10.5px/1.7 ui-monospace,Consolas,monospace;color:' + c.dim, snapWhen(row.t)))
-        const name = snapEl('div', 'font:11px/1.6 ui-monospace,Consolas,monospace;max-width:170px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', String(row.model))
+        const name = snapEl('div', 'font:11px/1.6 ui-monospace,Consolas,monospace;max-width:190px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',
+          String(row.alias ? 'xiom/' + row.alias + ' → ' + (row.selectedModel || row.model) : row.model))
         name.title = String(row.model)
         line.appendChild(name)
         line.appendChild(usageChip(String(row.status), Number(row.status) < 400 ? c.accent : c.danger))
         line.appendChild(usageChip(usageMs(row.ms)))
-        if (row.stream === true) line.appendChild(usageChip('流式'))
+        if (row.degraded) line.appendChild(usageChip('降级', c.danger))
+        if (row.routeTrace?.guardrail?.blocked) line.appendChild(usageChip('拦截', c.danger))
         line.appendChild(snapEl('div', 'flex:1'))
-        if (row.keyLabel) line.appendChild(snapEl('div', 'font:10.5px/1.7 system-ui,sans-serif;color:' + c.dim, String(row.keyLabel)))
+        line.appendChild(snapEl('div', 'font:10.5px/1.7 system-ui,sans-serif;color:' + c.dim, '详情 ›'))
+        line.addEventListener('click', () => {
+          usageDetail = usageDetail === row ? null : row
+          if (usageDetail) fetch('/xiom/usage/trace-viewed', { method: 'POST', credentials: 'same-origin', headers: uiHeaders() }).catch(() => {})
+          usageShow()
+        })
+        usageBox.appendChild(line)
+        if (usageDetail === row) usageBox.appendChild(usageTraceDetail(row, c))
       }
-      usageBox.appendChild(lastBox)
     }
     const stats = usageData.stats || {}
     usageBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:6px;padding-top:7px;color:' + c.dim +
       ';font:10.5px/1.6 ui-monospace,Consolas,monospace;word-break:break-all',
       String(stats.dir || '') + '  ·  ' + String(stats.days || 0) + ' 天  ·  ' + usageBytes(stats.bytes)))
   }
-  const usageLoad = (note) => fetch('/xiom/usage?days=' + String(usageDays) + '&by=' + encodeURIComponent(usageBy), { credentials: 'same-origin', headers: uiHeaders() })
+  const usageLoad = (note) => fetch('/xiom/usage?days=' + String(usageDays) + '&by=' + encodeURIComponent(usageBy) +
+    (usageFilter.startsWith('alias:') ? '&alias=' + encodeURIComponent(usageFilter.slice(6)) : '') +
+    (usageFilter === 'degraded' ? '&degraded=1' : '') + (usageFilter === 'blocked' ? '&blocked=1' : ''), { credentials: 'same-origin', headers: uiHeaders() })
     .then((r) => r.json())
     .then((d) => {
       if (d.ok !== true) { usageData = null; return usageShow('读取失败：' + String(d.error === undefined ? '未知错误' : d.error)) }
