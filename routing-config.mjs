@@ -103,6 +103,11 @@ export function normalizeChannelMeta(raw) {
        and therefore stay out of automatic routing (spec §9). */
     riskTag,
     riskBasis,
+    /* 034: 最近核实日期与依据分开存; 无日期写 null, UI 明示未知不编造. */
+    riskCheckedAt: Number.isFinite(Number(src.riskCheckedAt)) && Number(src.riskCheckedAt) > 0 ? Number(src.riskCheckedAt) : null,
+    /* 037: 通过的验证级别组合 (model_list/minimal_request/tool_call/streaming). */
+    verifyMethod: Array.isArray(src.verifyMethod)
+      ? src.verifyMethod.filter((l) => ['model_list', 'minimal_request', 'tool_call', 'streaming'].includes(l)) : [],
     allowAutoOverride: riskTag === 'manual_only' ? false : bool(src.allowAutoOverride, false),
     lastVerifiedAt: Number.isFinite(Number(src.lastVerifiedAt)) && Number(src.lastVerifiedAt) > 0 ? Number(src.lastVerifiedAt) : null,
     /* 分开存储: 能力验证 / 健康统计 / 风险标签互不冒充 (004). */
@@ -141,6 +146,8 @@ export function defaultRoutingConfig() {
     prices: [],
     /* XIOM-P0-025 功能开关: 异常时关回显式模型/旧路由链, 不静默改道. */
     features: { intentAliases: true, responseHeaders: true },
+    /* 040: 自动验证默认关; 开启后每日至多一次, 可关闭. 手动验证不受此限. */
+    verify: { autoDaily: false, lastAutoVerifyAt: null, lastManualVerifyAt: null },
   }
 }
 
@@ -188,6 +195,13 @@ export function normalizeRoutingConfig(raw) {
   out.features = {
     intentAliases: bool(f.intentAliases, src.aliases?.enabled !== false),
     responseHeaders: bool(f.responseHeaders, true),
+  }
+  const vf = isObj(src.verify) ? src.verify : {}
+  const tsOrNull = (v) => (Number.isFinite(Number(v)) && Number(v) > 0 ? Number(v) : null)
+  out.verify = {
+    autoDaily: bool(vf.autoDaily, false),
+    lastAutoVerifyAt: tsOrNull(vf.lastAutoVerifyAt),
+    lastManualVerifyAt: tsOrNull(vf.lastManualVerifyAt),
   }
   return out
 }
@@ -249,7 +263,8 @@ export function routingDiagnosticsSummary(raw) {
   for (const name of INTENT_ALIASES) aliases['xiom/' + name] = cfg.aliases['xiom/' + name]?.enabled !== false
   const channels = Object.entries(cfg.channelMeta).map(([channel, meta]) => ({
     channel, riskTag: meta.riskTag, allowAutoOverride: meta.allowAutoOverride,
-    lastVerifiedAt: meta.lastVerifiedAt,
+    riskCheckedAt: meta.riskCheckedAt, hasRiskBasis: meta.riskBasis.trim() !== '',
+    lastVerifiedAt: meta.lastVerifiedAt, verifyMethod: [...meta.verifyMethod],
     capabilities: Object.fromEntries(Object.entries(meta.capabilities ?? {}).map(([k, v]) => [k, v?.status ?? 'unknown'])),
   }))
   return {
@@ -262,7 +277,10 @@ export function routingDiagnosticsSummary(raw) {
       perKeyCount: Object.keys(cfg.guardrails.perKey).length,
     },
     channels,
+    /* 043: 审计记录入诊断包 (只含时间/渠道/字段/原值/新值/操作者, 无密钥/prompt/riskBasis 原文). */
+    audit: cfg.audit.map((e) => ({ ...e })),
     auditEntries: cfg.audit.length,
+    verify: { ...cfg.verify },
     userPrices: cfg.prices.length,
   }
 }
@@ -323,6 +341,7 @@ export function createRoutingConfig({ file, dataDir, log = () => {} } = {}) {
         audit: Array.isArray(src.audit) ? src.audit : doc.audit,
         prices: Array.isArray(src.prices) ? src.prices : doc.prices,
         features: { ...doc.features, ...(isObj(src.features) ? src.features : {}) },
+        verify: { ...doc.verify, ...(isObj(src.verify) ? src.verify : {}) },
       })
       save()
       return doc
@@ -359,6 +378,30 @@ export function createRoutingConfig({ file, dataDir, log = () => {} } = {}) {
       return doc.channelMeta[id]
     },
     auditLog: () => [...doc.audit],
+    /**
+     * 037/038: 记录一次验证/真实成功证据. 只更新能力与 lastVerifiedAt,
+     * 不写风险审计 (审计只记标签与自动开关变更, 036).
+     */
+    noteVerified(channelId, { capabilities = null, verifyMethod = null, at = Date.now(), refresh = true } = {}) {
+      const id = String(channelId ?? '')
+      if (id === '') return null
+      const before = this.channelMetaOf(id)
+      const mergedCaps = { ...before.capabilities }
+      if (isObj(capabilities)) {
+        for (const [k, v] of Object.entries(capabilities)) {
+          if (isObj(v) && ['verified', 'failed', 'unknown'].includes(v.status)) {
+            mergedCaps[k] = { status: v.status, verifiedAt: v.status === 'unknown' ? (mergedCaps[k]?.verifiedAt ?? null) : at }
+          }
+        }
+      }
+      doc = normalizeRoutingConfig({
+        ...doc,
+        channelMeta: { ...doc.channelMeta, [id]: { ...before, capabilities: mergedCaps,
+          lastVerifiedAt: refresh ? at : before.lastVerifiedAt, verifyMethod: Array.isArray(verifyMethod) ? verifyMethod : before.verifyMethod } },
+      })
+      save()
+      return doc.channelMeta[id]
+    },
     effectiveGuardrails: (opts) => effectiveGuardrails(doc, opts),
   }
 }

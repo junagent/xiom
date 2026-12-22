@@ -19,6 +19,7 @@ import { createToolCallTracker, mergeFragment } from './tool-calls.mjs'
 import { createCandidateCache, isIntentAlias, planAliasCandidates, resolveIntentAlias, stickyKeyOf, coolingSummary } from './routing.mjs'
 import { effectiveGuardrails, guardrailSummary, normalizeChannelMeta, INTENT_ALIASES } from './routing-config.mjs'
 import { createPriceTable, estimateCost, actualCost } from './prices.mjs'
+import { VERIFY_LEVELS, capabilityKeyOfLevel, healthRoutingSummary } from './channel-health.mjs'
 
 const RESPONSES_PATHS = new Set(['/v1/responses', '/v1/responses/'])
 const PROXIED = new Set(['/v1/models', '/v1/chat/completions'])
@@ -323,9 +324,20 @@ export function createGateway(options) {
     const left = h.until - Date.now()
     return left > 0 ? left : 0
   }
+  const verifiedRefreshAt = new Map()
   const markModelOk = (model, ms) => {
     if (model === '') return
     markChannelOk(channelOf(model))
+    /* 038: 真实请求成功刷新渠道 lastVerifiedAt, 每渠道每小时至多写一次盘. */
+    try {
+      const ch = channelOf(model) || (model.includes('/') ? model.slice(0, model.indexOf('/')) : '')
+      const src = typeof options.routingConfig === 'function' ? options.routingConfig() : options.routingConfig
+      if (ch !== '' && src && typeof src.noteVerified === 'function'
+        && Date.now() - (verifiedRefreshAt.get(ch) ?? 0) > 3600000) {
+        verifiedRefreshAt.set(ch, Date.now())
+        src.noteVerified(ch, { at: Date.now() })
+      }
+    } catch { /* verification bookkeeping must never break a model call */ }
     const h = healthEntry(model)
     h.fails = 0
     h.until = 0
@@ -1918,6 +1930,9 @@ export function createGateway(options) {
           channelCoolingUntil: channelLeft(channel) > 0 ? Date.now() + channelLeft(channel) : 0,
           healthState: dead.has(channel) ? 'dead' : (h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok')),
           riskTag: cm.riskTag, allowAutoOverride: cm.allowAutoOverride,
+          /* 038/039: 真实成功 (catalog lastOkAt) 与分级验证共同刷新 lastVerifiedAt. */
+          lastVerifiedAt: Math.max(Number(cm.lastVerifiedAt || 0), Number(meta?.lastOkAt || 0)) || null,
+          verifyMethod: cm.verifyMethod ?? [],
           qualityTier: cm.qualityTier,
           supportsTools: meta?.supportsTools ?? null,
           ttfbMs: h?.ttfb ?? meta?.ttfbMs ?? null,
@@ -2554,20 +2569,35 @@ export function createGateway(options) {
    * This is what the 体检 button runs. It answers the question the pool cannot — is this model
    * usable *today* — and it is also the only way to tell "only reasoning" from "empty answer".
    */
-  function probeOne(model, timeoutMs) {
+  function probeOne(model, timeoutMs, level = 'minimal_request') {
     return new Promise((resolve) => {
       const started = Date.now()
       const probeRoute = routeFor(model)
-      const payload = JSON.stringify({ model: probeRoute.model, messages: [{ role: 'user', content: 'ping' }], max_tokens: 8, temperature: 0, stream: false })
+      const body = { model: probeRoute.model, messages: [{ role: 'user', content: 'ping' }], temperature: 0 }
+      if (level === 'tool_call') {
+        body.max_tokens = 64
+        body.stream = false
+        body.tools = [{ type: 'function', function: { name: 'xiom_ping', description: 'Reply by calling this tool.', parameters: { type: 'object', properties: {} } } }]
+        body.tool_choice = { type: 'function', function: { name: 'xiom_ping' } }
+      } else if (level === 'streaming') {
+        body.max_tokens = 8
+        body.stream = true
+      } else {
+        body.max_tokens = 8
+        body.stream = false
+      }
+      const payload = JSON.stringify(body)
       const url = new URL(probeRoute.base + '/v1/chat/completions')
-      const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload), accept: 'application/json' }
+      const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload),
+        accept: level === 'streaming' ? 'text/event-stream' : 'application/json' }
       if (probeRoute.key !== '') headers.authorization = 'Bearer ' + probeRoute.key
       let settled = false
       let ttfbMs = null
-      const finish = (ok, error, status = undefined) => {
+      const finish = (ok, error, status = undefined, extra = {}) => {
         if (settled) return
         settled = true
-        resolve({ model, ok, ms: Date.now() - started, ttfbMs, error: String(error ?? '').slice(0, 160), status: Number.isInteger(status) ? status : null })
+        resolve({ model, level, ok, ms: Date.now() - started, ttfbMs, error: String(error ?? '').slice(0, 160),
+          status: Number.isInteger(status) ? status : null, ...extra })
       }
       const call = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
         const chunks = []
@@ -2576,11 +2606,14 @@ export function createGateway(options) {
         up.on('aborted', () => finish(false, 'upstream aborted the answer'))
         up.on('end', () => {
           const raw = Buffer.concat(chunks).toString('utf8')
-          if ((up.statusCode ?? 500) >= 400) return finish(false, upstreamErrorText(raw) || 'HTTP ' + up.statusCode, up.statusCode ?? 500)
+          const usage = usageOf(raw)
+          const tokens = { inputTokens: usage?.input ?? 0, outputTokens: usage?.output ?? 0 }
+          if ((up.statusCode ?? 500) >= 400) return finish(false, upstreamErrorText(raw) || 'HTTP ' + up.statusCode, up.statusCode ?? 500, tokens)
           let spoken = ''
           let reasoning = ''
           let tools = 0
-          if (raw.trimStart().startsWith('data:')) {
+          const isSse = raw.includes('data:')
+          if (isSse) {
             for (const line of raw.split('\n')) {
               const row = line.trim()
               if (!row.startsWith('data:')) continue
@@ -2601,10 +2634,14 @@ export function createGateway(options) {
               spoken = typeof message.content === 'string' ? message.content : ''
               reasoning = typeof message.reasoning_content === 'string' ? message.reasoning_content : ''
               tools = Array.isArray(message.tool_calls) ? message.tool_calls.length : 0
-            } catch { return finish(false, 'could not read the answer') }
+            } catch { return finish(false, 'could not read the answer', undefined, tokens) }
           }
           const spoke = spoken.trim() !== '' || reasoning.trim() !== '' || tools > 0
-          finish(spoke, spoke ? '' : 'answered with an empty message')
+          /* 037 分级语义: tool_call 只认真实 tool_calls, streaming 只认 SSE 帧,
+             其余级别回答了空消息就是失败. 未验证与验证失败由此区分. */
+          if (level === 'tool_call') return finish(tools > 0, tools > 0 ? '' : 'answered without a tool call', undefined, tokens)
+          if (level === 'streaming') return finish(isSse && spoke, isSse ? (spoke ? '' : 'stream carried no content') : 'answered without streaming', undefined, tokens)
+          finish(spoke, spoke ? '' : 'answered with an empty message', undefined, tokens)
         })
       })
       const limit = Math.max(3000, Number(timeoutMs) || 12000)
@@ -2615,26 +2652,85 @@ export function createGateway(options) {
   }
 
   /**
-   * Probe a batch, a few at a time.
-   *
-   * Everything measured is written to the catalogue; only hard failures (logged out channel,
-   * no entitlement, no balance, dead service) park the model, so a slow-but-alive model is not
-   * taken out of service by a probe that used a two-token prompt.
+   * 037/040 分级验证: model_list / minimal_request / tool_call / streaming.
+   * 默认只跑 minimal_request (旧体检行为不变). 每个真实验证请求记账标
+   * purpose=verify (token 与预估成本可见, 价格未知记未知不编造), 能力结果
+   * 写 channelMeta.capabilities + lastVerifiedAt/verifyMethod; 只有
+   * minimal_request 的成败动模型健康/冷却, 工具或流式失败不停车.
    */
-  async function probe({ models = [], concurrency = 6, timeoutMs = 12000 } = {}) {
+  async function probe({ models = [], concurrency = 6, timeoutMs = 12000, levels = ['minimal_request'] } = {}) {
     const began = Date.now()
+    const wanted = [...new Set((Array.isArray(levels) ? levels : []).filter((l) => VERIFY_LEVELS.includes(l)))]
+    const runLevels = wanted.length > 0 ? wanted : ['minimal_request']
     let ids = Array.isArray(models) ? models.filter((m) => typeof m === 'string' && m.trim() !== '') : []
-    if (ids.length === 0) ids = await listModels()
+    const listed = runLevels.includes('model_list') || ids.length === 0 ? await listModels() : null
+    if (ids.length === 0) ids = listed ?? []
+    const listedSet = listed === null ? null : new Set(listed)
     const results = []
     let cursor = 0
+    const recordVerify = (outcome) => {
+      try {
+        if (!options.usage) return
+        const channel = channelOf(outcome.model)
+          || (outcome.model.includes('/') ? outcome.model.slice(0, outcome.model.indexOf('/')) : '')
+        const bare = outcome.model.includes(':') ? outcome.model.slice(outcome.model.indexOf(':') + 1)
+          : outcome.model.includes('/') ? outcome.model.slice(outcome.model.indexOf('/') + 1) : outcome.model
+        const table = createPriceTable({ userPrices: routingDoc()?.prices ?? [] })
+        const price = table.lookup(channel, bare) ?? table.lookup(channel, outcome.model)
+        const est = estimateCost({ price, inputTokens: outcome.inputTokens ?? 0,
+          maxOutputTokens: outcome.outputTokens ?? 0, costBasis: 'paid' })
+        options.usage.record({
+          t: Date.now(), path: '/xiom/verify/' + outcome.level, model: outcome.model, channel,
+          status: outcome.status ?? (outcome.ok ? 200 : 502), ms: outcome.ms, ttfbMs: outcome.ttfbMs,
+          inputTokens: outcome.inputTokens ?? 0, outputTokens: outcome.outputTokens ?? 0,
+          error: outcome.error ?? '', purpose: 'verify',
+          estimatedCost: est.costUnknown ? null : est.estimatedCost,
+          actualCost: null, currency: est.currency ?? '', priceSource: est.priceSource ?? '',
+        })
+      } catch { /* verify bookkeeping must never break verification */ }
+    }
     const workers = Array.from({ length: Math.max(1, Math.min(12, Number(concurrency) || 6)) }, async () => {
       while (cursor < ids.length) {
         const model = ids[cursor]
         cursor += 1
-        const outcome = await probeOne(model, timeoutMs)
-        if (outcome.ok) markModelOk(model, outcome.ttfbMs ?? outcome.ms)
-        else markModelFail(model, outcome.error, probeFailureParks(outcome.error, outcome.status), outcome.status ?? undefined)
-        options.catalog?.probeResult({ model, ok: outcome.ok, ms: outcome.ttfbMs ?? outcome.ms, error: outcome.error })
+        const levelResults = {}
+        for (const level of runLevels) {
+          if (level === 'model_list') {
+            const present = listedSet !== null && listedSet.has(model)
+            levelResults[level] = { level, ok: present, status: present ? 'verified' : 'failed',
+              error: present ? '' : 'model not in upstream model list', ms: 0, ttfbMs: null }
+            continue
+          }
+          const outcome = await probeOne(model, timeoutMs, level)
+          levelResults[level] = { ...outcome, status: outcome.ok ? 'verified' : 'failed' }
+          recordVerify(outcome)
+          if (level === 'minimal_request') {
+            if (outcome.ok) markModelOk(model, outcome.ttfbMs ?? outcome.ms)
+            else markModelFail(model, outcome.error, probeFailureParks(outcome.error, outcome.status), outcome.status ?? undefined)
+          }
+        }
+        const minimal = levelResults.minimal_request ?? Object.values(levelResults)[0]
+        const ok = runLevels.every((l) => levelResults[l]?.ok === true)
+        const outcome = { model, ok, ms: minimal?.ms ?? 0, ttfbMs: minimal?.ttfbMs ?? null,
+          error: ok ? '' : (Object.values(levelResults).find((r) => !r.ok)?.error ?? ''),
+          status: minimal?.status ?? null, levels: levelResults }
+        options.catalog?.probeResult({ model, ok: minimal?.ok === true, ms: minimal?.ttfbMs ?? minimal?.ms,
+          error: minimal?.error ?? '',
+          supportsTools: levelResults.tool_call ? levelResults.tool_call.ok === true : undefined })
+        /* 037: 能力证据落 channelMeta; 任一级别通过才刷新 lastVerifiedAt. */
+        try {
+          const channel = channelOf(model) || (model.includes('/') ? model.slice(0, model.indexOf('/')) : '')
+          const src = typeof options.routingConfig === 'function' ? options.routingConfig() : options.routingConfig
+          if (channel !== '' && src && typeof src.noteVerified === 'function') {
+            const capabilities = {}
+            for (const level of runLevels) {
+              capabilities[capabilityKeyOfLevel(level)] = { status: levelResults[level].ok ? 'verified' : 'failed' }
+            }
+            const passed = runLevels.filter((l) => levelResults[l].ok === true)
+            src.noteVerified(channel, { capabilities, verifyMethod: passed,
+              at: Date.now(), refresh: passed.length > 0 })
+          }
+        } catch { /* ditto */ }
         results.push(outcome)
       }
     })
@@ -2642,7 +2738,7 @@ export function createGateway(options) {
     results.sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0))
     options.catalog?.flush?.()
     return { startedAt: began, finishedAt: Date.now(), total: ids.length, ok: results.filter((r) => r.ok === true).length,
-      failed: results.filter((r) => r.ok !== true).length, results }
+      failed: results.filter((r) => r.ok !== true).length, levels: runLevels, results }
   }
 
   const handler = async (req, res) => {
@@ -2743,7 +2839,10 @@ export function createGateway(options) {
       contextWindows: typeof options.contextSource === 'function' ? (options.contextSource() === 'none' ? 'unknown' : 'context.json') : (typeof options.contextWindow === 'function' ? 'configured (context.json)' : 'unknown'),
       direct: options.directSummary?.() ?? null,
       routing: (() => { const sw = aliasSwitches(); return { intentAliasesEnabled: sw.global, responseHeaders: sw.responseHeaders,
-        aliases: Object.fromEntries(INTENT_ALIASES.map((n) => ['xiom/' + n, sw.global && sw.doc?.aliases?.['xiom/' + n]?.enabled !== false])) } })(),
+        aliases: Object.fromEntries(INTENT_ALIASES.map((n) => ['xiom/' + n, sw.global && sw.doc?.aliases?.['xiom/' + n]?.enabled !== false])),
+        /* 042: 聚合计数/护栏摘要/最近验证, 旧字段不变, 不带渠道明细与账号密钥标识. */
+        ...healthRoutingSummary({ doc: sw.doc, channels: [...new Set((options.catalog?.list?.() ?? [])
+          .map((e) => e.channel || channelOf(e.id)).filter((c) => c !== ''))] }) } })(),
       listen: { host: state.host, port: state.port }, lan: state.host === '0.0.0.0' ? (options.lanAddresses?.() ?? []) : [], limits: { keys: keyring().filter((k) => k?.enabled !== false).length + (state.key === '' ? 0 : 1), maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } })
     if (!state.enabled) { state.stats.failed += 1; return openaiError(res, 503, 'the XIOM gateway is switched off', 'service_unavailable') }
     const identity = identify(req)

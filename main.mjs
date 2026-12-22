@@ -13,7 +13,8 @@ import { createGateway } from './gateway.mjs'
 import { createSnapshots, defaultFiles } from './snapshot.mjs'
 import { createUsage } from './usage.mjs'
 import { createCatalog } from './catalog.mjs'
-import { createRoutingConfig, routingDiagnosticsSummary, INTENT_ALIASES } from './routing-config.mjs'
+import { createRoutingConfig, routingDiagnosticsSummary, INTENT_ALIASES, RISK_TAGS } from './routing-config.mjs'
+import { ALIAS_CARDS, auditToCsv, auditToMarkdown, autoEnableConfirmText, channelView, securityPosture, verifyDecision } from './channel-health.mjs'
 import { createCapabilities, packRpc } from './capabilities.mjs'
 import { createAccounts, refreshOutcome } from './accounts.mjs'
 import { createUpstreams } from './upstreams.mjs'
@@ -1212,6 +1213,8 @@ async function boot() {
       jsonEntry('ledger.json', { recent: usage === null ? [] : usage.recent(200) }),
       /* 025: 开关/护栏/标签摘要入诊断包, 不带密钥/prompt/perKey 标识. */
       jsonEntry('routing.json', routingConfig === null ? null : routingDiagnosticsSummary(routingConfig.get())),
+      /* 043: 监听边界与三类密钥保护方式分别写明, 不夸大宣称 (D8). */
+      jsonEntry('security.json', securityPosture({ host: gateway.state.host, port: gateway.state.port, sealAvailable: sealAvailable() })),
     ]
     /* A failed probe is itself diagnostic information, so record the error rather than abort. */
     const grab = async (url) => {
@@ -1264,6 +1267,176 @@ async function boot() {
     routingConfig.update({ features, aliases })
     return json(res, 200, { ok: true, routing: routingDiagnosticsSummary(routingConfig.get()) })
   }})
+  /* ---- M4 风险/验证/健康/别名设置 (034-043) -----------------------------------
+     渠道视图只带标签/健康/能力与「额度未知」, 不带密钥、账号标识与 prompt;
+     写操作都要 UI 令牌, 风险开启走确认 + 审计 (035/036). */
+  const routingBody = async (req) => {
+    const chunks = []; for await (const c of req) chunks.push(c)
+    return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
+  }
+  const channelModels = () => {
+    const byChannel = new Map()
+    const add = (channel, model) => {
+      if (!channel || !model) return
+      if (!byChannel.has(channel)) byChannel.set(channel, [])
+      if (!byChannel.get(channel).includes(model)) byChannel.get(channel).push(model)
+    }
+    for (const entry of catalog?.list() ?? []) add(entry.channel || String(entry.id).split(':')[0], entry.id)
+    for (const entry of upstreams?.models() ?? []) {
+      const id = String(entry?.id ?? '')
+      if (id.includes('/')) add(id.slice(0, id.indexOf('/')), id)
+    }
+    for (const channel of Object.keys(routingConfig?.get().channelMeta ?? {})) {
+      if (!byChannel.has(channel)) byChannel.set(channel, [])
+    }
+    return byChannel
+  }
+  const channelViews = () => {
+    const rows = usage === null ? [] : usage.rowsInWindow(7)
+    const byChannel = channelModels()
+    return [...byChannel.entries()].sort((a, b) => a[0].localeCompare(b[0])).map(([channel, models]) => channelView({
+      channel,
+      meta: routingConfig.channelMetaOf(channel),
+      models,
+      rows: rows.filter((r) => (r.channel || String(r.model).split(':')[0]) === channel),
+    }))
+  }
+  ws.register({ kind: 'exact', path: '/xiom/routing/channels', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (routingConfig === null) return json(res, 503, { error: 'routing config is not ready' })
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    return json(res, 200, { ok: true, channels: channelViews(),
+      verify: routingConfig.get().verify,
+      security: securityPosture({ host: gateway.state.host, port: gateway.state.port, sealAvailable: sealAvailable() }) })
+  }})
+  /* 035: terms_unverified/avoid_auto 开启自动路由须确认并写审计; manual_only 不提供开启. */
+  ws.register({ kind: 'exact', path: '/xiom/routing/channel', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (routingConfig === null) return json(res, 503, { error: 'routing config is not ready' })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    let patch = {}
+    try { patch = await routingBody(req) } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    const channel = String(patch.channel ?? '').trim()
+    if (channel === '') return json(res, 400, { error: 'channel is required' })
+    const before = routingConfig.channelMetaOf(channel)
+    const next = {}
+    if (patch.riskTag !== undefined) {
+      if (!RISK_TAGS.includes(patch.riskTag)) return json(res, 400, { error: 'unknown riskTag' })
+      next.riskTag = patch.riskTag
+      next.riskCheckedAt = Date.now()
+    }
+    if (typeof patch.riskBasis === 'string') { next.riskBasis = patch.riskBasis.slice(0, 500); next.riskCheckedAt = Date.now() }
+    if (typeof patch.allowAutoOverride === 'boolean') {
+      const tag = next.riskTag ?? before.riskTag
+      if (patch.allowAutoOverride === true && tag === 'manual_only') {
+        return json(res, 403, { error: 'manual_only 渠道不提供自动开启，只能显式指定' })
+      }
+      if (patch.allowAutoOverride === true && before.allowAutoOverride !== true
+        && (tag === 'terms_unverified' || tag === 'avoid_auto') && patch.confirmed !== true) {
+        return json(res, 400, { error: '开启高风险渠道自动路由需要风险确认', needsConfirm: true,
+          confirmText: autoEnableConfirmText(channel, tag) })
+      }
+      next.allowAutoOverride = patch.allowAutoOverride
+    }
+    routingConfig.setChannelMeta(channel, next, { actor: 'user' })
+    return json(res, 200, { ok: true, channels: channelViews(), audit: routingConfig.auditLog() })
+  }})
+  /* 036: 审计只读列表与导出. */
+  ws.register({ kind: 'exact', path: '/xiom/routing/audit', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (routingConfig === null) return json(res, 503, { error: 'routing config is not ready' })
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    return json(res, 200, { ok: true, audit: routingConfig.auditLog() })
+  }})
+  for (const [path, type, render] of [
+    ['/xiom/routing/audit.csv', 'text/csv;charset=utf-8', auditToCsv],
+    ['/xiom/routing/audit.md', 'text/markdown;charset=utf-8', auditToMarkdown],
+  ]) {
+    ws.register({ kind: 'exact', path, handler: async (req, res) => {
+      if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+      if (routingConfig === null) return json(res, 503, { error: 'routing config is not ready' })
+      if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+      res.writeHead(200, { 'content-type': type })
+      return res.end(render(routingConfig.auditLog()))
+    }})
+  }
+  /* 041: 别名卡片 + 三层护栏 (全局/每别名/每密钥) 设置, 改完立即生效. */
+  const routingSettingsView = () => {
+    const doc = routingConfig.get()
+    return {
+      cards: ALIAS_CARDS,
+      features: doc.features,
+      verify: doc.verify,
+      aliases: doc.aliases,
+      guardrails: doc.guardrails,
+      effective: Object.fromEntries(INTENT_ALIASES.map((n) => ['xiom/' + n, routingConfig.effectiveGuardrails({ alias: n })])),
+      channelCount: channelModels().size,
+    }
+  }
+  ws.register({ kind: 'exact', path: '/xiom/routing/settings', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (routingConfig === null) return json(res, 503, { error: 'routing config is not ready' })
+    if (req.method === 'GET') return json(res, 200, { ok: true, settings: routingSettingsView() })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    let patch = {}
+    try { patch = await routingBody(req) } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    const update = {}
+    if (patch.features !== null && typeof patch.features === 'object') update.features = patch.features
+    if (patch.verify !== null && typeof patch.verify === 'object') {
+      update.verify = { autoDaily: patch.verify.autoDaily === true }
+    }
+    if (patch.aliases !== null && typeof patch.aliases === 'object') {
+      update.aliases = {}
+      for (const name of INTENT_ALIASES) {
+        const v = patch.aliases['xiom/' + name] ?? patch.aliases[name]
+        if (v !== null && typeof v === 'object') update.aliases['xiom/' + name] = { ...routingConfig.aliasConfig(name), ...v }
+      }
+    }
+    if (patch.guardrails !== null && typeof patch.guardrails === 'object') update.guardrails = patch.guardrails
+    routingConfig.update(update)
+    return json(res, 200, { ok: true, settings: routingSettingsView() })
+  }})
+  /* 037/040: 手动验证按钮与每日至多一次的自动验证 (默认关, 可关闭). */
+  const runVerify = async ({ models, levels, trigger }) => {
+    const now = Date.now()
+    routingConfig.update({ verify: trigger === 'auto' ? { lastAutoVerifyAt: now } : { lastManualVerifyAt: now } })
+    return gateway.probe({ models, levels, concurrency: 3, timeoutMs: 20000 })
+  }
+  ws.register({ kind: 'exact', path: '/xiom/routing/verify', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (routingConfig === null) return json(res, 503, { error: 'routing config is not ready' })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    let patch = {}
+    try { patch = await routingBody(req) } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    const trigger = patch.trigger === 'auto' ? 'auto' : 'manual'
+    const decision = verifyDecision({ trigger, autoDaily: routingConfig.get().verify.autoDaily,
+      lastAutoVerifyAt: routingConfig.get().verify.lastAutoVerifyAt })
+    if (!decision.allowed) return json(res, 429, { error: '自动验证未到期或已关闭', ...decision })
+    let models = Array.isArray(patch.models) ? patch.models.filter((m) => typeof m === 'string' && m !== '').slice(0, 20) : []
+    if (models.length === 0 && typeof patch.channel === 'string' && patch.channel !== '') {
+      models = (channelModels().get(patch.channel) ?? []).slice(0, 1)
+    }
+    if (models.length === 0) return json(res, 400, { error: '没有可验证的模型（渠道还没有模型记录）' })
+    const levels = Array.isArray(patch.levels) && patch.levels.length > 0
+      ? patch.levels : ['model_list', 'minimal_request', 'tool_call', 'streaming']
+    try {
+      const result = await runVerify({ models, levels, trigger })
+      return json(res, 200, { ok: true, verify: result, channels: channelViews() })
+    } catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+  /* 040 自动验证: 每小时检查一次, 仅用户开启 autoDaily 且距上次满 24h 才跑,
+     只验每渠道一个代表模型, 消耗记 verify 账. 默认关. */
+  const autoVerifyTimer = setInterval(() => {
+    try {
+      if (routingConfig === null || (probeJob !== null && probeJob.running === true)) return
+      const v = routingConfig.get().verify
+      if (!verifyDecision({ trigger: 'auto', autoDaily: v.autoDaily, lastAutoVerifyAt: v.lastAutoVerifyAt }).allowed) return
+      const models = [...channelModels().values()].map((list) => list[0]).filter(Boolean).slice(0, 40)
+      if (models.length === 0) return
+      void runVerify({ models, levels: ['minimal_request'], trigger: 'auto' }).catch(() => {})
+    } catch { /* never take the app down for a background verify */ }
+  }, 3600000)
+  if (typeof autoVerifyTimer.unref === 'function') autoVerifyTimer.unref()
   ws.register({ kind: 'exact', path: '/xiom/diagnostics', handler: async (req, res) => {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })

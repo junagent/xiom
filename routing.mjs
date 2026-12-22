@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { AUTO_SAFE_TAGS, INTENT_ALIASES } from './routing-config.mjs'
+import { verificationFreshness } from './channel-health.mjs'
 
 /*
  * routing.mjs — pure intent-routing logic: alias recognition, candidate cache
@@ -73,6 +74,7 @@ const SKIP = {
   overBudget: 'over_budget',
   context: 'context_too_small',
   tools: 'tools_unverified',
+  verifyExpired: 'verification_expired',
 }
 
 /**
@@ -131,6 +133,10 @@ export function filterCandidates(candidates, opts = {}) {
     }
     /* Unknown tool support is not support: tools requests need verified true. */
     if (needsTools && c.supportsTools !== true) { skip(c, SKIP.tools); continue }
+    /* 039: 验证超 30 天不进 coding 工具候选 (仍可显式指定, 不走别名计划).
+       只对带 lastVerifiedAt 证据的候选生效; 无日期由 supportsTools 未验证门槛兜底. */
+    if (alias === 'coding' && needsTools && Number(c.lastVerifiedAt) > 0
+      && verificationFreshness(c.lastVerifiedAt, now).stale) { skip(c, SKIP.verifyExpired); continue }
 
     kept.push(c)
   }
@@ -223,7 +229,7 @@ export function qualityTierOf(candidate) {
   return 2
 }
 
-function factorScores(c, peers) {
+function factorScores(c, peers, now = Date.now()) {
   const tier = qualityTierOf(c)
   let quality = tier * 20
   if (c.supportsTools === true) quality = clamp100(quality + 8)
@@ -238,6 +244,10 @@ function factorScores(c, peers) {
   const samples = Number(c.okCount || 0) + Number(c.failCount || 0)
   if (samples >= 5 && Number.isFinite(Number(c.successRate))) health = clamp100(Number(c.successRate) * 100)
   else if (samples >= 5) health = clamp100((Number(c.okCount || 0) / samples) * 100)
+  /* 039: 验证超 7 天降权 (健康因子打八五折) 并在结果上标 verificationExpired. */
+  const freshness = Number(c.lastVerifiedAt) > 0 ? verificationFreshness(c.lastVerifiedAt, now) : null
+  const verificationExpired = freshness?.expired === true
+  if (verificationExpired) health = clamp100(health * 0.85)
 
   const ttfb = Number(c.ttfbMs)
   /* 无样本: 中位先验 50 并标 sampleInsufficient (016), 不伪造快慢. */
@@ -266,23 +276,24 @@ function factorScores(c, peers) {
     factors: { quality, health, latency, cost, quota, affinity },
     quotaUnknown: !quotaKnown,
     sampleInsufficient: !latencyKnown,
+    verificationExpired,
   }
 }
 
 /** 软评分排序: 同分依次健康→TTFT→链顺序→id (017 的可复现部分提前固化). */
-export function scoreCandidates(candidates, { alias = 'auto', weights = null } = {}) {
+export function scoreCandidates(candidates, { alias = 'auto', weights = null, now = Date.now() } = {}) {
   const list = (Array.isArray(candidates) ? candidates : []).filter((c) => c && typeof c === 'object' && c.id)
   const w = weights ?? ALIAS_WEIGHTS[alias] ?? ALIAS_WEIGHTS.auto
   const totalW = Object.values(w).reduce((a, b) => a + b, 0) || 100
   const scored = list.map((c) => {
-    const { tier, factors, quotaUnknown, sampleInsufficient } = factorScores(c, list)
+    const { tier, factors, quotaUnknown, sampleInsufficient, verificationExpired } = factorScores(c, list, now)
     const breakdown = {}
     let score = 0
     for (const [k, weight] of Object.entries(w)) {
       breakdown[k] = Math.round(factors[k] * 10) / 10
       score += (factors[k] * weight) / totalW
     }
-    return { ...c, qualityTier: tier, score: Math.round(score * 100) / 100, breakdown, quotaUnknown, sampleInsufficient }
+    return { ...c, qualityTier: tier, score: Math.round(score * 100) / 100, breakdown, quotaUnknown, sampleInsufficient, verificationExpired }
   })
   scored.sort((a, b) =>
     b.score - a.score
@@ -326,7 +337,7 @@ export function planAliasCandidates(candidates, opts = {}) {
     }
   }
   const maxTier = pool.length > 0 ? Math.max(...pool.map((c) => c.qualityTier)) : 0
-  let ranked = scoreCandidates(pool, { alias }).map((c) => ({ ...c, degraded: c.qualityTier < maxTier }))
+  let ranked = scoreCandidates(pool, { alias, now }).map((c) => ({ ...c, degraded: c.qualityTier < maxTier }))
   /* 017 粘性: 上次成功候选仍在硬过滤/降级门槛内才提前, 不绕过滤护栏; 已失效则自然解除. */
   if (stickyCandidateId) {
     const at = ranked.findIndex((c) => c.id === stickyCandidateId)

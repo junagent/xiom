@@ -170,6 +170,8 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       costBasis: text(entry?.costBasis, 20),
       priceSource: text(entry?.priceSource, 20),
       degraded: entry?.degraded === true,
+      /* 040: 验证请求记账标 verify 用途, 与真实请求分开统计, 成本可见不偷耗. */
+      purpose: entry?.purpose === 'verify' ? 'verify' : '',
       routeTrace: shapeRouteTrace(entry?.routeTrace),
     }
   }
@@ -556,6 +558,8 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
     get keepDays() { return keep },
     setKeepDays,
     record,
+    /* 038: 近 N 天原始行 (已塑形脱敏), 供渠道健康聚合; verify 行带 purpose 标记. */
+    rowsInWindow: (days = 7, now = Date.now()) => rowsIn(days, now),
     perDay,
     breakdown,
     totals,

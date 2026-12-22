@@ -1630,11 +1630,291 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   setTimeout(xiomFirstRun, 2000)
   /* 顶栏面板互斥：开了这个就把别的关掉。授权面板（license-panel.js）也要参与，
      否则两个浮层会叠在同一角上，谁也点不到。 */
+  // ---- M4 意图别名/护栏/渠道风险与健康面板 (034-041) -------------------------
+  // 六别名卡片复制模型名、三层护栏、渠道风险标签(文字不只靠颜色)/健康/额度未知、
+  // 手动开启确认+审计、验证按钮。额度与重置时间无数据来源, 一律明示未知不估算。
+  let aliasBox = null
+  let aliasData = null
+  let aliasNote = ''
+  const aliasOnKey = (e) => { if (e.key === 'Escape') aliasClose() }
+  const aliasClose = () => { if (aliasBox !== null) { aliasBox.remove(); aliasBox = null; document.removeEventListener('keydown', aliasOnKey) } }
+  const aliasCall = (path, body) => fetch(path, body === undefined
+    ? { method: 'GET', credentials: 'same-origin', headers: uiHeaders() }
+    : { method: 'POST', credentials: 'same-origin', headers: Object.assign({ 'content-type': 'application/json' }, uiHeaders()), body: JSON.stringify(body) })
+  const aliasSection = (c, title) => {
+    const box = snapEl('div', 'border-top:1px solid ' + c.line + ';padding:10px 0 4px')
+    box.appendChild(snapEl('div', 'font:600 12.5px/1.5 system-ui,sans-serif', title))
+    return box
+  }
+  const aliasCheck = (c, label, checked, onChange) => {
+    const wrap = snapEl('label', 'display:inline-flex;align-items:center;gap:5px;cursor:pointer;font:11.5px/1.6 system-ui,sans-serif;color:' + c.fg)
+    const input = snapEl('input', '')
+    input.type = 'checkbox'
+    input.checked = checked === true
+    input.setAttribute('aria-label', label)
+    input.addEventListener('change', () => onChange(input.checked))
+    wrap.appendChild(input)
+    wrap.appendChild(snapEl('span', '', label))
+    return wrap
+  }
+  const aliasNum = (c, label, value) => {
+    const wrap = snapEl('label', 'display:inline-flex;align-items:center;gap:5px;font:11.5px/1.6 system-ui,sans-serif;color:' + c.dim)
+    wrap.appendChild(snapEl('span', '', label))
+    const input = snapEl('input', 'width:76px;height:23px;padding:0 7px;border-radius:6px;border:1px solid ' + c.line +
+      ';background:' + c.btn + ';color:' + c.fg + ';font:11.5px/1.4 system-ui,sans-serif;box-sizing:border-box')
+    input.type = 'number'
+    input.min = '0'
+    input.step = 'any'
+    input.value = value === null || value === undefined ? '' : String(value)
+    input.placeholder = '未设'
+    input.setAttribute('aria-label', label)
+    wrap.appendChild(input)
+    return { wrap, read: () => (input.value.trim() === '' ? null : Number(input.value)) }
+  }
+  const aliasPost = (path, body, done) => aliasCall(path, body).then((r) => r.json())
+    .then((d) => {
+      if (d.ok !== true) return aliasShow('操作失败：' + String(d.error === undefined ? '未知错误' : d.error))
+      aliasLoad(done)
+    })
+    .catch((e) => aliasShow('操作失败：' + String(e && e.message || e)))
+  const aliasShow = (note) => {
+    if (note !== undefined) aliasNote = note
+    if (aliasBox === null) return
+    const c = snapColors()
+    aliasBox.innerHTML = ''
+    aliasBox.style.cssText = 'position:fixed;top:calc(var(--xiom-caption) + 10px);right:14px;z-index:2147482000;' +
+      'width:540px;max-width:calc(100vw - 28px);max-height:calc(100vh - var(--xiom-caption) - 64px);overflow:auto;' +
+      'border:1px solid ' + c.line + ';border-radius:12px;padding:13px 14px 11px;background:' + c.bg + ';color:' + c.fg + ';' +
+      'font:12.5px/1.5 system-ui,sans-serif;box-shadow:0 22px 54px rgba(0,0,0,.5);-webkit-app-region:no-drag'
+    const head = snapEl('div', 'display:flex;align-items:center;gap:8px')
+    head.appendChild(snapEl('div', 'font:600 13px/1.4 system-ui,sans-serif', '意图别名与护栏'))
+    head.appendChild(snapEl('div', 'flex:1'))
+    const x = snapEl('button', 'cursor:pointer;border:0;background:none;font-size:16px;line-height:1;padding:0 2px;color:' + c.dim, '×')
+    x.type = 'button'
+    x.setAttribute('aria-label', '关闭别名面板')
+    x.addEventListener('click', aliasClose)
+    head.appendChild(x)
+    aliasBox.appendChild(head)
+    aliasBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:3px 0 9px',
+      '把模型名填成 xiom/coding 这样的虚拟模型，XIOM 按意图选渠道；实际选中模型以响应头与账本为准。' +
+      '绝不偷偷花钱：关闭付费 fallback 后，订阅额度用完会直接报错，不会改走付费 API。'))
+    if (aliasNote !== '') aliasBox.appendChild(keyNoteBox(aliasNote))
+    if (aliasData === null) return
+    const st = aliasData.settings
+    const channels = aliasData.channels || []
+    // 六别名卡片 (041)
+    const cards = aliasSection(c, '六个别名（复制模型名到客户端）')
+    for (const card of st.cards || []) {
+      const cfg = (st.aliases || {})[card.id] || {}
+      const row = snapEl('div', 'display:flex;align-items:center;gap:7px;padding:5px 0;border-top:1px solid ' + c.line)
+      const left = snapEl('div', 'flex:1;min-width:0')
+      left.appendChild(snapEl('div', 'font:600 12px/1.5 ui-monospace,Consolas,monospace', card.id + ' · ' + card.label))
+      left.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.55 system-ui,sans-serif', card.desc))
+      row.appendChild(left)
+      row.appendChild(aliasCheck(c, '启用', cfg.enabled !== false, (v) => {
+        const aliases = {}
+        aliases[card.id] = { enabled: v }
+        aliasPost('/xiom/routing/settings', { aliases }, card.id + (v ? ' 已启用。' : ' 已停用。'))
+      }))
+      row.appendChild(snapButton('复制', false, () => {
+        try { void navigator.clipboard.writeText(card.id) } catch (e) {}
+        aliasShow('已复制 ' + card.id)
+      }))
+      cards.appendChild(row)
+    }
+    aliasBox.appendChild(cards)
+    // 空状态 (041): 不展示假数据, 给连接入口与示例配置
+    if (channels.length === 0) {
+      const empty = aliasSection(c, '还没有连接任何渠道')
+      empty.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.65 system-ui,sans-serif',
+        '先在主界面登录一个渠道账号，或点顶栏「上游」登记一个 OpenAI 兼容端点。连接后这里会显示真实的渠道风险与健康，不展示示例数据。'))
+      empty.appendChild(snapEl('div', 'font:11px/1.6 ui-monospace,Consolas,monospace;background:' + c.chip +
+        ';border:1px solid ' + c.line + ';border-radius:8px;padding:7px 9px;margin-top:6px;white-space:pre-wrap',
+        '示例配置：base_url = http://127.0.0.1:8326/v1\nmodel = xiom/coding'))
+      aliasBox.appendChild(empty)
+    }
+    // 护栏三层 (041): 全局 / 每别名 / 每密钥
+    const g = (st.guardrails || {}).global || {}
+    const guard = aliasSection(c, '预算护栏（全局）')
+    const grow = snapEl('div', 'display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:5px')
+    let paidFallback = g.allowPaidFallback === true
+    let countSub = g.countSubscriptionAsCost === true
+    grow.appendChild(aliasCheck(c, '允许付费 fallback', paidFallback, (v) => { paidFallback = v }))
+    grow.appendChild(aliasCheck(c, '订阅按等价成本计入上限', countSub, (v) => { countSub = v }))
+    const perReq = aliasNum(c, '单次上限', g.maxCostPerRequest)
+    const perDay = aliasNum(c, '单日上限', g.maxCostPerDay)
+    grow.appendChild(perReq.wrap)
+    grow.appendChild(perDay.wrap)
+    const policyWrap = snapEl('label', 'display:inline-flex;align-items:center;gap:5px;font:11.5px/1.6 system-ui,sans-serif;color:' + c.dim)
+    policyWrap.appendChild(snapEl('span', '', '价格未知'))
+    const policy = snapEl('select', 'height:23px;border-radius:6px;border:1px solid ' + c.line + ';background:' + c.btn + ';color:' + c.fg + ';font:11.5px/1.4 system-ui,sans-serif')
+    policy.setAttribute('aria-label', '价格未知策略')
+    for (const [v, label] of [['fail_closed', '拦截（fail-closed）'], ['allow', '放行'], ['ask', '询问']]) {
+      const opt = snapEl('option', '', label)
+      opt.value = v
+      if ((g.unknownPricePolicy || 'fail_closed') === v) opt.selected = true
+      policy.appendChild(opt)
+    }
+    policyWrap.appendChild(policy)
+    grow.appendChild(policyWrap)
+    grow.appendChild(snapButton('保存全局护栏', true, () => aliasPost('/xiom/routing/settings', {
+      guardrails: { global: { allowPaidFallback: paidFallback, countSubscriptionAsCost: countSub,
+        maxCostPerRequest: perReq.read(), maxCostPerDay: perDay.read(), unknownPricePolicy: policy.value } },
+    }, '全局护栏已保存，立即生效。')))
+    guard.appendChild(grow)
+    guard.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-top:4px',
+      '币种 ' + String(g.currency || 'CNY') + '；上限留空 = 未设。xiom/subscription 与 xiom/free 永远不落付费渠道，不受此开关影响。'))
+    const layerRow = (title, keyLabel, readExisting, build) => {
+      const row = snapEl('div', 'display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-top:7px')
+      row.appendChild(snapEl('div', 'font:600 11.5px/1.5 system-ui,sans-serif', title))
+      const keyInput = snapEl('input', 'width:130px;height:23px;padding:0 7px;border-radius:6px;border:1px solid ' + c.line +
+        ';background:' + c.btn + ';color:' + c.fg + ';font:11.5px/1.4 system-ui,sans-serif;box-sizing:border-box')
+      keyInput.type = 'text'
+      keyInput.placeholder = keyLabel
+      keyInput.setAttribute('aria-label', title + '标识')
+      row.appendChild(keyInput)
+      const r1 = aliasNum(c, '单次上限', null)
+      const r2 = aliasNum(c, '单日上限', null)
+      row.appendChild(r1.wrap)
+      row.appendChild(r2.wrap)
+      row.appendChild(snapButton('保存', false, () => {
+        const key = keyInput.value.trim()
+        if (key === '') return aliasShow('先填' + keyLabel + '。')
+        aliasPost('/xiom/routing/settings', build(key, r1.read(), r2.read()), title + '护栏已保存，立即生效。')
+      }))
+      const existing = readExisting()
+      if (existing !== '') row.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', existing))
+      return row
+    }
+    guard.appendChild(layerRow('每别名', '如 xiom/coding',
+      () => Object.keys((st.guardrails || {}).perAlias || {}).join('、'),
+      (key, a, b) => { const perAlias = {}; perAlias[key.startsWith('xiom/') ? key : 'xiom/' + key] = { maxCostPerRequest: a, maxCostPerDay: b }; return { guardrails: { perAlias } } }))
+    guard.appendChild(layerRow('每密钥', '密钥标识',
+      () => '已设 ' + String(Object.keys((st.guardrails || {}).perKey || {}).length) + ' 条',
+      (key, a, b) => { const perKey = {}; perKey[key] = { maxCostPerRequest: a, maxCostPerDay: b }; return { guardrails: { perKey } } }))
+    guard.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-top:4px',
+      '三层取最严：任一层禁止付费 fallback 即禁止，金额上限取最小值。'))
+    const vrow = snapEl('div', 'display:flex;align-items:center;gap:10px;margin-top:7px')
+    vrow.appendChild(aliasCheck(c, '每日自动验证一次（默认关，消耗记 verify 账）', st.verify?.autoDaily === true, (v) => {
+      aliasPost('/xiom/routing/settings', { verify: { autoDaily: v } }, v ? '已开启每日自动验证。' : '已关闭自动验证，只手动验证。')
+    }))
+    guard.appendChild(vrow)
+    aliasBox.appendChild(guard)
+    // 渠道风险与健康 (034/037/038/040)
+    if (channels.length > 0) {
+      const sec = aliasSection(c, '渠道风险与健康（' + String(channels.length) + '）')
+      for (const ch of channels) {
+        const box = snapEl('div', 'border-top:1px solid ' + c.line + ';padding:8px 0 4px')
+        const row = snapEl('div', 'display:flex;align-items:center;gap:7px;flex-wrap:wrap')
+        row.appendChild(snapEl('div', 'font:600 12.5px/1.5 system-ui,sans-serif', ch.channel))
+        row.appendChild(usageChip('风险：' + ch.risk.label, ch.risk.autoEligible ? c.accent : c.danger))
+        row.appendChild(usageChip('健康：' + ch.health.healthLabel, c.dim))
+        row.appendChild(snapEl('div', 'flex:1'))
+        row.appendChild(snapButton('验证', false, () => {
+          aliasShow('正在验证 ' + ch.channel + '（四级：模型列表/最小请求/工具调用/流式，消耗记 verify 账）…')
+          aliasPost('/xiom/routing/verify', { channel: ch.channel }, ch.channel + ' 验证完成。')
+        }))
+        if (ch.risk.canEnableAuto && !ch.risk.allowAutoOverride) {
+          row.appendChild(snapButton('开启自动路由', false, () => {
+            aliasCall('/xiom/routing/channel', { channel: ch.channel, allowAutoOverride: true }).then((r) => r.json())
+              .then((d) => {
+                if (d.needsConfirm === true) {
+                  if (window.confirm(String(d.confirmText || '确认开启？')) !== true) return aliasShow('已取消开启，' + ch.channel + ' 仍默认不进自动路由。')
+                  return aliasPost('/xiom/routing/channel', { channel: ch.channel, allowAutoOverride: true, confirmed: true },
+                    ch.channel + ' 已开启自动路由，审计已记录。')
+                }
+                if (d.ok !== true) return aliasShow('操作失败：' + String(d.error || '未知错误'))
+                aliasLoad('')
+              })
+              .catch((e) => aliasShow('操作失败：' + String(e && e.message || e)))
+          }))
+        } else if (ch.risk.allowAutoOverride) {
+          row.appendChild(snapButton('关闭自动路由', false, () => aliasPost('/xiom/routing/channel',
+            { channel: ch.channel, allowAutoOverride: false }, ch.channel + ' 已关闭自动路由，审计已记录。')))
+        }
+        box.appendChild(row)
+        const caps = Object.values(ch.capabilities || {}).map((v) => v.label + '：' + v.statusLabel).join(' · ')
+        box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.65 system-ui,sans-serif',
+          ch.risk.note + '；' + ch.risk.defaultNote + '；' + ch.risk.riskCheckedLabel + '。'))
+        box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.65 system-ui,sans-serif',
+          '成功率 ' + ch.health.successRateLabel + ' · TTFT 中位 ' + ch.health.ttftLabel +
+          ' · 最近验证 ' + ch.health.lastVerifiedLabel + '（' + ch.health.freshness.label + '）' +
+          (ch.health.verifyMethod.length ? ' · 验证方式 ' + ch.health.verifyMethod.join('/') : '') + '。'))
+        box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.65 system-ui,sans-serif',
+          '能力 ' + caps + '。额度余量：未知，重置时间：未知（厂商未提供，不估算）。模型 ' + String(ch.modelCount) + ' 个。'))
+        sec.appendChild(box)
+      }
+      aliasBox.appendChild(sec)
+    }
+    // 审计 (036)
+    const audit = aliasData.audit || []
+    const asec = aliasSection(c, '审计记录（标签与自动开关变更，只读）')
+    const arow = snapEl('div', 'display:flex;gap:8px;margin:4px 0')
+    const download = (path, name) => () => {
+      fetch(path, { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.text()).then((body) => {
+        const url = URL.createObjectURL(new Blob([body], { type: 'text/plain;charset=utf-8' }))
+        const link = document.createElement('a')
+        link.href = url
+        link.download = name
+        document.body.appendChild(link)
+        link.click()
+        link.remove()
+        setTimeout(() => URL.revokeObjectURL(url), 4000)
+      }).catch((e) => aliasShow('导出失败：' + String(e && e.message || e)))
+    }
+    arow.appendChild(snapButton('导出 CSV', false, download('/xiom/routing/audit.csv', 'xiom-audit.csv')))
+    arow.appendChild(snapButton('导出 Markdown', false, download('/xiom/routing/audit.md', 'xiom-audit.md')))
+    asec.appendChild(arow)
+    if (audit.length === 0) asec.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif', '还没有审计记录。'))
+    for (const e of audit.slice(-20).reverse()) {
+      asec.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.65 ui-monospace,Consolas,monospace;word-break:break-all',
+        snapWhen(e.at) + ' · ' + e.channel + ' · ' + e.field + '：' + String(e.from) + ' → ' + String(e.to) + '（' + e.actor + '）'))
+    }
+    aliasBox.appendChild(asec)
+    // 安全边界 (043)
+    const secLines = aliasData.security?.lines || []
+    if (secLines.length > 0) {
+      const ssec = aliasSection(c, '安全边界')
+      for (const line of secLines) {
+        ssec.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.65 system-ui,sans-serif', '· ' + line))
+      }
+      aliasBox.appendChild(ssec)
+    }
+  }
+  const aliasLoad = (note) => Promise.all([
+    aliasCall('/xiom/routing/settings').then((r) => r.json()),
+    aliasCall('/xiom/routing/channels').then((r) => r.json()),
+    aliasCall('/xiom/routing/audit').then((r) => r.json()),
+  ]).then(([s, ch, a]) => {
+    if (s.ok !== true) { aliasData = null; return aliasShow('读取失败：' + String(s.error || '未知错误')) }
+    aliasData = { settings: s.settings, channels: ch.channels || [], security: ch.security || null, audit: a.audit || [] }
+    aliasShow(note === undefined ? '' : note)
+  }).catch((e) => aliasShow('读取失败：' + String(e && e.message || e)))
+  const aliasOpen = () => {
+    if (aliasBox !== null) return aliasClose()
+    if (window.__xiomClosePanels !== undefined) { try { window.__xiomClosePanels() } catch {} }
+    aliasBox = snapEl('div', '')
+    aliasBox.id = 'xiom-alias-panel'
+    aliasBox.setAttribute('role', 'dialog')
+    aliasBox.setAttribute('aria-label', '意图别名与护栏')
+    aliasNote = '正在读取…'
+    aliasData = null
+    aliasShow()
+    document.body.appendChild(aliasBox)
+    document.addEventListener('keydown', aliasOnKey)
+    const closeBtn = aliasBox.querySelector('button')
+    if (closeBtn !== null) closeBtn.focus()
+    aliasLoad()
+  }
+  const aliasTrigger = document.getElementById('xiom-alias')
+  if (aliasTrigger !== null) aliasTrigger.addEventListener('click', (e) => { e.preventDefault(); aliasOpen() })
+  new MutationObserver(() => { if (aliasBox !== null) aliasShow() }).observe(document.documentElement, { attributes: true, attributeFilter: ['data-xiom-theme'] })
   window.__xiomClosePanels = () => {
     try { snapClose() } catch {}
     try { keyClose() } catch {}
     try { upClose() } catch {}
     try { checkClose() } catch {}
+    try { aliasClose() } catch {}
     try { if (window.__xiomLicensePanel !== undefined) window.__xiomLicensePanel.close() } catch {}
   }
   window.__xdpool = { plugin, slots, settingsScope }

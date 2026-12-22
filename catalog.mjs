@@ -138,13 +138,15 @@ export function createCatalog({ file, log = () => {} } = {}) {
     },
 
     /** A probe is a deliberate measurement of one model; keep it separate from live traffic. */
-    probeResult({ model, ok, ms, error } = {}) {
+    probeResult({ model, ok, ms, error, supportsTools } = {}) {
       const entry = entryOf(model)
       if (entry === null) return null
       entry.lastProbeAt = Date.now()
       entry.lastProbeOk = ok === true
       entry.lastProbeMs = Number.isFinite(Number(ms)) ? Math.round(Number(ms)) : null
       entry.lastProbeNote = text(error)
+      /* 037: tool_call 分级验证结果落 supportsTools (true/false 都是证据, 与未验证 null 区分). */
+      if (typeof supportsTools === 'boolean') entry.supportsTools = supportsTools
       /* The live counters belong to traffic. gateway.probe() already calls markModelOk/Fail,
          which feeds note(); incrementing okCount/failCount here too counted every probe twice
          and smoothed ttfb with the same sample twice. Probe evidence stays in lastProbe*. */
