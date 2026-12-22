@@ -151,8 +151,9 @@ test('网关：整渠道凭据过期时 /v1/models 把它标成 dead 并从 heal
   const base = 'http://127.0.0.1:' + gateway.state.port
   try {
     const models = await fetch(base + '/v1/models', { headers: { authorization: 'Bearer accounts-master-key' } }).then((r) => r.json())
-    assert.equal(models.data[0].xiom.state, 'dead')
-    assert.equal(models.data[0].xiom.credential, 'expired')
+    const stubRow = models.data.find((row) => row.id.indexOf('stub:') === 0)
+    assert.equal(stubRow.xiom.state, 'dead')
+    assert.equal(stubRow.xiom.credential, 'expired')
     assert.equal(models.xiom.deadProviders.includes('stub'), true)
     const healthy = await fetch(base + '/v1/models?healthy=1', { headers: { authorization: 'Bearer accounts-master-key' } }).then((r) => r.json())
     assert.equal(healthy.data.some((row) => row.id.indexOf('stub:') === 0), false, '凭据过期的渠道不能出现在 healthy 列表里')
@@ -162,8 +163,9 @@ test('网关：整渠道凭据过期时 /v1/models 把它标成 dead 并从 heal
     /* 重新授权之后要能立刻看到恢复：面板的「重新读取」拿的就是强制刷新。 */
     accounts.snapshot(Date.now(), true)
     const after = await fetch(base + '/v1/models', { headers: { authorization: 'Bearer accounts-master-key' } }).then((r) => r.json())
-    assert.equal(after.data[0].xiom.credential, 'ok')
-    assert.notEqual(after.data[0].xiom.state, 'dead', '续上凭据后不该再被当成死渠道')
+    const afterRow = after.data.find((row) => row.id.indexOf('stub:') === 0)
+    assert.equal(afterRow.xiom.credential, 'ok')
+    assert.notEqual(afterRow.xiom.state, 'dead', '续上凭据后不该再被当成死渠道')
   } finally {
     await gateway.stop()
     await stub.close()

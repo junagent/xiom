@@ -7,11 +7,15 @@ const frame = (payload) => 'data: ' + JSON.stringify(payload) + '\n\n'
 
 export const MODELS = ['fine:chat', 'dead:one', 'dead:two', 'bad:only', 'hang:one', 'sdead:one']
 
-export async function startChannelStub() {
-  const state = { hits: 0, hanging: new Set() }
+/* M2 扩展 (044 提前): script 按模型给可编程行为序列, 每调用消费一步,
+   最后一步重复。step: {status, content, chunks:[..], disconnectAfterFirst,
+   delayMs, usage}。state.calls[model] 计数供负向断言 (付费 stub 调用=0)。 */
+export async function startChannelStub({ models = MODELS, script = {} } = {}) {
+  const state = { hits: 0, hanging: new Set(), calls: {}, bodies: [] }
+  const cursors = {}
   const server = createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
-      const body = JSON.stringify({ object: 'list', data: MODELS.map((id) => ({ id, object: 'model', owned_by: 'stub' })) })
+      const body = JSON.stringify({ object: 'list', data: models.map((id) => ({ id, object: 'model', owned_by: 'stub' })) })
       res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(body) })
       return res.end(body)
     }
@@ -22,6 +26,49 @@ export async function startChannelStub() {
       let body = {}
       try { body = JSON.parse(raw === '' ? '{}' : raw) } catch { body = {} }
       const model = String(body.model ?? '')
+      state.calls[model] = (state.calls[model] ?? 0) + 1
+      state.bodies.push(body)
+      const steps = script[model]
+      if (steps !== undefined) {
+        const list = Array.isArray(steps) ? steps : [steps]
+        const at = Math.min(cursors[model] ?? 0, list.length - 1)
+        cursors[model] = (cursors[model] ?? 0) + 1
+        const step = list[at] ?? {}
+        const run = () => {
+          if (Number(step.status) >= 400) {
+            const payload = JSON.stringify({ error: { message: step.message ?? ('scripted ' + step.status + ' on ' + model), type: 'upstream_error', code: 'upstream_error' } })
+            res.writeHead(Number(step.status), { 'content-type': 'application/json' })
+            return res.end(payload)
+          }
+          if (body.stream === true) {
+            res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
+            const pieces = Array.isArray(step.chunks) && step.chunks.length > 0 ? step.chunks : [step.content ?? '好的']
+            let i = 0
+            const writeNext = () => {
+              if (res.writableEnded || res.destroyed) return
+              if (i < pieces.length) {
+                res.write(frame({ id: 'chatcmpl-stub', object: 'chat.completion.chunk', model, choices: [{ index: 0, delta: { content: pieces[i] }, finish_reason: null }] }))
+                i += 1
+                if (step.disconnectAfterFirst === true && i === 1) { setTimeout(() => res.socket?.destroy(), 40); return }
+                setTimeout(writeNext, Number(step.chunkDelayMs ?? 5))
+                return
+              }
+              res.write(frame({ id: 'chatcmpl-stub', object: 'chat.completion.chunk', model, choices: [{ index: 0, delta: {}, finish_reason: 'stop' }], usage: step.usage ?? { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } }))
+              res.write('data: [DONE]\n\n')
+              res.end()
+            }
+            return writeNext()
+          }
+          const payload = JSON.stringify({ id: 'chatcmpl-stub', object: 'chat.completion', created: 1700000000, model,
+            choices: [{ index: 0, message: { role: 'assistant', content: step.content ?? '好的' }, finish_reason: 'stop' }],
+            usage: step.usage ?? { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } })
+          res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) })
+          return res.end(payload)
+        }
+        if (Number(step.delayMs) > 0) setTimeout(run, Number(step.delayMs))
+        else run()
+        return
+      }
       const channel = model.includes(':') ? model.slice(0, model.indexOf(':')) : model
 
       /* 死渠道：整个 5xx。 */

@@ -13,6 +13,7 @@ import { createGateway } from './gateway.mjs'
 import { createSnapshots, defaultFiles } from './snapshot.mjs'
 import { createUsage } from './usage.mjs'
 import { createCatalog } from './catalog.mjs'
+import { createRoutingConfig, routingDiagnosticsSummary, INTENT_ALIASES } from './routing-config.mjs'
 import { createCapabilities, packRpc } from './capabilities.mjs'
 import { createAccounts, refreshOutcome } from './accounts.mjs'
 import { createUpstreams } from './upstreams.mjs'
@@ -209,6 +210,7 @@ let upstreams = null
    sidecars in the XIOM data dir: the pool owns settings.json and rewrites it wholesale. */
 let usage = null
 let catalog = null
+let routingConfig = null
 let ledgerTimer = null
 /* What each model can do, joined from the pack's model lists and the pool lanes' effort rungs;
    and the writer that puts that answer into DeepSeek Harness's profile. */
@@ -495,7 +497,7 @@ async function boot() {
   // and 'pre-restore' makes every restore itself undoable. Snapshots live in the XIOM data dir,
   // never next to the originals, so the pool can never look at one and adopt it as its own.
   const dshHome = process.env.DSH_HOME ?? join(app.getPath('home'), '.dsh')
-  snapshots = createSnapshots({ files: defaultFiles(dshHome, app.getPath('home')), dir: join(dataDir, 'snapshots') })
+  snapshots = createSnapshots({ files: defaultFiles(dshHome, app.getPath('home'), dataDir), dir: join(dataDir, 'snapshots') })
   try { snapshots.create('boot') } catch (e) { console.warn('[xiom] boot snapshot failed', e?.message) }
   snapshotTimer = setInterval(() => { try { snapshots.auto() } catch {} }, 120000)
   if (typeof snapshotTimer.unref === 'function') snapshotTimer.unref()
@@ -520,6 +522,9 @@ async function boot() {
   // reasoning-only, latency, failures) and remembers the user's favourite / alias / hidden flags.
   usage = createUsage({ dir: join(dataDir, 'usage') })
   catalog = createCatalog({ file: join(dataDir, 'catalog.json'), log: (line) => console.log('[xiom] ' + line) })
+  /* Intent-alias guardrails + channel risk metadata (P0 M1): XIOM-owned sidecar,
+     never settings.json. Loaded now, consumed by the gateway in M2. */
+  routingConfig = createRoutingConfig({ dataDir, log: (line) => console.log('[xiom] ' + line) })
   /* ④ Capability catalogue: DSH keeps a static snapshot of XIOM's models, so it cannot know which
      ones still answer, nor that they reason at all. This joins the pack's per-provider model lists
      with the pool lanes' supportedEfforts, and dsh-models.mjs writes the result into the profile. */
@@ -1028,6 +1033,7 @@ async function boot() {
     directUpstream: (model) => (upstreams === null ? null : upstreams.resolve(model)),
     directModels: () => (upstreams === null ? [] : upstreams.models()),
     directSummary: () => (upstreams === null ? null : upstreams.summary()),
+    routingConfig,
     log: (line) => console.log('[xiom] ' + line),
   })
   logging.registerSecret(gatewayKey)
@@ -1204,6 +1210,8 @@ async function boot() {
       jsonEntry('catalog.json', readJson(join(dataDir, 'catalog.json'))),
       jsonEntry('context.json', readJson(contextFile())),
       jsonEntry('ledger.json', { recent: usage === null ? [] : usage.recent(200) }),
+      /* 025: 开关/护栏/标签摘要入诊断包, 不带密钥/prompt/perKey 标识. */
+      jsonEntry('routing.json', routingConfig === null ? null : routingDiagnosticsSummary(routingConfig.get())),
     ]
     /* A failed probe is itself diagnostic information, so record the error rather than abort. */
     const grab = async (url) => {
@@ -1234,6 +1242,28 @@ async function boot() {
     return written
   }
   diagnosticsBundle = makeDiagnostics
+  /* 025 功能开关: 别名总开关/单别名/响应头, 写 routing.json 立即生效. */
+  ws.register({ kind: 'exact', path: '/xiom/routing', handler: async (req, res) => {
+    if (routingConfig === null) return json(res, 503, { error: 'routing config is not ready' })
+    if (req.method === 'GET') return json(res, 200, { ok: true, routing: routingDiagnosticsSummary(routingConfig.get()) })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    const chunks = []; for await (const c of req) chunks.push(c)
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    const features = {}
+    if (typeof patch.intentAliases === 'boolean') features.intentAliases = patch.intentAliases
+    if (typeof patch.responseHeaders === 'boolean') features.responseHeaders = patch.responseHeaders
+    const aliases = {}
+    if (patch.aliases !== null && typeof patch.aliases === 'object') {
+      for (const name of INTENT_ALIASES) {
+        const v = patch.aliases['xiom/' + name] ?? patch.aliases[name]
+        if (typeof v === 'boolean') aliases['xiom/' + name] = { ...routingConfig.aliasConfig(name), enabled: v }
+      }
+    }
+    routingConfig.update({ features, aliases })
+    return json(res, 200, { ok: true, routing: routingDiagnosticsSummary(routingConfig.get()) })
+  }})
   ws.register({ kind: 'exact', path: '/xiom/diagnostics', handler: async (req, res) => {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })

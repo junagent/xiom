@@ -1409,6 +1409,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   let checkBox = null
   let checkData = null
   let checkNote = ''
+  let routingState = null
   const checkOnKey = (e) => { if (e.key === 'Escape') checkClose() }
   const checkClose = () => { if (checkBox !== null) { checkBox.remove(); checkBox = null; document.removeEventListener('keydown', checkOnKey) } }
   const checkTab = (label) => {
@@ -1443,6 +1444,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     head.appendChild(snapEl('div', 'font:600 13px/1.4 system-ui,sans-serif', '自检'))
     if (checkData !== null) head.appendChild(snapEl('div', 'border-radius:999px;padding:0 7px;border:1px solid ' + c.line + ';background:' + c.chip + ';color:' + (checkData.ok === true ? c.accent : c.danger) + ';font:10.5px/1.7 system-ui,sans-serif', checkData.ok === true ? '全部通过' : '有待处理'))
     head.appendChild(snapEl('div', 'flex:1'))
+    head.appendChild(snapButton(routingState === null ? '别名…' : (routingState.features?.intentAliases === false ? '别名已关' : '别名开'), false, checkToggleAliases))
     head.appendChild(snapButton('诊断包', false, checkDiagnostic))
     head.appendChild(snapButton('重新检查', true, () => checkLoad('正在检查…')))
     const x = snapEl('button', 'cursor:pointer;border:0;background:none;font-size:16px;line-height:1;padding:0 2px;color:' + c.dim, '×')
@@ -1494,9 +1496,25 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       checkShow()
     }).catch((e) => { checkNote = '生成诊断包失败：' + String(e && e.message || e); checkShow() })
   }
+  /* 025: 意图别名总开关, 关后别名报错、显式模型照常. */
+  const checkToggleAliases = () => {
+    const next = routingState?.features?.intentAliases === false
+    fetch('/xiom/routing', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'content-type': 'application/json', 'x-xiom-ui': uiToken() },
+      body: JSON.stringify({ intentAliases: next }),
+    }).then((r) => r.json()).then((d) => {
+      if (d.ok !== true) throw new Error(String(d.error || '切换失败'))
+      routingState = d.routing
+      checkNote = next ? '意图别名已开启（xiom/auto 等可用）。' : '意图别名已关闭：xiom/* 会直接报错，显式模型与旧路由链照常。'
+      checkShow()
+    }).catch((e) => { checkNote = '切换别名开关失败：' + String(e && e.message || e); checkShow() })
+  }
   const checkLoad = (note) => {
     if (note !== undefined) checkNote = note
     checkShow()
+    fetch('/xiom/routing', { credentials: 'same-origin' }).then((r) => r.json())
+      .then((d) => { if (d.ok === true) routingState = d.routing; checkShow() }).catch(() => {})
     fetch('/xiom/selfcheck', { credentials: 'same-origin' }).then((r) => r.json())
       .then((d) => { checkData = d; checkNote = ''; checkShow() })
       .catch((e) => { checkNote = '自检失败：' + String(e && e.message || e); checkShow() })

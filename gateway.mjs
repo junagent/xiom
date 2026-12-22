@@ -16,6 +16,9 @@ import { createServer, request as httpRequest } from 'node:http'
 import { randomUUID, createHash, timingSafeEqual } from 'node:crypto'
 import { createAnthropicTranslator } from './gateway-anthropic.mjs'
 import { createToolCallTracker, mergeFragment } from './tool-calls.mjs'
+import { createCandidateCache, isIntentAlias, planAliasCandidates, resolveIntentAlias, stickyKeyOf, coolingSummary } from './routing.mjs'
+import { effectiveGuardrails, normalizeChannelMeta, INTENT_ALIASES } from './routing-config.mjs'
+import { createPriceTable, estimateCost, actualCost } from './prices.mjs'
 
 const RESPONSES_PATHS = new Set(['/v1/responses', '/v1/responses/'])
 const PROXIED = new Set(['/v1/models', '/v1/chat/completions'])
@@ -515,9 +518,17 @@ export function createGateway(options) {
     res.writeHead(code, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) })
     res.end(text)
   }
-  const openaiError = (res, code, message, type = 'invalid_request_error') => json(res, code, { error: { message, type, code: type } })
-  /* Anthropic clients read error.type and render error.message; they never look at error.code. */
-  const anthropicError = (res, code, message, type = 'invalid_request_error') => json(res, code, { type: 'error', error: { type, message } })
+  /* 023: 同一 code/requestId 两形状包装, 旧 type 保留为分类; 未给 code 时 code=type 兼容旧调用. */
+  const requestIdOf = (res) => String(res?.xiomRequestId ?? '')
+  const openaiError = (res, code, message, type = 'invalid_request_error', errorCode = null) => {
+    const requestId = requestIdOf(res)
+    return json(res, code, { error: { message, type, code: errorCode ?? type, ...(requestId !== '' ? { requestId } : {}) } })
+  }
+  /* Anthropic clients read error.type and render error.message; code/requestId are additive. */
+  const anthropicError = (res, code, message, type = 'invalid_request_error', errorCode = null) => {
+    const requestId = requestIdOf(res)
+    return json(res, code, { type: 'error', error: { type, message, ...(errorCode !== null ? { code: errorCode } : {}), ...(requestId !== '' ? { requestId } : {}) } })
+  }
 
   /* Compare digests instead of strings: a byte-by-byte early exit leaks the key prefix, and a
      local client can time it. Hashing first also makes the lengths equal, whatever was sent. */
@@ -623,7 +634,7 @@ export function createGateway(options) {
     if (q === undefined) channelWaiters.set(channel, [settle])
     else q.push(settle)
   })
-  const enterChannel = async (model, res) => {
+  const enterChannelSlot = async (model, res) => {
     const channel = channelNameOf(model)
     if (channel === '' || channelLimits.perChannel <= 0) return null
     const deadline = Date.now() + channelWaitMs
@@ -653,8 +664,14 @@ export function createGateway(options) {
       channelInFlight.set(channel, Math.max(0, (channelInFlight.get(channel) ?? 1) - 1))
       wakeChannel(channel)
     }
-    res.once('finish', release)
-    res.once('close', release)
+    return { release }
+  }
+  /* 显式路径旧语义: 槽位占到响应结束. 别名 attempt 用 enterChannelSlot 逐候选占/放. */
+  const enterChannel = async (model, res) => {
+    const slot = await enterChannelSlot(model, res)
+    if (slot === null || slot.release === undefined) return slot
+    res.once('finish', slot.release)
+    res.once('close', slot.release)
     return null
   }
   const inflightTotal = () => { let n = 0; for (const v of inFlight.values()) n += v; return n }
@@ -716,7 +733,7 @@ export function createGateway(options) {
       res.setHeader('vary', 'origin')
       res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
       res.setHeader('access-control-allow-headers', 'authorization, content-type, x-api-key, anthropic-version, anthropic-beta, openai-beta')
-      res.setHeader('access-control-expose-headers', 'x-request-id')
+      res.setHeader('access-control-expose-headers', 'x-request-id, x-xiom-request-id, x-xiom-alias, x-xiom-selected-model, x-xiom-selected-channel, x-xiom-degraded')
       res.setHeader('access-control-max-age', '600')
     }
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return true }
@@ -1609,7 +1626,7 @@ export function createGateway(options) {
     return 'max'
   }
 
-  function completedResponse(completion, body, id) {
+  function completedResponse(completion, body, id, selectedModel = null) {
     const choice = completion?.choices?.[0]
     const message = choice?.message ?? {}
     const output = []
@@ -1627,14 +1644,14 @@ export function createGateway(options) {
         name: call.function?.name ?? '', arguments: call.function?.arguments ?? '' })
     }
     const asked = reasoningEffortOf(body)
-    return { id, object: 'response', created_at: Math.floor(Date.now() / 1000), status: 'completed', model: body.model,
+    return { id, object: 'response', created_at: Math.floor(Date.now() / 1000), status: 'completed', model: selectedModel ?? body.model,
       output, output_text: text, parallel_tool_calls: body.parallel_tool_calls !== false,
       tool_choice: body.tool_choice ?? 'auto', tools: body.tools ?? [],
       reasoning: asked === undefined ? null : { effort: asked, summary: null },
       usage: usageToResponses(completion?.usage) }
   }
 
-  async function handleResponses(req, res, body) {
+  async function handleResponses(req, res, body, identity = null) {
     const input = body?.input ?? body?.messages
     if (input === undefined || input === null || (Array.isArray(input) && input.length === 0) || (typeof input === 'string' && input.trim() === '')) {
       state.stats.failed += 1
@@ -1654,7 +1671,27 @@ export function createGateway(options) {
     /* xdpoolResponseChain: the stored chain is replayed as ordinary chat history. */
     const chat = requestToChat({ ...body, input: items })
     const id = 'resp_' + randomUUID().replace(/-/g, '').slice(0, 32)
+    const aliasName = resolveIntentAlias(typeof body.model === 'string' ? body.model : '')
+    if (typeof body.model === 'string' && body.model.startsWith('xiom/') && aliasName === null) {
+      state.stats.failed += 1
+      return openaiError(res, 404, 'unknown intent alias ' + body.model + '; use xiom/auto, xiom/coding, xiom/fast, xiom/cheap, xiom/subscription or xiom/free', 'model_not_found')
+    }
     if (body.stream !== true) {
+      if (aliasName !== null) {
+        const outcome = await executeAlias({ res, body: { ...chat, stream: false }, alias: aliasName, identity,
+          session: { user: body.user ?? '', previousResponseId: previousId }, sink: { mode: 'collect' } })
+        if (!outcome.ok) {
+          if (ALIAS_ERROR_META[outcome.error.code]) return aliasError(res, 'openai', outcome.error.code, outcome.error.message)
+          return openaiError(res, outcome.error.status, outcome.error.message, outcome.error.code, outcome.error.code)
+        }
+        setAliasHeaders(res, outcome.candidate)
+        const result = completedResponse(outcome.completion, body, id, outcome.candidate.id)
+        result.store = body.store !== false
+        result.previous_response_id = previousId === '' ? null : previousId
+        storeRemember(body, items, result)
+        rememberResponseSticky(id, outcome.candidate.id)
+        return json(res, 200, result)
+      }
       const completion = await chatOnce(chat, res)
       const result = completedResponse(completion, body, id)
       result.store = body.store !== false
@@ -1662,7 +1699,18 @@ export function createGateway(options) {
       storeRemember(body, items, result)
       return json(res, 200, result)
     }
-    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive' })
+    /* 别名流式: 首块提交前不发响应头/shell, 失败可切换候选 (012/019). */
+    let streamStarted = false
+    let selectedCandidate = null
+    const startStream = (candidate = null) => {
+      if (streamStarted) return
+      streamStarted = true
+      selectedCandidate = candidate
+      if (candidate) { shell.model = candidate.id; setAliasHeaders(res, candidate) }
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive' })
+      send('response.created', { response: shell })
+      send('response.in_progress', { response: shell })
+    }
     let sequence = 0
     const send = (type, payload) => {
       if (res.destroyed || res.writableEnded) return
@@ -1671,9 +1719,6 @@ export function createGateway(options) {
     const shell = { id, object: 'response', created_at: Math.floor(Date.now() / 1000), model: body.model, output: [], status: 'in_progress',
       store: body.store !== false, previous_response_id: previousId === '' ? null : previousId,
       reasoning: reasoningEffortOf(body) === undefined ? null : { effort: reasoningEffortOf(body), summary: null } }
-    send('response.created', { response: shell })
-    send('response.in_progress', { response: shell })
-
     let outputIndex = 0
     let usage
     let text = ''
@@ -1706,8 +1751,7 @@ export function createGateway(options) {
       send('response.output_item.added', { output_index: slot.outputIndex, item: { id: slot.itemId, type: 'function_call', status: 'in_progress', call_id: slot.id, name: slot.name, arguments: '' } })
     }
 
-    await new Promise((resolve) => {
-      chatStream(chat, (event) => {
+    const onStreamEvent = (event) => {
         if (event?.usage) usage = event.usage
         const delta = event?.choices?.[0]?.delta
         if (delta === undefined) return
@@ -1726,7 +1770,8 @@ export function createGateway(options) {
             if (fresh !== '') send('response.function_call_arguments.delta', { item_id: slot.itemId, output_index: slot.outputIndex, delta: fresh })
           }
         }
-      }, () => {
+    }
+    const finishStream = () => {
         // A response must always carry at least one output item, even when the model spent its
         // whole budget on reasoning and never produced text or a tool call.
         if (messageItem !== null) closeMessage()
@@ -1753,13 +1798,31 @@ export function createGateway(options) {
         const completed = { ...shell, status: 'completed', output, output_text: text, usage: usageToResponses(usage) }
         send('response.completed', { response: completed })
         storeRemember(body, items, completed)
+        if (selectedCandidate) rememberResponseSticky(id, selectedCandidate.id)
         res.end()
-        resolve()
-      }, (error) => {
-        send('response.failed', { response: { ...shell, status: 'failed', error: { code: 'upstream_error', message: String(error?.message ?? error) } } })
+    }
+    const failStream = (error) => {
+        send('response.failed', { response: { ...shell, status: 'failed', error: { code: 'upstream_error', message: String(error?.message ?? error), requestId: requestIdOf(res) } } })
         res.end()
-        resolve()
-      }, res)
+    }
+    if (aliasName !== null) {
+      const outcome = await executeAlias({ res, body: { ...chat, stream: true }, alias: aliasName, identity,
+        session: { user: body.user ?? '', previousResponseId: previousId },
+        sink: { mode: 'collect', onCommit: (candidate) => startStream(candidate), onEvent: onStreamEvent } })
+      if (!outcome.ok) {
+        if (!streamStarted) {
+          if (ALIAS_ERROR_META[outcome.error.code]) return aliasError(res, 'openai', outcome.error.code, outcome.error.message)
+          return openaiError(res, outcome.error.status, outcome.error.message, outcome.error.code, outcome.error.code)
+        }
+        return failStream(new Error(outcome.error.message))
+      }
+      if (!streamStarted) startStream(outcome.candidate)
+      if (outcome.interrupted) return failStream(new Error(outcome.message || 'stream interrupted'))
+      return finishStream()
+    }
+    startStream()
+    await new Promise((resolve) => {
+      chatStream(chat, onStreamEvent, () => { finishStream(); resolve() }, (error) => { failStream(error); resolve() }, res)
     })
   }
 
@@ -1769,6 +1832,7 @@ export function createGateway(options) {
      stayed here: the protocol translation is the part that changes independently. */
   const { handleMessages } = createAnthropicTranslator({
     anthropicError, json, chatOnce, chatStream, dualTool, mergeFragment, anthropicThinkingEffort, state,
+    executeAlias, resolveIntentAlias, aliasError, setAliasHeaders,
   })
 
   /* count_tokens is advisory in the SDKs, but returning an estimate beats a 404. */
@@ -1807,6 +1871,529 @@ export function createGateway(options) {
    * entry gains a xiom block (ok / failing / cooling / unknown) and ?healthy=1 drops the ones
    * that are parked, which is what a client that wants to run unattended should ask for.
    */
+  /* ---- intent aliases (XIOM-P0-011/015/016/018/019/020/021) ------------------
+   * model=xiom/* never reaches routeFor/upstreams.resolve: it is intercepted
+   * here, planned over enumerated candidates (hard filter -> downgrade floor
+   * -> soft score), then executed as a bounded attempt loop. Explicit model
+   * names keep the legacy proxy() path untouched (024). Guardrails are
+   * evaluated before any upstream call, so a paid channel that must not be
+   * called is never called (020/021, negative-asserted in tests). */
+  const candidateCache = createCandidateCache({ ttlMs: Number(options.candidateCacheMs ?? 30000) })
+  const routingDoc = () => {
+    const src = typeof options.routingConfig === 'function' ? options.routingConfig() : options.routingConfig
+    if (src && typeof src.get === 'function') return src.get()
+    return src ?? null
+  }
+  const guardrailsFor = (alias, keyId) => {
+    const src = typeof options.routingConfig === 'function' ? options.routingConfig() : options.routingConfig
+    if (src && typeof src.effectiveGuardrails === 'function') return src.effectiveGuardrails({ alias, keyId })
+    return effectiveGuardrails(routingDoc() ?? {}, { alias, keyId })
+  }
+  const channelMetaFor = (channel) => {
+    const src = typeof options.routingConfig === 'function' ? options.routingConfig() : options.routingConfig
+    if (src && typeof src.channelMetaOf === 'function') return src.channelMetaOf(channel)
+    return normalizeChannelMeta(routingDoc()?.channelMeta?.[channel])
+  }
+
+  async function enumerateCandidates() {
+    if (typeof options.routingCandidates === 'function') {
+      const injected = await options.routingCandidates()
+      return Array.isArray(injected) ? injected : []
+    }
+    return candidateCache.get('candidates', async () => {
+      const ids = await listModels()
+      const dead = options.deadProviders?.() ?? new Set()
+      return ids.filter((id) => !isIntentAlias(id)).map((id) => {
+        const directAlias = id.includes('/') && !id.includes(':') ? id.slice(0, id.indexOf('/')) : ''
+        const channel = channelOf(id) || directAlias
+        const meta = options.catalog?.get(id) ?? null
+        const cm = channelMetaFor(channel)
+        const h = modelHealth.get(id)
+        const samples = Number(meta?.okCount || 0) + Number(meta?.failCount || 0)
+        return {
+          id, channel,
+          hidden: meta?.hidden === true,
+          favorite: meta?.favorite === true,
+          coolingUntil: Math.max(coolingLeft(id) > 0 ? Date.now() + coolingLeft(id) : 0, Number(meta?.coolingUntil || 0)),
+          channelCoolingUntil: channelLeft(channel) > 0 ? Date.now() + channelLeft(channel) : 0,
+          healthState: dead.has(channel) ? 'dead' : (h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok')),
+          riskTag: cm.riskTag, allowAutoOverride: cm.allowAutoOverride,
+          qualityTier: cm.qualityTier,
+          supportsTools: meta?.supportsTools ?? null,
+          ttfbMs: h?.ttfb ?? meta?.ttfbMs ?? null,
+          okCount: meta?.okCount ?? 0, failCount: meta?.failCount ?? 0,
+          successRate: samples > 0 ? Number(meta?.okCount || 0) / samples : null,
+          contextWindow: windowFor(id) || null,
+        }
+      })
+    })
+  }
+
+  function priceCandidates(candidates, body, guardrails) {
+    const table = createPriceTable({ userPrices: routingDoc()?.prices ?? [] })
+    const inputTokens = estimateTokens(body)
+    return candidates.map((c) => {
+      const tag = c.riskTag ?? 'terms_unverified'
+      const costBasis = c.costBasis ?? (tag === 'subscription_login' ? 'subscription' : tag === 'free_tier' ? 'free' : 'paid')
+      const bareModel = c.id.includes(':') ? c.id.slice(c.id.indexOf(':') + 1)
+        : c.id.includes('/') ? c.id.slice(c.id.indexOf('/') + 1) : c.id
+      const price = table.lookup(c.channel, bareModel) ?? table.lookup(c.channel, c.id)
+      const est = estimateCost({
+        price, inputTokens, maxOutputTokens: body.max_tokens ?? body.max_completion_tokens ?? null,
+        costBasis, countSubscriptionAsCost: guardrails.countSubscriptionAsCost === true,
+        guardrailCurrency: guardrails.currency,
+      })
+      return { ...c, costBasis, price, priceKnown: est.costUnknown !== true, estimatedCost: est.estimatedCost, estimatedCurrency: est.currency, priceSource: est.priceSource, priceStale: est.stale === true }
+    })
+  }
+
+  const retryableStatus = (status) => status === 429 || status === 408 || status >= 500
+
+  /* One upstream attempt. Resolves {ok:true,...} only once the answer is
+     committed (non-stream: full body; stream: first SSE frame flushed).
+     Before commit, failure resolves {ok:false, retryable} and nothing has
+     been written to the client — that is what makes switching legal (019). */
+  function attemptChat(candidate, body, res, deadline, sink = {}) {
+    return new Promise((resolve) => {
+      const route = routeFor(candidate.id)
+      const url = new URL(route.base + '/v1/chat/completions')
+      const payload = JSON.stringify({ ...body, model: route.model })
+      const headers = { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload), accept: 'text/event-stream, application/json' }
+      if (route.key !== '') headers.authorization = 'Bearer ' + route.key
+      const streaming = body.stream === true
+      const started = Date.now()
+      let settled = false
+      let committed = false
+      let firstByteMs = null
+      const budgetMs = Math.max(1, Math.min(
+        Number(options.aliasAttemptTimeoutMs ?? (streaming ? FIRST_BYTE_TIMEOUT_MS : NONSTREAM_TIMEOUT_MS)),
+        deadline - Date.now()))
+      const finish = (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
+      const fail = (message, status = 502, retryable = true) => {
+        markModelFail(candidate.id, message, false, status)
+        if (!committed) return finish({ ok: false, status, message, retryable, ms: Date.now() - started })
+        /* After the first frame the channel is fixed: mark interrupted, end
+           the client stream, never switch (019). */
+        traceOf(res).streamInterrupted = true
+        traceOf(res).error = String(message).slice(0, 200)
+        state.stats.failed += 1
+        if (sink.collect === true) return finish({ ok: true, interrupted: true, status, message, ms: Date.now() - started })
+        if (!res.destroyed && !res.writableEnded) {
+          try { res.write('data: ' + JSON.stringify({ error: { message, type: 'upstream_error', code: 'upstream_error', requestId: requestIdOf(res) } }) + '\n\n') } catch { /* gone */ }
+          try { res.end() } catch { /* gone */ }
+        }
+        finish({ ok: true, interrupted: true, status, message, ms: Date.now() - started })
+      }
+      const timer = setTimeout(() => {
+        try { out.destroy(new Error('attempt timeout')) } catch { /* gone */ }
+        if (!committed) fail('attempt to ' + candidate.id + ' timed out', 504, true)
+      }, budgetMs)
+      const out = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
+        const code = up.statusCode ?? 502
+        if (!streaming) {
+          const chunks = []
+          up.on('data', (c) => { if (firstByteMs === null) firstByteMs = Date.now() - started; chunks.push(c) })
+          up.on('error', (e) => fail(String(e?.message ?? e), 502, true))
+          up.on('aborted', () => fail('upstream aborted the answer', 502, true))
+          up.on('end', () => {
+            if (settled) return
+            const text = Buffer.concat(chunks).toString('utf8')
+            if (code >= 400) return fail(readableUpstream(upstreamErrorText(text), candidate.id) || 'upstream answered ' + code, code, retryableStatus(code))
+            committed = true
+            markModelOk(candidate.id, firstByteMs)
+            applyUsage(traceOf(res), usageOf(text))
+            sink.onUsage?.()
+            let outText = foldChatBody(text) ?? text
+            let completion = null
+            try {
+              const parsed = JSON.parse(outText)
+              completion = parsed
+              parsed.model = candidate.id
+              const message = parsed?.choices?.[0]?.message
+              if (message && options.catalog !== undefined) {
+                const calledTool = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
+                const thinkingOnly = typeof message.content !== 'string' && typeof message.reasoning_content === 'string'
+                if (calledTool || thinkingOnly) options.catalog.learn?.({ model: candidate.id, toolCall: calledTool, reasoningOnly: thinkingOnly })
+              }
+              outText = JSON.stringify(parsed)
+            } catch { /* forward as-is */ }
+            if (sink.collect === true) {
+              if (completion === null) return fail('upstream answered non-JSON', 502, true)
+              return finish({ ok: true, status: 200, completion, ms: Date.now() - started })
+            }
+            setAliasHeaders(res, candidate)
+            if (!res.destroyed) {
+              res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(outText) })
+              res.end(outText)
+            }
+            finish({ ok: true, status: 200, ms: Date.now() - started })
+          })
+          return
+        }
+        /* Streaming: buffer until the first complete SSE frame. */
+        const fold = createSseFold()
+        let buffered = ''
+        let tailWindow = ''
+        let eventBuffer = ''
+        const emitEvents = (raw) => {
+          eventBuffer = (eventBuffer + raw).replace(/\r\n?/g, '\n')
+          for (;;) {
+            const cut = eventBuffer.indexOf('\n\n')
+            if (cut < 0) break
+            const frame = eventBuffer.slice(0, cut)
+            eventBuffer = eventBuffer.slice(cut + 2)
+            for (const line of frame.split('\n')) {
+              const t = line.trim()
+              if (!t.startsWith('data:')) continue
+              const data = t.slice(5).trim()
+              if (data === '' || data === '[DONE]') continue
+              try { sink.onEvent?.(JSON.parse(data)) } catch { /* partial frame */ }
+            }
+          }
+        }
+        up.on('data', (chunk) => {
+          if (settled) return
+          if (firstByteMs === null) firstByteMs = Date.now() - started
+          const raw = chunk.toString('utf8')
+          tailWindow = (tailWindow + raw).slice(-4096)
+          if (code >= 400) { buffered += raw; return }
+          if (!committed) {
+            buffered += raw
+            if (!buffered.includes('\n\n')) return
+            committed = true
+            clearTimeout(timer)
+            markModelOk(candidate.id, firstByteMs)
+            traceOf(res).ttfbMs = firstByteMs
+            setAliasHeaders(res, candidate)
+            if (sink.collect === true) {
+              sink.onCommit?.(candidate)
+              emitEvents(buffered)
+            } else if (!res.destroyed) {
+              res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
+              const folded = fold.push(buffered)
+              if (folded !== '') res.write(folded)
+            }
+            buffered = ''
+            return
+          }
+          if (sink.collect === true) { emitEvents(raw); return }
+          const folded = fold.push(raw)
+          if (folded !== '' && !res.destroyed) res.write(folded)
+        })
+        up.on('error', (e) => fail(String(e?.message ?? e), 502, true))
+        up.on('aborted', () => fail('upstream aborted the answer', 502, true))
+        up.on('end', () => {
+          if (settled) return
+          if (code >= 400) return fail(readableUpstream(upstreamErrorText(buffered), candidate.id) || 'upstream answered ' + code, code, retryableStatus(code))
+          if (!committed) {
+            /* Stream ended with no frame: treat a JSON body as the answer,
+               anything else as a pre-first-frame failure worth switching. */
+            const text = buffered.trim()
+            if (text.startsWith('{')) {
+              committed = true
+              markModelOk(candidate.id, firstByteMs)
+              applyUsage(traceOf(res), usageOf(text))
+              sink.onUsage?.()
+              setAliasHeaders(res, candidate)
+              if (sink.collect === true) {
+                sink.onCommit?.(candidate)
+                try {
+                  const completion = JSON.parse(text)
+                  const message = completion?.choices?.[0]?.message ?? {}
+                  sink.onEvent?.({ choices: [{ delta: { content: typeof message.content === 'string' ? message.content : '', reasoning_content: message.reasoning_content, tool_calls: message.tool_calls }, finish_reason: completion?.choices?.[0]?.finish_reason ?? 'stop' }], usage: completion?.usage })
+                } catch { /* handled below as ok */ }
+                return finish({ ok: true, status: 200, ms: Date.now() - started })
+              }
+              if (!res.destroyed) {
+                res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' })
+                res.write('data: ' + text + '\n\ndata: [DONE]\n\n')
+                res.end()
+              }
+              return finish({ ok: true, status: 200, ms: Date.now() - started })
+            }
+            return fail('upstream stream ended before the first frame', 502, true)
+          }
+          if (sink.collect === true) emitEvents(eventBuffer + '\n\n')
+          const tail = fold.flush()
+          if (tail !== '' && sink.collect !== true && !res.destroyed) res.write(tail)
+          applyUsage(traceOf(res), usageOf(tailWindow))
+          sink.onUsage?.()
+          if (sink.collect !== true && !res.destroyed && !res.writableEnded) res.end()
+          finish({ ok: true, status: 200, ms: Date.now() - started })
+        })
+      })
+      out.on('error', (e) => { if (!settled) fail(String(e?.message ?? e), 502, true) })
+      res.once('close', () => { if (!settled && !res.writableEnded) { try { out.destroy(new Error('client disconnected')) } catch { /* gone */ } finish({ ok: false, status: 499, message: 'client disconnected', retryable: false, ms: Date.now() - started }) } })
+      out.end(payload)
+    })
+  }
+
+  /* ---- 012/013/017/022/023/025 别名执行核心 --------------------------------
+   * 三协议共用: 开关 -> 护栏/单日预算 -> 硬过滤 -> 粘性 -> 评分 ->
+   * attempt 循环 (逐候选占 per-channel 槽). Chat 直接写响应;
+   * Responses/Anthropic collect 后翻译, 流式首块提交前不发任何字节. */
+  const stickyStore = new Map() /* stickyKey -> {candidateId, at} */
+  const stickyByResponse = new Map() /* responseId -> candidateId */
+  const dailyReservations = []
+  const dailyCompleted = [] /* 无账本 costToday 时的内存累计 */
+  const dayKeyOf = (at = Date.now()) => {
+    const d = new Date(at)
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0')
+  }
+  const aliasSwitches = () => {
+    const doc = routingDoc()
+    return {
+      global: doc?.features?.intentAliases !== false && doc?.aliases?.enabled !== false,
+      responseHeaders: doc?.features?.responseHeaders !== false,
+      doc,
+    }
+  }
+  function setAliasHeaders(res, candidate) {
+    if (res.headersSent || res.destroyed) return
+    const trace = traceOf(res)
+    if (trace.alias) res.setHeader('x-xiom-alias', 'xiom/' + trace.alias)
+    if (!aliasSwitches().responseHeaders) return
+    if (candidate?.id) res.setHeader('x-xiom-selected-model', candidate.id)
+    if (candidate?.channel) res.setHeader('x-xiom-selected-channel', candidate.channel)
+    res.setHeader('x-xiom-degraded', candidate?.degraded === true ? 'true' : 'false')
+  }
+  const ALIAS_ERROR_META = {
+    no_candidate: { status: 503, type: 'service_unavailable', anthropicType: 'api_error' },
+    budget_exceeded: { status: 403, type: 'invalid_request_error', anthropicType: 'permission_error' },
+    quota_unavailable: { status: 503, type: 'service_unavailable', anthropicType: 'api_error' },
+    risk_excluded: { status: 503, type: 'service_unavailable', anthropicType: 'api_error' },
+    all_cooling_down: { status: 503, type: 'service_unavailable', anthropicType: 'overloaded_error' },
+    price_unknown: { status: 403, type: 'invalid_request_error', anthropicType: 'permission_error' },
+    alias_disabled: { status: 503, type: 'service_unavailable', anthropicType: 'api_error' },
+  }
+  function aliasError(res, protocol, code, message) {
+    const meta = ALIAS_ERROR_META[code] ?? ALIAS_ERROR_META.no_candidate
+    const requestId = requestIdOf(res)
+    const full = message + (requestId !== '' ? '（requestId: ' + requestId + '）' : '')
+    traceOf(res).error = full.slice(0, 200)
+    if (protocol === 'anthropic') return anthropicError(res, meta.status, full, meta.anthropicType, code)
+    return openaiError(res, meta.status, full, meta.type, code)
+  }
+  function classifyNoCandidate(alias, plan, candidates, daily) {
+    const reasons = [...new Set(plan.skipped.map((s) => s.reason))]
+    const only = (set) => reasons.length > 0 && reasons.every((r) => set.includes(r))
+    if (alias === 'subscription' || alias === 'free') {
+      return { code: 'quota_unavailable', message: 'xiom/' + alias + ' 当前没有可用' + (alias === 'free' ? '免费' : '订阅') + '渠道，不会改走付费渠道。请稍后重试，或改用显式模型名。' }
+    }
+    const cooling = coolingSummary(candidates)
+    if (cooling.allCooling || only(['cooling'])) {
+      const when = cooling.earliestRecoveryAt ? '，最早约 ' + new Date(cooling.earliestRecoveryAt).toLocaleTimeString('zh-CN', { hour12: false }) + ' 恢复' : ''
+      return { code: 'all_cooling_down', message: 'xiom/' + alias + ' 的候选渠道全部冷却/熔断中' + when + '。请稍后重试，或改用显式模型名。' }
+    }
+    if (only(['over_budget', 'paid_fallback_disabled'])) {
+      const used = daily?.exhausted ? '当日已用 ' + daily.exhausted.used.toFixed(6) + ' ' + daily.exhausted.currency + '，上限 ' + daily.exhausted.cap + ' ' + daily.exhausted.currency + '。' : ''
+      return { code: 'budget_exceeded', message: '已拦截：xiom/' + alias + ' 没有护栏内的候选，未产生费用。' + used + '可在设置中调整单次/单日上限或付费许可，或改用 xiom/subscription。' }
+    }
+    if (only(['price_unknown'])) {
+      return { code: 'price_unknown', message: '已拦截：xiom/' + alias + ' 的付费候选价格未知，按 fail-closed 不调用，未产生费用。可在 routing.json 自填价格，或显式放行 unknownPricePolicy。' }
+    }
+    if (only(['risk_tag'])) {
+      return { code: 'risk_excluded', message: 'xiom/' + alias + ' 的候选都被风险标签默认排除，未调用。请在渠道设置中核实标签并手动开启自动路由，或改用显式模型名。' }
+    }
+    return { code: 'no_candidate', message: 'xiom/' + alias + ' 当前没有可用候选（' + (reasons.join(', ') || '未枚举到模型') + '）。请检查渠道登录/健康状态，或改用显式模型名。' }
+  }
+  /* 单日预算作用域: global 数全部、perKey 数本密钥、perAlias/别名数本别名, 各自与各自上限比. */
+  function dailyScopes(alias, keyId) {
+    const doc = routingDoc()
+    const scopes = []
+    const currency = doc?.guardrails?.global?.currency ?? 'CNY'
+    const push = (cap, filter) => { if (cap !== null && cap !== undefined && Number.isFinite(Number(cap))) scopes.push({ cap: Number(cap), currency, ...filter }) }
+    push(doc?.guardrails?.global?.maxCostPerDay, {})
+    if (keyId) push(doc?.guardrails?.perKey?.[keyId]?.maxCostPerDay, { keyId })
+    push(doc?.guardrails?.perAlias?.['xiom/' + alias]?.maxCostPerDay, { alias })
+    push(doc?.aliases?.['xiom/' + alias]?.maxCostPerDay, { alias })
+    return scopes
+  }
+  function dailySpent(scope, alias, keyId) {
+    const today = dayKeyOf()
+    let total = 0
+    if (typeof options.usage?.costToday === 'function') {
+      total += Number(options.usage.costToday({ currency: scope.currency, keyId: scope.keyId ?? '', alias: scope.alias ?? '' })?.total ?? 0)
+    } else {
+      for (const e of dailyCompleted) {
+        if (e.day !== today || e.currency !== scope.currency) continue
+        if (scope.keyId && e.keyId !== scope.keyId) continue
+        if (scope.alias && e.alias !== scope.alias) continue
+        total += e.amount
+      }
+    }
+    for (const e of dailyReservations) {
+      if (e.day !== today || e.currency !== scope.currency) continue
+      if (scope.keyId && e.keyId !== scope.keyId) continue
+      if (scope.alias && e.alias !== scope.alias) continue
+      total += e.amount
+    }
+    return total
+  }
+  function rememberResponseSticky(responseId, candidateId) {
+    if (!responseId || !candidateId) return
+    stickyByResponse.delete(responseId)
+    stickyByResponse.set(responseId, candidateId)
+    while (stickyByResponse.size > 500) stickyByResponse.delete(stickyByResponse.keys().next().value)
+  }
+  function rememberSticky(key, candidateId) {
+    if (!key || !candidateId) return
+    stickyStore.delete(key)
+    stickyStore.set(key, { candidateId, at: Date.now() })
+    while (stickyStore.size > 500) stickyStore.delete(stickyStore.keys().next().value)
+  }
+
+  /**
+   * 执行一次别名请求. sink: {mode:'chat'} 直接写 Chat 响应;
+   * {mode:'collect', onEvent, onCommit} 返回 completion / 流事件.
+   * 返回 {ok, candidate, completion, attempts, interrupted, error:{status,code,message,type,anthropicType}}
+   */
+  async function executeAlias({ res, body, alias, identity, session = {}, sink = { mode: 'chat' } }) {
+    const trace = traceOf(res)
+    trace.model = 'xiom/' + alias
+    trace.alias = alias
+    trace.stream = body.stream === true
+    trace.requestId = requestIdOf(res)
+    const switches = aliasSwitches()
+    const aliasCfg = switches.doc?.aliases?.['xiom/' + alias] ?? {}
+    if (!switches.global || aliasCfg.enabled === false) {
+      state.stats.failed += 1
+      const message = 'xiom/' + alias + ' 意图别名已在本地开关中关闭，不会静默改走显式模型。请改用显式模型名，或在设置中重新开启别名。'
+      return { ok: false, attempts: [], error: { code: 'alias_disabled', status: 503, message } }
+    }
+    const guardrails = guardrailsFor(alias, identity?.id ?? '')
+    trace.guardrail = guardrails
+    const scopes = dailyScopes(alias, identity?.id ?? '')
+    let dailyRemaining = null
+    let exhausted = null
+    for (const scope of scopes) {
+      const used = dailySpent(scope, alias, identity?.id ?? '')
+      const remaining = scope.cap - used
+      if (dailyRemaining === null || remaining < dailyRemaining) dailyRemaining = remaining
+      if (remaining <= 0 && exhausted === null) exhausted = { used, cap: scope.cap, currency: scope.currency }
+    }
+    const effective = { ...guardrails }
+    if (dailyRemaining !== null) {
+      const room = Math.max(0, dailyRemaining)
+      effective.maxCostPerRequest = effective.maxCostPerRequest === null || effective.maxCostPerRequest === undefined
+        ? room : Math.min(effective.maxCostPerRequest, room)
+    }
+    const preferred = Array.isArray(switches.doc?.preferredChain) ? switches.doc.preferredChain
+      : Array.isArray(switches.doc?.preferredModels) ? switches.doc.preferredModels : []
+    const candidates = priceCandidates(await enumerateCandidates(), body, effective)
+      .map((c) => preferred.includes(c.id) ? { ...c, chainOrder: preferred.indexOf(c.id), preferred: preferred.indexOf(c.id) === 0 } : c)
+    const stickyKey = stickyKeyOf({ keyId: identity?.id ?? '', alias, user: session.user ?? body.user ?? '', previousResponseId: session.previousResponseId ?? '' })
+    let stickyCandidateId = ''
+    if (session.previousResponseId && stickyByResponse.has(session.previousResponseId)) stickyCandidateId = stickyByResponse.get(session.previousResponseId)
+    else if (stickyKey && stickyStore.has(stickyKey)) {
+      const hit = stickyStore.get(stickyKey)
+      if (Date.now() - hit.at < 24 * 60 * 60 * 1000) stickyCandidateId = hit.candidateId
+      else stickyStore.delete(stickyKey)
+    }
+    const plan = planAliasCandidates(candidates, {
+      alias, guardrails: effective, aliasConfig: aliasCfg,
+      needsTools: Array.isArray(body.tools) && body.tools.length > 0,
+      estimatedInputTokens: estimateTokens(body), stickyCandidateId,
+    })
+    trace.candidateCount = plan.candidateCount
+    trace.skippedReasons = plan.skipped
+    if (plan.ranked.length === 0) {
+      state.stats.failed += 1
+      const classified = classifyNoCandidate(alias, plan, candidates, { exhausted })
+      return { ok: false, attempts: [], error: { ...classified, status: ALIAS_ERROR_META[classified.code].status } }
+    }
+    const maxAttempts = Math.max(1, Math.min(5, Number(options.aliasMaxAttempts ?? 3) || 3))
+    const deadline = Date.now() + Number(options.aliasTotalTimeoutMs ?? TOTAL_TIMEOUT_MS)
+    const attempts = []
+    let last = null
+    for (const candidate of plan.ranked.slice(0, maxAttempts)) {
+      if (Date.now() >= deadline || res.destroyed || res.writableEnded) break
+      trace.channel = candidate.channel ?? ''
+      trace.selectedModel = candidate.id
+      trace.degraded = candidate.degraded === true
+      trace.estimatedCost = candidate.estimatedCost ?? null
+      trace.currency = candidate.estimatedCurrency ?? guardrails.currency
+      trace.costBasis = candidate.costBasis ?? ''
+      trace.priceSource = candidate.priceSource ?? null
+      trace.inputTokens = 0; trace.outputTokens = 0; trace.cachedTokens = 0; trace.reasoningTokens = 0
+      /* 逐候选占 per-channel 并发槽: 忙则换候选, 不把忙渠道记成模型失败. */
+      const slot = await enterChannelSlot(candidate.id, res)
+      if (slot !== null && slot.release === undefined) {
+        attempts.push({ model: candidate.id, channel: candidate.channel ?? '', status: slot.status, ok: false, ms: 0, error: slot.message })
+        trace.attempts = attempts
+        last = { status: slot.status, message: slot.message, retryable: slot.disconnected !== true }
+        if (slot.disconnected === true) break
+        continue
+      }
+      const reservation = scopes.length > 0 && Number(candidate.estimatedCost) > 0
+        ? { day: dayKeyOf(), currency: guardrails.currency, keyId: identity?.id ?? '', alias, amount: Number(candidate.estimatedCost) }
+        : null
+      if (reservation) dailyReservations.push(reservation)
+      let outcome
+      let actualRecorded = false
+      const recordActual = (usageOverride = null) => {
+        if (actualRecorded) return
+        actualRecorded = true
+        const actual = actualCost({
+          price: candidate.price ?? null,
+          usage: usageOverride ?? (trace.inputTokens > 0 || trace.outputTokens > 0
+            ? { inputTokens: trace.inputTokens, outputTokens: trace.outputTokens } : null),
+          estimatedCost: candidate.estimatedCost, costBasis: candidate.costBasis,
+          countSubscriptionAsCost: guardrails.countSubscriptionAsCost === true,
+        })
+        trace.actualCost = actual.actualCost
+        trace.costUnknown = actual.costUnknown === true
+        trace.overEstimate = actual.overEstimate === true
+        if (actual.currency) trace.currency = actual.currency
+        if (typeof options.usage?.costToday !== 'function' && actual.actualCost !== null && actual.actualCost > 0) {
+          dailyCompleted.push({ day: dayKeyOf(), currency: trace.currency, keyId: identity?.id ?? '', alias, amount: actual.actualCost })
+        }
+      }
+      try {
+        const forCandidate = flattenToolHistory({ ...body, model: candidate.id })
+        outcome = await attemptChat(candidate, forCandidate, res, deadline,
+          sink.mode === 'collect'
+            ? { collect: true, onEvent: sink.onEvent, onCommit: sink.onCommit, onUsage: () => recordActual() }
+            : { onUsage: () => recordActual() })
+      } finally {
+        if (reservation) {
+          const at = dailyReservations.indexOf(reservation)
+          if (at >= 0) dailyReservations.splice(at, 1)
+        }
+        slot?.release?.()
+      }
+      attempts.push({ model: candidate.id, channel: candidate.channel ?? '', status: outcome.status, ok: outcome.ok, ms: outcome.ms, ...(outcome.ok && !outcome.interrupted ? {} : { error: String(outcome.message ?? '').slice(0, 160) }) })
+      trace.attempts = attempts
+      if (outcome.ok) {
+        /* 022 实际成本入单日累计: 按 usage 算, 无 usage/无价标未知不冒充.
+           Chat 直写路径已在 res.end 前经 onUsage 记录, 这里幂等补记 collect 路径. */
+        const usage = outcome.completion?.usage
+        recordActual(usage ? { inputTokens: usage.prompt_tokens ?? usage.input_tokens, outputTokens: usage.completion_tokens ?? usage.output_tokens } : null)
+        if (!outcome.interrupted) rememberSticky(stickyKey, candidate.id)
+        else if (stickyKey && stickyStore.get(stickyKey)?.candidateId === candidate.id) stickyStore.delete(stickyKey)
+        return { ok: true, candidate, completion: outcome.completion ?? null, attempts, interrupted: outcome.interrupted === true, message: outcome.message ?? '' }
+      }
+      last = outcome
+      candidateCache.invalidate()
+      if (!outcome.retryable) break
+    }
+    state.stats.failed += 1
+    if (stickyKey && stickyCandidateId && attempts.some((a) => a.model === stickyCandidateId && !a.ok)) stickyStore.delete(stickyKey)
+    const status = last?.status === 429 ? 429 : 502
+    return { ok: false, attempts, error: { code: status === 429 ? 'rate_limit_exceeded' : 'upstream_error', status,
+      message: 'xiom/' + alias + ' 已尝试 ' + attempts.length + ' 个候选仍失败：' + String(last?.message ?? '全部尝试失败') + '。请稍后重试，或改用显式模型名。' } }
+  }
+
+  async function handleAliasChat(req, res, body, alias, identity) {
+    const outcome = await executeAlias({ res, body, alias, identity, session: { user: body.user ?? '' }, sink: { mode: 'chat' } })
+    if (outcome.ok) return
+    if (!res.headersSent && !res.destroyed) {
+      if (ALIAS_ERROR_META[outcome.error.code]) return aliasError(res, 'openai', outcome.error.code, outcome.error.message)
+      const requestId = requestIdOf(res)
+      return openaiError(res, outcome.error.status, outcome.error.message + (requestId ? '（requestId: ' + requestId + '）' : ''), outcome.error.code, outcome.error.code)
+    }
+  }
+
   async function handleModels(req, res) {
     if (req.method !== 'GET') return openaiError(res, 405, 'method not allowed', 'invalid_request_error')
     const asked = new URL(req.url ?? '/v1/models', 'http://127.0.0.1')
@@ -1896,9 +2483,21 @@ export function createGateway(options) {
       } })
     }
     const visible = showAll ? annotated : annotated.filter((e) => e.xiom.hidden !== true)
-    const data = healthyOnly ? visible.filter((e) => e.xiom.state !== 'cooling' && e.xiom.state !== 'failing' && e.xiom.state !== 'dead') : visible
+    const explicitData = healthyOnly ? visible.filter((e) => e.xiom.state !== 'cooling' && e.xiom.state !== 'failing' && e.xiom.state !== 'dead') : visible
+    /* 014: 六别名置顶, owned_by=xiom, 注明虚拟模型实际以账本/响应头为准; 开关关闭的别名不列. */
+    const switches = aliasSwitches()
+    const aliasEntries = !switches.global ? [] : INTENT_ALIASES
+      .filter((name) => switches.doc?.aliases?.['xiom/' + name]?.enabled !== false)
+      .map((name) => ({
+        id: 'xiom/' + name, object: 'model', created: 0, owned_by: 'xiom',
+        description: 'XIOM 意图别名（虚拟模型），实际选中模型以响应头 x-xiom-selected-model 与账本为准',
+        xiom: { virtual: true, alias: name, state: 'ok', description: '虚拟模型，实际选中模型以账本为准' },
+      }))
+    const data = [...aliasEntries, ...explicitData]
     return json(res, 200, { ...parsed, data, xiom: {
-      total: annotated.length,
+      total: annotated.length + aliasEntries.length,
+      explicitTotal: annotated.length,
+      aliases: aliasEntries.length,
       shown: data.length,
       hidden: annotated.filter((e) => e.xiom.hidden === true).length,
       cooling: annotated.filter((e) => e.xiom.state === 'cooling').length,
@@ -2033,6 +2632,10 @@ export function createGateway(options) {
   const handler = async (req, res) => {
     state.stats.requests += 1
     const startedAt = Date.now()
+    /* 023 requestId: 每请求一个, 头与错误体/账本共用. */
+    res.xiomRequestId = 'req_' + randomUUID().replace(/-/g, '').slice(0, 24)
+    res.setHeader('x-request-id', res.xiomRequestId)
+    res.setHeader('x-xiom-request-id', res.xiomRequestId)
     const path = new URL(req.url ?? '/', 'http://127.0.0.1').pathname
     /* The caller can disappear at any moment (Esc in a client, app killed); a write to the
        closed socket must not turn into an uncaught exception. */
@@ -2069,6 +2672,15 @@ export function createGateway(options) {
                each one: the tag lives inside the error string the upstream sent. */
             account: trace.account !== undefined && trace.account !== '' ? trace.account : accountTag(trace.error),
             error: trace.error ?? '',
+            requestId: trace.requestId ?? res.xiomRequestId ?? '',
+            alias: trace.alias ?? '',
+            selectedModel: trace.selectedModel ?? '',
+            estimatedCost: trace.estimatedCost ?? null,
+            actualCost: trace.actualCost ?? null,
+            currency: trace.currency ?? '',
+            costBasis: trace.costBasis ?? '',
+            priceSource: trace.priceSource ?? '',
+            degraded: trace.degraded === true,
           })
         } catch { /* the ledger must never break a model call */ }
       }
@@ -2080,6 +2692,8 @@ export function createGateway(options) {
       channels: channelReport(), channelLimits: { failLimit: CHANNEL_FAIL_LIMIT, cooldownMs: CHANNEL_COOLDOWN_MS, perChannel: channelLimits.perChannel, inFlight: channelLoad() },
       contextWindows: typeof options.contextSource === 'function' ? (options.contextSource() === 'none' ? 'unknown' : 'context.json') : (typeof options.contextWindow === 'function' ? 'configured (context.json)' : 'unknown'),
       direct: options.directSummary?.() ?? null,
+      routing: (() => { const sw = aliasSwitches(); return { intentAliasesEnabled: sw.global, responseHeaders: sw.responseHeaders,
+        aliases: Object.fromEntries(INTENT_ALIASES.map((n) => ['xiom/' + n, sw.global && sw.doc?.aliases?.['xiom/' + n]?.enabled !== false])) } })(),
       listen: { host: state.host, port: state.port }, lan: state.host === '0.0.0.0' ? (options.lanAddresses?.() ?? []) : [], limits: { keys: keyring().filter((k) => k?.enabled !== false).length + (state.key === '' ? 0 : 1), maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } })
     if (!state.enabled) { state.stats.failed += 1; return openaiError(res, 503, 'the XIOM gateway is switched off', 'service_unavailable') }
     const identity = identify(req)
@@ -2101,6 +2715,18 @@ export function createGateway(options) {
         try { body = JSON.parse(raw === '' ? '{}' : raw) } catch { state.stats.failed += 1; return openaiError(res, 400, 'body is not JSON', 'invalid_request_error') }
         const problem = chatBodyProblem(body)
         if (problem !== '') { state.stats.failed += 1; return openaiError(res, 400, problem, 'invalid_request_error') }
+        /* Intent aliases are intercepted before routeFor/upstreams.resolve so
+           xiom/* can never be shadowed by a direct upstream named "xiom". */
+        const aliasName = resolveIntentAlias(typeof body.model === 'string' ? body.model : '')
+        if (aliasName !== null) {
+          const withTools = dualTools(flattenToolHistory(body))
+          const withStream = withTools.stream === undefined ? { ...withTools, stream: false } : withTools
+          return await handleAliasChat(req, res, withStream, aliasName, identity)
+        }
+        if (typeof body.model === 'string' && body.model.startsWith('xiom/')) {
+          state.stats.failed += 1
+          return openaiError(res, 404, 'unknown intent alias ' + body.model + '; use xiom/auto, xiom/coding, xiom/fast, xiom/cheap, xiom/subscription or xiom/free', 'model_not_found')
+        }
         /* Too big for the model: refuse or trim here, while the answer is still a sentence. */
         const chatFit = contextFit(body, typeof body.model === 'string' ? body.model : '', 'max_tokens')
         if (chatFit !== null && chatFit.problem !== undefined) { state.stats.failed += 1; return openaiError(res, 400, chatFit.problem, 'invalid_request_error') }
@@ -2141,6 +2767,7 @@ export function createGateway(options) {
           return anthropicError(res, 400, 'body is not JSON')
         }
         if (COUNT_TOKENS_PATHS.has(path)) return json(res, 200, { input_tokens: estimateTokens(body) })
+        if (typeof body.model === 'string' && body.model.startsWith('xiom/')) return await handleMessages(res, body, identity)
         const msgFit = contextFit(body, typeof body.model === 'string' ? body.model : '', 'max_tokens')
         if (msgFit !== null && msgFit.problem !== undefined) { state.stats.failed += 1; return anthropicError(res, 400, msgFit.problem) }
         if (msgFit !== null && msgFit.clamp !== undefined) {
@@ -2159,7 +2786,7 @@ export function createGateway(options) {
           res.setHeader('retry-after', String(msgBusy.retryAfter))
           return anthropicError(res, msgBusy.status, msgBusy.message, 'rate_limit_error')
         }
-        return await handleMessages(res, body)
+        return await handleMessages(res, body, identity)
       }
       if (path === '/v1/models' || path === '/v1/models/') return await handleModels(req, res)
       if (PROXIED.has(path)) return proxy(req, res)
@@ -2169,6 +2796,7 @@ export function createGateway(options) {
         for await (const chunk of req) chunks.push(chunk)
         let body
         try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return openaiError(res, 400, 'body is not JSON') }
+        if (typeof body.model === 'string' && body.model.startsWith('xiom/')) return await handleResponses(req, res, body, identity)
         /* /v1/responses carries the prompt in input (string or item array) and its own budget field. */
         const respText = JSON.stringify(body.input ?? body.messages ?? '')
         const respFit = contextFit(body, typeof body.model === 'string' ? body.model : '', 'max_output_tokens', Math.max(1, Math.ceil(respText.length / 4)))
@@ -2189,7 +2817,7 @@ export function createGateway(options) {
           res.setHeader('retry-after', String(respBusy.retryAfter))
           return openaiError(res, respBusy.status, respBusy.message, respBusy.type)
         }
-        return await handleResponses(req, res, body)
+        return await handleResponses(req, res, body, identity)
       }
       /* Read back or drop a stored response, so a previous_response_id chain is inspectable. */
       if (path.startsWith('/v1/responses/')) {

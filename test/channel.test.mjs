@@ -165,7 +165,7 @@ test('流式失败也会把模型记成 failing（此前只有一次性调用才
 
 test('/v1/models 只列渠道真正能服务的模型（?healthy=1）', async () => {
   const all = await send('/v1/models')
-  assert.equal(all.json.data.length, MODELS.length)
+  assert.equal(all.json.data.length, MODELS.length + 6) /* +6 意图别名 (014) */
   assert.equal(typeof all.json.xiom.channels.dead.coolingForMs, 'number')
   const healthy = await send('/v1/models?healthy=1')
   const ids = healthy.json.data.map((entry) => entry.id)

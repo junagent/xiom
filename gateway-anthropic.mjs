@@ -10,7 +10,7 @@ import { createToolCallTracker } from './tool-calls.mjs'
 /* Everything this layer touches in the host gateway is passed in, explicitly: no hidden closure
    state, so a change here can only break the protocol it owns. */
 export function createAnthropicTranslator(deps) {
-  const { anthropicError, json, chatOnce, chatStream, dualTool, mergeFragment, anthropicThinkingEffort, state } = deps
+  const { anthropicError, json, chatOnce, chatStream, dualTool, mergeFragment, anthropicThinkingEffort, state, executeAlias, resolveIntentAlias, aliasError, setAliasHeaders } = deps
   /*
    * Anthropic's wire differs from OpenAI's in four places that matter here: system is a
    * top-level field, content is always a block array, tools carry input_schema instead of
@@ -134,7 +134,7 @@ export function createAnthropicTranslator(deps) {
     try { const parsed = JSON.parse(String(raw)); return parsed != null && typeof parsed === 'object' ? parsed : {} } catch { return {} }
   }
 
-  function responseFromChat(completion, body, id) {
+  function responseFromChat(completion, body, id, selectedModel = null) {
     const choice = completion?.choices?.[0]
     const message = choice?.message ?? {}
     let text = typeof message.content === 'string'
@@ -151,7 +151,7 @@ export function createAnthropicTranslator(deps) {
     /* Anthropic always returns at least one block; an empty answer becomes empty text. */
     if (content.length === 0) content.push({ type: 'text', text: '' })
     return {
-      id, type: 'message', role: 'assistant', model: body.model, content,
+      id, type: 'message', role: 'assistant', model: selectedModel ?? body.model, content,
       stop_reason: anthropicStopReason(choice?.finish_reason, calls.length > 0),
       stop_sequence: null,
       usage: {
@@ -166,11 +166,20 @@ export function createAnthropicTranslator(deps) {
    * streamed with deltas and closed by index, then one message_delta carries stop_reason and
    * usage. Clients (and the official SDKs) refuse a stream that skips the close or the stop.
    */
-  function streamFromChat(res, chat, body, id) {
-    res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive' })
+  function streamController(res, body, id) {
+    let started = false
+    let selectedModel = body.model
     const send = (event, payload) => { try { res.write('event: ' + event + '\ndata: ' + JSON.stringify({ type: event, ...payload }) + '\n\n') } catch { /* client gone */ } }
-    /* A silent slow channel otherwise looks like a dropped connection mid-tool-call. */
-    const beat = setInterval(() => send('ping', {}), 15000)
+    let beat = null
+    const start = (model = body.model) => {
+      if (started) return
+      started = true
+      selectedModel = model
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store', connection: 'keep-alive' })
+      /* A silent slow channel otherwise looks like a dropped connection mid-tool-call. */
+      beat = setInterval(() => send('ping', {}), 15000)
+      send('message_start', { message: { id, type: 'message', role: 'assistant', model: selectedModel, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })
+    }
     let nextIndex = 0
     let emitted = 0
     let textBlock = null
@@ -191,11 +200,11 @@ export function createAnthropicTranslator(deps) {
       send('content_block_start', { index: textBlock.index, content_block: { type: 'text', text: '' } })
       return textBlock
     }
-    send('message_start', { message: { id, type: 'message', role: 'assistant', model: body.model, content: [], stop_reason: null, stop_sequence: null, usage: { input_tokens: 0, output_tokens: 0 } } })
     const settle = (error) => {
-      clearInterval(beat)
+      start(selectedModel)
+      if (beat !== null) clearInterval(beat)
       if (error !== undefined) {
-        send('error', { error: { type: 'api_error', message: String(error?.message ?? error) } })
+        send('error', { error: { type: 'api_error', message: String(error?.message ?? error), code: 'upstream_error', requestId: String(res.xiomRequestId ?? '') } })
         res.end()
         return
       }
@@ -222,7 +231,7 @@ export function createAnthropicTranslator(deps) {
       send('message_stop', {})
       res.end()
     }
-    chatStream(chat, (event) => {
+    const onEvent = (event) => {
       if (event?.usage) usage = event.usage
       const choice = event?.choices?.[0]
       if (choice?.finish_reason != null) finishReason = choice.finish_reason
@@ -262,10 +271,16 @@ export function createAnthropicTranslator(deps) {
           }
         }
       }
-    }, () => settle(), (error) => settle(error), res)
+    }
+    return { start, onEvent, finish: () => settle(), fail: (error) => settle(error), get started() { return started } }
+  }
+  function streamFromChat(res, chat, body, id) {
+    const controller = streamController(res, body, id)
+    controller.start(body.model)
+    chatStream(chat, controller.onEvent, controller.finish, controller.fail, res)
   }
 
-  async function handleMessages(res, body) {
+  async function handleMessages(res, body, identity = null) {
     if (!Array.isArray(body?.messages) || body.messages.length === 0) {
       state.stats.failed += 1
       return anthropicError(res, 400, 'body.messages must be a non-empty array of { role, content }')
@@ -276,6 +291,40 @@ export function createAnthropicTranslator(deps) {
     }
     const chat = requestFromAnthropic(body)
     const id = 'msg_' + randomUUID().replace(/-/g, '').slice(0, 24)
+    const aliasName = typeof resolveIntentAlias === 'function' ? resolveIntentAlias(body.model) : null
+    if (typeof body.model === 'string' && body.model.startsWith('xiom/') && aliasName === null) {
+      state.stats.failed += 1
+      return anthropicError(res, 404, 'unknown intent alias ' + body.model + '; use xiom/auto, xiom/coding, xiom/fast, xiom/cheap, xiom/subscription or xiom/free', 'not_found_error', 'model_not_found')
+    }
+    if (aliasName !== null && typeof executeAlias === 'function') {
+      const session = { user: typeof body.metadata?.user_id === 'string' ? body.metadata.user_id : '' }
+      if (body.stream !== true) {
+        const outcome = await executeAlias({ res, body: { ...chat, stream: false }, alias: aliasName, identity, session, sink: { mode: 'collect' } })
+        if (!outcome.ok) {
+          if (typeof aliasError === 'function' && ['no_candidate','budget_exceeded','quota_unavailable','risk_excluded','all_cooling_down','price_unknown','alias_disabled'].includes(outcome.error.code)) {
+            return aliasError(res, 'anthropic', outcome.error.code, outcome.error.message)
+          }
+          return anthropicError(res, outcome.error.status, outcome.error.message, outcome.error.status === 429 ? 'rate_limit_error' : 'api_error', outcome.error.code)
+        }
+        setAliasHeaders?.(res, outcome.candidate)
+        return json(res, 200, responseFromChat(outcome.completion, body, id, outcome.candidate.id))
+      }
+      const controller = streamController(res, body, id)
+      const outcome = await executeAlias({ res, body: { ...chat, stream: true }, alias: aliasName, identity, session,
+        sink: { mode: 'collect', onCommit: (candidate) => controller.start(candidate.id), onEvent: controller.onEvent } })
+      if (!outcome.ok) {
+        if (!controller.started) {
+          if (typeof aliasError === 'function' && ['no_candidate','budget_exceeded','quota_unavailable','risk_excluded','all_cooling_down','price_unknown','alias_disabled'].includes(outcome.error.code)) {
+            return aliasError(res, 'anthropic', outcome.error.code, outcome.error.message)
+          }
+          return anthropicError(res, outcome.error.status, outcome.error.message, outcome.error.status === 429 ? 'rate_limit_error' : 'api_error', outcome.error.code)
+        }
+        return controller.fail(new Error(outcome.error.message))
+      }
+      if (!controller.started) controller.start(outcome.candidate.id)
+      if (outcome.interrupted) return controller.fail(new Error(outcome.message || 'stream interrupted'))
+      return controller.finish()
+    }
     if (body.stream !== true) {
       let completion
       try { completion = await chatOnce(chat, res) } catch (error) {

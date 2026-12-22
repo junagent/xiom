@@ -123,6 +123,7 @@ export function createUpstreams(options = {}) {
     const cut = model.indexOf('/')
     if (cut <= 0) return null
     const alias = model.slice(0, cut).toLowerCase()
+    if (alias === 'xiom') return null /* reserved for intent aliases (011) */
     const entry = byAlias(alias)
     if (entry === null || !entry.enabled || entry.baseUrl === '') return null
     const real = model.slice(cut + 1)
@@ -285,6 +286,7 @@ export function createUpstreams(options = {}) {
     const baseUrl = normaliseBase(input.baseUrl ?? input.baseURL ?? input.base_url)
     if (baseUrl === '') throw new Error('填一个 http(s):// 开头的地址')
     const alias = aliasFrom(input)
+    if (alias === 'xiom') throw new Error('别名 xiom 已保留给意图别名 xiom/auto 等，不能注册为直连上游')
     if (!ALIAS_RE.test(alias)) throw new Error('别名只能用 a-z 0-9 - _，以字母或数字开头，最长 32（收到的是「' + alias + '」）')
     if (byAlias(alias) !== null) throw new Error('别名 ' + alias + ' 已经用过')
     const name = text(input.name, 60) || alias
@@ -325,6 +327,7 @@ export function createUpstreams(options = {}) {
     if (patch.name !== undefined) next.name = text(patch.name, 60) || next.name
     if (patch.alias !== undefined || patch.label !== undefined) {
       const alias = aliasFrom(patch)
+      if (alias === 'xiom') throw new Error('别名 xiom 已保留给意图别名 xiom/auto 等，不能注册为直连上游')
       if (!ALIAS_RE.test(alias)) throw new Error('别名只能用 a-z 0-9 - _，以字母或数字开头，最长 32（收到的是「' + alias + '」）')
       const other = byAlias(alias)
       if (other !== null && other.id !== entry.id) throw new Error('别名 ' + alias + ' 已经用过')

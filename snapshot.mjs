@@ -18,7 +18,7 @@ const sha = (text) => createHash('sha256').update(text, 'utf8').digest('hex')
 // process.env.DSH_HOME ?? homedir() while the pack and the usage table use
 // $DSH_HOME (default ~/.dsh). Both are listed so a snapshot covers whichever one the running
 // process actually writes.
-export function defaultFiles(dshHome, home) {
+export function defaultFiles(dshHome, home, dataDir) {
   const aggregateHome = join(home, '.xdpool', 'aggregate.json')
   const aggregateDsh = join(dshHome, '.xdpool', 'aggregate.json')
   const files = [
@@ -27,6 +27,14 @@ export function defaultFiles(dshHome, home) {
     { id: 'usage', label: '渠道策略', path: join(dshHome, '.xdpool', 'channel-usage.json') },
   ]
   if (aggregateDsh !== aggregateHome) files.push({ id: 'aggregate-dsh', label: '聚合渠道（DSH 宿主）', path: aggregateDsh })
+  /* XIOM-owned sidecars join the timeline when the data dir is known: routing
+     guardrails/risk tags (routing.json) and the learned model catalogue.
+     Old snapshot sets simply have no entries for these ids; list/restore of
+     the original three is unaffected. */
+  if (dataDir) {
+    files.push({ id: 'routing', label: '路由护栏', path: join(dataDir, 'routing.json') })
+    files.push({ id: 'catalog', label: '模型目录', path: join(dataDir, 'catalog.json') })
+  }
   return files
 }
 

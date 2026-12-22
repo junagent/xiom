@@ -70,6 +70,16 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
       stream: entry?.stream === true,
       aborted: entry?.aborted === true,
       error: text(entry?.error),
+      /* 022/023: 别名成本与 requestId 入账 (M3 routeTrace 的前置字段, 旧行缺省兼容). */
+      requestId: text(entry?.requestId, 80),
+      alias: text(entry?.alias, 40),
+      selectedModel: text(entry?.selectedModel, 120),
+      estimatedCost: entry?.estimatedCost == null || !Number.isFinite(Number(entry.estimatedCost)) ? null : Number(entry.estimatedCost),
+      actualCost: entry?.actualCost == null || !Number.isFinite(Number(entry.actualCost)) ? null : Number(entry.actualCost),
+      currency: text(entry?.currency, 8),
+      costBasis: text(entry?.costBasis, 20),
+      priceSource: text(entry?.priceSource, 20),
+      degraded: entry?.degraded === true,
     }
   }
 
@@ -341,8 +351,24 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
     return removed
   }
 
+  /** 022 单日累计实际成本: 只数同币种 actualCost, 可按 key/alias 收窄; 旧行无成本不冒充. */
+  function costToday({ currency = '', keyId = '', alias = '', now = Date.now() } = {}) {
+    let total = 0
+    let calls = 0
+    for (const row of readDay(dayKey(now))) {
+      if (row.actualCost === null) continue
+      if (currency !== '' && row.currency !== currency) continue
+      if (keyId !== '' && row.keyId !== keyId) continue
+      if (alias !== '' && row.alias !== alias) continue
+      total += row.actualCost
+      calls += 1
+    }
+    return { total, calls, day: dayKey(now), currency }
+  }
+
   return {
     dir: root,
+    costToday,
     /* keepDays 是取值器而不是快照：Pro 激活后 setKeepDays(3650) 立刻生效，读的人不需要重取对象。 */
     get keepDays() { return keep },
     setKeepDays,

@@ -1,0 +1,364 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+
+/*
+ * routing-config.mjs — XIOM-owned routing configuration sidecar (routing.json).
+ *
+ * settings.json belongs to the pool and is rewritten wholesale, so intent-alias
+ * guardrails, channel risk metadata and per-key budgets live here instead,
+ * next to catalog.json / upstreams.json in the XIOM data directory.
+ * Decisions D1-D8 (2026-12-22): paid fallback off by default, unknown price
+ * fails closed, subscription/free aliases never fall back to paid channels.
+ */
+
+export const INTENT_ALIASES = ['auto', 'coding', 'fast', 'cheap', 'subscription', 'free']
+export const RISK_TAGS = ['official_api', 'subscription_login', 'free_tier', 'terms_unverified', 'avoid_auto', 'manual_only']
+/* Tags that may enter automatic routing without a manual override (spec §9). */
+export const AUTO_SAFE_TAGS = ['official_api', 'subscription_login', 'free_tier']
+
+const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v)
+const bool = (v, dflt) => (typeof v === 'boolean' ? v : dflt)
+const money = (v) => (Number.isFinite(Number(v)) && Number(v) >= 0 && v !== null && v !== '' ? Number(v) : null)
+
+export function defaultGuardrails() {
+  return {
+    allowPaidFallback: false,
+    maxCostPerRequest: null,
+    maxCostPerDay: null,
+    currency: 'CNY',
+    unknownPricePolicy: 'fail_closed',
+    countSubscriptionAsCost: false,
+  }
+}
+
+function normalizeGuardrails(raw, base = defaultGuardrails()) {
+  const src = isObj(raw) ? raw : {}
+  const policy = ['fail_closed', 'allow', 'ask'].includes(src.unknownPricePolicy) ? src.unknownPricePolicy : base.unknownPricePolicy
+  return {
+    ...src,
+    allowPaidFallback: bool(src.allowPaidFallback, base.allowPaidFallback),
+    maxCostPerRequest: src.maxCostPerRequest === undefined ? base.maxCostPerRequest : money(src.maxCostPerRequest),
+    maxCostPerDay: src.maxCostPerDay === undefined ? base.maxCostPerDay : money(src.maxCostPerDay),
+    currency: typeof src.currency === 'string' && src.currency !== '' ? src.currency.slice(0, 8) : base.currency,
+    unknownPricePolicy: policy,
+    countSubscriptionAsCost: bool(src.countSubscriptionAsCost, base.countSubscriptionAsCost),
+  }
+}
+
+function defaultAlias(name) {
+  return {
+    enabled: true,
+    /* Hard rule (spec §5): subscription/free never land on a paid channel. */
+    allowPaidFallback: false,
+    maxCostPerRequest: null,
+    maxCostPerDay: null,
+    allowDowngrade: true,
+    /* D4: coding downgrades need a higher quality floor than the rest. */
+    downgradeMinTier: name === 'coding' ? 3 : 1,
+  }
+}
+
+function normalizeAlias(name, raw) {
+  const base = defaultAlias(name)
+  const src = isObj(raw) ? raw : {}
+  const out = {
+    ...src,
+    enabled: bool(src.enabled, base.enabled),
+    allowPaidFallback: bool(src.allowPaidFallback, base.allowPaidFallback),
+    maxCostPerRequest: src.maxCostPerRequest === undefined ? base.maxCostPerRequest : money(src.maxCostPerRequest),
+    maxCostPerDay: src.maxCostPerDay === undefined ? base.maxCostPerDay : money(src.maxCostPerDay),
+    allowDowngrade: bool(src.allowDowngrade, base.allowDowngrade),
+    downgradeMinTier: Number.isFinite(Number(src.downgradeMinTier)) && src.downgradeMinTier !== undefined
+      ? Math.max(0, Math.round(Number(src.downgradeMinTier))) : base.downgradeMinTier,
+  }
+  if (name === 'subscription' || name === 'free') out.allowPaidFallback = false
+  return out
+}
+
+/* Capability verification levels (XIOM-P0-004/037): unknown is not support. */
+export const CAPABILITY_KEYS = ['modelList', 'minimalRequest', 'toolCall', 'streaming', 'image']
+
+function normalizeCapabilities(raw) {
+  const src = isObj(raw) ? raw : {}
+  const out = { ...src }
+  for (const key of CAPABILITY_KEYS) {
+    const v = src[key]
+    out[key] = isObj(v)
+      ? { status: ['verified', 'failed', 'unknown'].includes(v.status) ? v.status : 'unknown',
+          verifiedAt: Number.isFinite(Number(v.verifiedAt)) && Number(v.verifiedAt) > 0 ? Number(v.verifiedAt) : null }
+      : { status: v === true ? 'verified' : v === false ? 'failed' : 'unknown', verifiedAt: null }
+  }
+  return out
+}
+
+export function normalizeChannelMeta(raw) {
+  const src = isObj(raw) ? raw : {}
+  const riskBasis = typeof src.riskBasis === 'string' ? src.riskBasis : ''
+  let riskTag = RISK_TAGS.includes(src.riskTag) ? src.riskTag : 'terms_unverified'
+  /* XIOM-P0-004: 无依据不得标 official_api — downgrade, never upgrade. */
+  if (riskTag === 'official_api' && riskBasis.trim() === '') riskTag = 'terms_unverified'
+  return {
+    ...src,
+    /* No evidence, no official_api claim: unknown channels start unverified
+       and therefore stay out of automatic routing (spec §9). */
+    riskTag,
+    riskBasis,
+    allowAutoOverride: riskTag === 'manual_only' ? false : bool(src.allowAutoOverride, false),
+    lastVerifiedAt: Number.isFinite(Number(src.lastVerifiedAt)) && Number(src.lastVerifiedAt) > 0 ? Number(src.lastVerifiedAt) : null,
+    /* 分开存储: 能力验证 / 健康统计 / 风险标签互不冒充 (004). */
+    capabilities: normalizeCapabilities(src.capabilities),
+    healthStats: isObj(src.healthStats)
+      ? { success: Math.max(0, Math.round(Number(src.healthStats.success) || 0)),
+          failure: Math.max(0, Math.round(Number(src.healthStats.failure) || 0)),
+          lastOkAt: Number.isFinite(Number(src.healthStats.lastOkAt)) && Number(src.healthStats.lastOkAt) > 0 ? Number(src.healthStats.lastOkAt) : null,
+          lastFailAt: Number.isFinite(Number(src.healthStats.lastFailAt)) && Number(src.healthStats.lastFailAt) > 0 ? Number(src.healthStats.lastFailAt) : null }
+      : { success: 0, failure: 0, lastOkAt: null, lastFailAt: null },
+  }
+}
+
+export function normalizeAudit(raw) {
+  return (Array.isArray(raw) ? raw : []).filter(isObj).map((e) => ({
+    at: Number.isFinite(Number(e.at)) ? Number(e.at) : null,
+    channel: String(e.channel ?? ''),
+    field: String(e.field ?? 'riskTag'),
+    from: e.from ?? null,
+    to: e.to ?? null,
+    actor: String(e.actor ?? 'user'),
+  })).filter((e) => e.channel !== '')
+}
+
+export function defaultRoutingConfig() {
+  const aliases = {}
+  for (const name of INTENT_ALIASES) aliases['xiom/' + name] = defaultAlias(name)
+  return {
+    version: 1,
+    aliases,
+    guardrails: { global: defaultGuardrails(), perKey: {}, perAlias: {} },
+    channelMeta: {},
+    /* 标签变更审计 (004): 时间/渠道/原标签/新标签/操作者. */
+    audit: [],
+    /* 用户自填价格 (008, D1 长尾): prices.mjs createPriceTable 消费. */
+    prices: [],
+    /* XIOM-P0-025 功能开关: 异常时关回显式模型/旧路由链, 不静默改道. */
+    features: { intentAliases: true, responseHeaders: true },
+  }
+}
+
+/** Merge a parsed document over defaults; unknown fields survive for forward compat. */
+export function normalizeRoutingConfig(raw) {
+  const src = isObj(raw) ? raw : {}
+  const out = { ...src, ...defaultRoutingConfig() }
+  out.version = Number.isFinite(Number(src.version)) && Number(src.version) > 0 ? Math.round(Number(src.version)) : 1
+  const rawAliases = isObj(src.aliases) ? src.aliases : {}
+  for (const name of INTENT_ALIASES) {
+    out.aliases['xiom/' + name] = normalizeAlias(name, rawAliases['xiom/' + name] ?? rawAliases[name])
+  }
+  for (const [key, value] of Object.entries(rawAliases)) {
+    if (!(key in out.aliases)) out.aliases[key] = value
+  }
+  const g = isObj(src.guardrails) ? src.guardrails : {}
+  /* keyGuardrails accepted as an input alias for guardrails.perKey. */
+  const perKeyRaw = { ...(isObj(src.keyGuardrails) ? src.keyGuardrails : {}), ...(isObj(g.perKey) ? g.perKey : {}) }
+  /* perKey/perAlias are partial overrides: absent fields must not drag the
+     strictest-wins merge to defaults the user never set. */
+  const partial = (v) => {
+    const src = isObj(v) ? v : {}
+    const out = { ...src }
+    if (typeof src.allowPaidFallback !== 'boolean') delete out.allowPaidFallback
+    if (src.maxCostPerRequest !== undefined) out.maxCostPerRequest = money(src.maxCostPerRequest)
+    if (src.maxCostPerDay !== undefined) out.maxCostPerDay = money(src.maxCostPerDay)
+    if (!['fail_closed', 'allow', 'ask'].includes(src.unknownPricePolicy)) delete out.unknownPricePolicy
+    if (typeof src.countSubscriptionAsCost !== 'boolean') delete out.countSubscriptionAsCost
+    if (typeof src.currency !== 'string' || src.currency === '') delete out.currency
+    else out.currency = src.currency.slice(0, 8)
+    return out
+  }
+  out.guardrails = {
+    global: normalizeGuardrails(g.global),
+    perKey: Object.fromEntries(Object.entries(perKeyRaw).map(([k, v]) => [k, partial(v)])),
+    perAlias: Object.fromEntries(Object.entries(isObj(g.perAlias) ? g.perAlias : {}).map(([k, v]) => [k, partial(v)])),
+  }
+  delete out.keyGuardrails
+  out.channelMeta = Object.fromEntries(
+    Object.entries(isObj(src.channelMeta) ? src.channelMeta : {}).map(([k, v]) => [k, normalizeChannelMeta(v)]),
+  )
+  out.audit = normalizeAudit(src.audit)
+  out.prices = Array.isArray(src.prices) ? src.prices.filter(isObj) : []
+  const f = isObj(src.features) ? src.features : {}
+  out.features = {
+    intentAliases: bool(f.intentAliases, src.aliases?.enabled !== false),
+    responseHeaders: bool(f.responseHeaders, true),
+  }
+  return out
+}
+
+/**
+ * Strictest-wins merge of global / per-key / per-alias guardrails (spec §6):
+ * paid fallback is off if any layer says off; money caps take the minimum set.
+ */
+export function effectiveGuardrails(config, { alias = '', keyId = '' } = {}) {
+  const cfg = normalizeRoutingConfig(config)
+  const layers = [cfg.guardrails.global]
+  if (keyId && cfg.guardrails.perKey[keyId]) layers.push(cfg.guardrails.perKey[keyId])
+  const aliasKey = alias.startsWith('xiom/') ? alias : 'xiom/' + alias
+  if (cfg.guardrails.perAlias[aliasKey]) layers.push(cfg.guardrails.perAlias[aliasKey])
+  const aliasCfg = cfg.aliases[aliasKey]
+  const cap = (field) => {
+    const set = layers.map((l) => l[field]).filter((v) => v !== null && v !== undefined)
+    if (aliasCfg && aliasCfg[field] !== null && aliasCfg[field] !== undefined) set.push(aliasCfg[field])
+    return set.length === 0 ? null : Math.min(...set)
+  }
+  const name = aliasKey.slice(5)
+  /* XIOM-P0-007 currency: 层间币种不一致时金额不可比 — 不换算冒充,
+     标 currencyMismatch 并强制 fail_closed, 上限仍取最小数值供轨迹展示. */
+  const currencies = [...new Set(layers.map((l) => l.currency).filter(Boolean))]
+  const currencyMismatch = currencies.length > 1
+  return {
+    allowPaidFallback: name === 'subscription' || name === 'free'
+      ? false
+      : layers.every((l) => l.allowPaidFallback !== false) && layers[0].allowPaidFallback === true
+        && (aliasCfg ? aliasCfg.allowPaidFallback === true : true),
+    maxCostPerRequest: cap('maxCostPerRequest'),
+    maxCostPerDay: cap('maxCostPerDay'),
+    currency: cfg.guardrails.global.currency,
+    currencyMismatch,
+    unknownPricePolicy: currencyMismatch || layers.some((l) => l.unknownPricePolicy === 'fail_closed')
+      ? 'fail_closed' : (layers.map((l) => l.unknownPricePolicy).filter(Boolean).pop() ?? 'fail_closed'),
+    countSubscriptionAsCost: layers.some((l) => l.countSubscriptionAsCost === true),
+  }
+}
+
+/** 生效护栏摘要, 供 M3 轨迹 guardrail 字段直接落账 (007). */
+export function guardrailSummary(effective) {
+  const e = isObj(effective) ? effective : {}
+  return {
+    allowPaidFallback: e.allowPaidFallback === true,
+    maxCostPerRequest: e.maxCostPerRequest ?? null,
+    maxCostPerDay: e.maxCostPerDay ?? null,
+    currency: e.currency ?? 'CNY',
+    currencyMismatch: e.currencyMismatch === true,
+    unknownPricePolicy: e.unknownPricePolicy ?? 'fail_closed',
+    countSubscriptionAsCost: e.countSubscriptionAsCost === true,
+  }
+}
+
+/** 025 诊断摘要: 只带开关/护栏/标签状态, 不带密钥、prompt、perKey 标识与 riskBasis 原文. */
+export function routingDiagnosticsSummary(raw) {
+  const cfg = normalizeRoutingConfig(raw)
+  const aliases = {}
+  for (const name of INTENT_ALIASES) aliases['xiom/' + name] = cfg.aliases['xiom/' + name]?.enabled !== false
+  const channels = Object.entries(cfg.channelMeta).map(([channel, meta]) => ({
+    channel, riskTag: meta.riskTag, allowAutoOverride: meta.allowAutoOverride,
+    lastVerifiedAt: meta.lastVerifiedAt,
+    capabilities: Object.fromEntries(Object.entries(meta.capabilities ?? {}).map(([k, v]) => [k, v?.status ?? 'unknown'])),
+  }))
+  return {
+    version: cfg.version,
+    features: { ...cfg.features },
+    aliases,
+    guardrails: {
+      global: guardrailSummary({ ...cfg.guardrails.global, currencyMismatch: false }),
+      perAlias: Object.fromEntries(Object.entries(cfg.guardrails.perAlias).map(([k, v]) => [k, { ...v }])),
+      perKeyCount: Object.keys(cfg.guardrails.perKey).length,
+    },
+    channels,
+    auditEntries: cfg.audit.length,
+    userPrices: cfg.prices.length,
+  }
+}
+
+export function createRoutingConfig({ file, dataDir, log = () => {} } = {}) {
+  const path = String(file ?? (dataDir ? join(String(dataDir), 'routing.json') : ''))
+  let doc = defaultRoutingConfig()
+
+  function load() {
+    if (path === '' || !existsSync(path)) return doc
+    let raw = ''
+    try { raw = readFileSync(path, 'utf8') } catch { return doc }
+    try {
+      doc = normalizeRoutingConfig(JSON.parse(raw))
+    } catch {
+      /* Same contract as catalog.json: keep the broken bytes, start from defaults. */
+      try { writeFileSync(path + '.broken', raw) } catch { /* ignore */ }
+      log('routing config was unreadable, starting from defaults')
+      doc = defaultRoutingConfig()
+    }
+    return doc
+  }
+
+  function save() {
+    if (path === '') return false
+    try {
+      mkdirSync(dirname(path), { recursive: true })
+      const tmp = path + '.tmp'
+      writeFileSync(tmp, JSON.stringify(doc, null, 2))
+      renameSync(tmp, path)
+      return true
+    } catch (error) {
+      log('routing config save failed: ' + String(error?.message ?? error))
+      return false
+    }
+  }
+
+  load()
+
+  return {
+    file: path,
+    get: () => doc,
+    reload: load,
+    save,
+    /** Shallow-merge a patch over the current document, normalize, persist atomically. */
+    update(patch = {}) {
+      const src = isObj(patch) ? patch : {}
+      doc = normalizeRoutingConfig({
+        ...doc,
+        ...src,
+        aliases: { ...doc.aliases, ...(isObj(src.aliases) ? src.aliases : {}) },
+        guardrails: {
+          global: { ...doc.guardrails.global, ...(isObj(src.guardrails?.global) ? src.guardrails.global : {}) },
+          perKey: { ...doc.guardrails.perKey, ...(isObj(src.guardrails?.perKey) ? src.guardrails.perKey : {}) },
+          perAlias: { ...doc.guardrails.perAlias, ...(isObj(src.guardrails?.perAlias) ? src.guardrails.perAlias : {}) },
+        },
+        channelMeta: { ...doc.channelMeta, ...(isObj(src.channelMeta) ? src.channelMeta : {}) },
+        audit: Array.isArray(src.audit) ? src.audit : doc.audit,
+        prices: Array.isArray(src.prices) ? src.prices : doc.prices,
+        features: { ...doc.features, ...(isObj(src.features) ? src.features : {}) },
+      })
+      save()
+      return doc
+    },
+    aliasConfig(name) {
+      const key = String(name ?? '').startsWith('xiom/') ? String(name) : 'xiom/' + String(name ?? '')
+      return doc.aliases[key] ?? null
+    },
+    channelMetaOf(channelId) {
+      return doc.channelMeta[String(channelId ?? '')] ?? normalizeChannelMeta(null)
+    },
+    /**
+     * XIOM-P0-004: 写渠道元数据, riskTag / allowAutoOverride 变更写审计.
+     * manual_only 不可开启自动路由 (009), official_api 无依据降级.
+     */
+    setChannelMeta(channelId, patch = {}, { actor = 'user', now = Date.now() } = {}) {
+      const id = String(channelId ?? '')
+      if (id === '') return null
+      const before = this.channelMetaOf(id)
+      const after = normalizeChannelMeta({ ...before, ...(isObj(patch) ? patch : {}) })
+      const entries = []
+      if (after.riskTag !== before.riskTag) {
+        entries.push({ at: now, channel: id, field: 'riskTag', from: before.riskTag, to: after.riskTag, actor })
+      }
+      if (after.allowAutoOverride !== before.allowAutoOverride) {
+        entries.push({ at: now, channel: id, field: 'allowAutoOverride', from: before.allowAutoOverride, to: after.allowAutoOverride, actor })
+      }
+      doc = normalizeRoutingConfig({
+        ...doc,
+        channelMeta: { ...doc.channelMeta, [id]: after },
+        audit: [...doc.audit, ...entries].slice(-500),
+      })
+      save()
+      return doc.channelMeta[id]
+    },
+    auditLog: () => [...doc.audit],
+    effectiveGuardrails: (opts) => effectiveGuardrails(doc, opts),
+  }
+}

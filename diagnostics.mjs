@@ -192,6 +192,7 @@ export function readmeText(stamp = '') {
     '  upstreams.json   通用上游登记（脱敏）',
     '  catalog.json     模型目录与体检结果',
     '  ledger.json      最近的用量账本（只有元数据，不含对话正文）',
+    '  routing.json     意图别名开关/护栏/风险标签摘要（不含密钥与 prompt）',
     '  logs/*.log       最近几天的日志尾部（本来就是脱敏写入的）',
     '',
     '不想带日志时，生成时选「不含日志」，logs/ 目录就不会出现。',
