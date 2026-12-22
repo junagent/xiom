@@ -25,8 +25,12 @@ const completion = (message, finish = 'stop') => ({
   usage: { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 },
 })
 
-export async function startStubRelay() {
-  const state = { hits: 0, aborted: 0, bodies: [], models: ['stub:chat', 'stub:tools', 'stub:parallel', 'stub:think', 'stub:slow', 'stub:cached'] }
+/* M5 044: 可选 script 与 channel-stub 同口径 (状态序列/延迟/usage:null/
+   流式分块/首块后断流/hang/toolCalls), 默认无 script 时行为与旧版一致。
+   state.calls[model] 计数供负向断言。 */
+export async function startStubRelay({ script = {}, models: extraModels = [] } = {}) {
+  const state = { hits: 0, aborted: 0, bodies: [], calls: {}, hanging: new Set(), models: ['stub:chat', 'stub:tools', 'stub:parallel', 'stub:think', 'stub:slow', 'stub:cached', ...extraModels, ...Object.keys(script)] }
+  const cursors = {}
   const server = createServer((req, res) => {
     if (req.method === 'GET' && req.url === '/v1/models') {
       const body = JSON.stringify({ object: 'list', data: state.models.map((id) => ({ id, object: 'model', owned_by: 'stub' })) })
@@ -45,7 +49,50 @@ export async function startStubRelay() {
       let body = {}
       try { body = JSON.parse(raw === '' ? '{}' : raw) } catch { body = {} }
       const model = String(body.model ?? '')
+      state.calls[model] = (state.calls[model] ?? 0) + 1
       state.bodies.push(body)
+      if (script[model] !== undefined) {
+        const list = Array.isArray(script[model]) ? script[model] : [script[model]]
+        const at = Math.min(cursors[model] ?? 0, list.length - 1)
+        cursors[model] = (cursors[model] ?? 0) + 1
+        const step = list[at] ?? {}
+        const run = async () => {
+          if (step.hang === true) { state.hanging.add(res.socket); return }
+          if (Number(step.status) >= 400) {
+            const payload = JSON.stringify({ error: { message: step.message ?? ('scripted ' + step.status + ' on ' + model), type: step.errorType ?? 'upstream_error', code: step.errorCode ?? 'upstream_error' } })
+            res.writeHead(Number(step.status), { 'content-type': 'application/json', ...(step.headers ?? {}) })
+            return res.end(payload)
+          }
+          const usage = step.usage === null ? null : (step.usage ?? { prompt_tokens: 7, completion_tokens: 3, total_tokens: 10 })
+          const finish = step.finishReason ?? (Array.isArray(step.toolCalls) ? 'tool_calls' : 'stop')
+          if (body.stream !== true) {
+            const payload = JSON.stringify({ id: 'chatcmpl-stub', object: 'chat.completion', created: 1700000000, model,
+              choices: [{ index: 0, message: { role: 'assistant', content: step.content ?? '契约测试通过',
+                ...(Array.isArray(step.toolCalls) ? { tool_calls: step.toolCalls } : {}) }, finish_reason: finish }],
+              ...(usage === null ? {} : { usage }) })
+            res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) })
+            return res.end(payload)
+          }
+          res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' })
+          const pieces = Array.isArray(step.chunks) && step.chunks.length > 0 ? step.chunks : [step.content ?? '契约测试通过']
+          for (let i = 0; i < pieces.length; i += 1) {
+            const delta = Array.isArray(step.toolCalls) && i === 0
+              ? { content: pieces[i], tool_calls: step.toolCalls } : { content: pieces[i], tool_calls: [] }
+            res.write(frame({ id: 'chatcmpl-stub', object: 'chat.completion.chunk', model, choices: [{ index: 0, delta, finish_reason: null }] }))
+            const cutAfter = step.disconnectAfterFirst === true ? 1 : Number(step.disconnectAfterChunks)
+            if (Number.isFinite(cutAfter) && cutAfter > 0 && i + 1 >= cutAfter) {
+              setTimeout(() => res.socket?.destroy(), 40); return
+            }
+            if (Number(step.chunkDelayMs) > 0) await new Promise((r) => setTimeout(r, Number(step.chunkDelayMs)))
+          }
+          res.write(frame({ id: 'chatcmpl-stub', object: 'chat.completion.chunk', model,
+            choices: [{ index: 0, delta: {}, finish_reason: finish }], ...(usage === null ? {} : { usage }) }))
+          res.write('data: [DONE]\n\n')
+          res.end()
+        }
+        if (Number(step.delayMs) > 0) setTimeout(run, Number(step.delayMs)); else run()
+        return
+      }
       const streaming = body.stream === true
       res.on('close', () => { if (!res.writableEnded) state.aborted += 1 })
 
@@ -169,6 +216,9 @@ export async function startStubRelay() {
   return {
     port: server.address().port,
     state,
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    close: () => new Promise((resolve) => {
+      for (const socket of state.hanging) { try { socket.destroy() } catch { /* gone */ } }
+      server.close(() => resolve())
+    }),
   }
 }

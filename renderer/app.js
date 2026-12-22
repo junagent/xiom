@@ -1716,6 +1716,16 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
         aliases[card.id] = { enabled: v }
         aliasPost('/xiom/routing/settings', { aliases }, card.id + (v ? ' 已启用。' : ' 已停用。'))
       }))
+      /* 047 文案/行为核对: 生效付费许可 = 全局 AND 每别名, 只开全局不生效,
+         故每别名也要有开关; subscription/free 硬关, 不给假开关。 */
+      if (card.id !== 'xiom/subscription' && card.id !== 'xiom/free') {
+        row.appendChild(aliasCheck(c, '允许付费', cfg.allowPaidFallback === true, (v) => {
+          const aliases = {}
+          aliases[card.id] = { allowPaidFallback: v }
+          aliasPost('/xiom/routing/settings', { aliases },
+            card.id + (v ? ' 已允许付费 fallback（仍需全局开关同时开启）。' : ' 已禁止付费 fallback。'))
+        }))
+      }
       row.appendChild(snapButton('复制', false, () => {
         try { void navigator.clipboard.writeText(card.id) } catch (e) {}
         aliasShow('已复制 ' + card.id)
@@ -1749,7 +1759,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     policyWrap.appendChild(snapEl('span', '', '价格未知'))
     const policy = snapEl('select', 'height:23px;border-radius:6px;border:1px solid ' + c.line + ';background:' + c.btn + ';color:' + c.fg + ';font:11.5px/1.4 system-ui,sans-serif')
     policy.setAttribute('aria-label', '价格未知策略')
-    for (const [v, label] of [['fail_closed', '拦截（fail-closed）'], ['allow', '放行'], ['ask', '询问']]) {
+    for (const [v, label] of [['fail_closed', '拦截（fail-closed）'], ['allow', '放行'], ['ask', '询问（当前按拦截）']]) {
       const opt = snapEl('option', '', label)
       opt.value = v
       if ((g.unknownPricePolicy || 'fail_closed') === v) opt.selected = true

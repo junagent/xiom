@@ -1984,6 +1984,16 @@ export function createGateway(options) {
         Number(options.aliasAttemptTimeoutMs ?? (streaming ? FIRST_BYTE_TIMEOUT_MS : NONSTREAM_TIMEOUT_MS)),
         deadline - Date.now()))
       const finish = (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
+      /* 044/AC-10/11: 本 attempt 的占位行已在 trace.attempts 里 (executeAlias
+         预推), 响应结束前就地更新, 账本 finish 写入时 attempts 才完整。 */
+      const markAttempt = (status, ok, error = '') => {
+        const rows = traceOf(res).attempts
+        const row = Array.isArray(rows) ? rows[rows.length - 1] : null
+        if (row && row.model === candidate.id) {
+          row.status = status; row.ok = ok; row.ms = Date.now() - started
+          if (error !== '') row.error = String(error).slice(0, 160)
+        }
+      }
       const fail = (message, status = 502, retryable = true) => {
         markModelFail(candidate.id, message, false, status)
         if (!committed) return finish({ ok: false, status, message, retryable, ms: Date.now() - started })
@@ -1991,6 +2001,7 @@ export function createGateway(options) {
            the client stream, never switch (019). */
         traceOf(res).streamInterrupted = true
         traceOf(res).error = String(message).slice(0, 200)
+        markAttempt(status, false, message)
         state.stats.failed += 1
         if (sink.collect === true) return finish({ ok: true, interrupted: true, status, message, ms: Date.now() - started })
         if (!res.destroyed && !res.writableEnded) {
@@ -2037,6 +2048,7 @@ export function createGateway(options) {
               return finish({ ok: true, status: 200, completion, ms: Date.now() - started })
             }
             setAliasHeaders(res, candidate)
+            markAttempt(200, true)
             if (!res.destroyed) {
               res.writeHead(200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(outText) })
               res.end(outText)
@@ -2110,6 +2122,7 @@ export function createGateway(options) {
               applyUsage(traceOf(res), usageOf(text))
               sink.onUsage?.()
               setAliasHeaders(res, candidate)
+              markAttempt(200, true)
               if (sink.collect === true) {
                 sink.onCommit?.(candidate)
                 try {
@@ -2133,6 +2146,7 @@ export function createGateway(options) {
           if (tail !== '' && sink.collect !== true && !res.destroyed) res.write(tail)
           applyUsage(traceOf(res), usageOf(tailWindow))
           sink.onUsage?.()
+          markAttempt(200, true)
           if (sink.collect !== true && !res.destroyed && !res.writableEnded) res.end()
           finish({ ok: true, status: 200, ms: Date.now() - started })
         })
@@ -2328,6 +2342,11 @@ export function createGateway(options) {
     const maxAttempts = Math.max(1, Math.min(5, Number(options.aliasMaxAttempts ?? 3) || 3))
     const deadline = Date.now() + Number(options.aliasTotalTimeoutMs ?? TOTAL_TIMEOUT_MS)
     const attempts = []
+    /* 044/AC-11: trace.attempts 与 attempts 同引用先挂上 — 非流式 attempt
+       在 executeAlias 续跑前就 res.end(), 账本 finish 写入时必须已能看到
+       完整 attempts, 不能只剩默认的单条。fallbackReason 同理在下一
+       attempt 开始前预写 (见循环内)。 */
+    trace.attempts = attempts
     let last = null
     for (const candidate of plan.ranked.slice(0, maxAttempts)) {
       if (Date.now() >= deadline || res.destroyed || res.writableEnded) break
@@ -2344,6 +2363,7 @@ export function createGateway(options) {
       trace.costBasis = candidate.costBasis ?? ''
       trace.priceSource = candidate.priceSource ?? null
       trace.inputTokens = 0; trace.outputTokens = 0; trace.cachedTokens = 0; trace.reasoningTokens = 0
+      if (attempts.length > 0) trace.fallbackReason = 'attempt_' + attempts.length + '_http_' + (attempts[attempts.length - 1]?.status || 'network')
       /* 逐候选占 per-channel 并发槽: 忙则换候选, 不把忙渠道记成模型失败. */
       const slot = await enterChannelSlot(candidate.id, res)
       if (slot !== null && slot.release === undefined) {
@@ -2357,6 +2377,8 @@ export function createGateway(options) {
         ? { day: dayKeyOf(), currency: guardrails.currency, keyId: identity?.id ?? '', alias, amount: Number(candidate.estimatedCost) }
         : null
       if (reservation) dailyReservations.push(reservation)
+      const attemptRow = { model: candidate.id, channel: candidate.channel ?? '', status: 0, ok: false, ms: 0 }
+      attempts.push(attemptRow)
       let outcome
       let actualRecorded = false
       const recordActual = (usageOverride = null) => {
@@ -2390,7 +2412,8 @@ export function createGateway(options) {
         }
         slot?.release?.()
       }
-      attempts.push({ model: candidate.id, channel: candidate.channel ?? '', status: outcome.status, ok: outcome.ok, ms: outcome.ms, ...(outcome.ok && !outcome.interrupted ? {} : { error: String(outcome.message ?? '').slice(0, 160) }) })
+      Object.assign(attemptRow, { status: outcome.status, ok: outcome.ok, ms: outcome.ms,
+        ...(outcome.ok && !outcome.interrupted ? {} : { error: String(outcome.message ?? '').slice(0, 160) }) })
       trace.attempts = attempts
       if (outcome.ok) {
         if (attempts.length > 1) trace.fallbackReason = 'attempt_' + (attempts.length - 1) + '_http_' + (attempts[attempts.length - 2]?.status || 'network')

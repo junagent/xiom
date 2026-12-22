@@ -319,3 +319,36 @@ export function securityPosture({ host = '127.0.0.1', port = 8326, sealAvailable
     ],
   }
 }
+
+/* ---- 048 宣称口径 ----------------------------------------------------------
+ * 对外数字只有三种合法说法, 混用即夸大:
+ * 1. 「最近 7 天验证通过 N 个渠道（截至 YYYY-MM-DD）」——只数
+ *    lastVerifiedAt 在窗口内的渠道, 日期必注;
+ * 2. 目录/登录入口/聚合厂商数一律称「收录 N 家」, 不称可用/已验证;
+ * 3. 中文覆盖单列, 不并入验证通过数, 也不用它暗示全部渠道可用。
+ * 标签变更从 audit 原样列出, 供更新说明引用。未验证渠道不进任何
+ * 「可用」表述; 本函数不产生「免费 Token」类标题文案。 */
+export function channelClaimSummary({ doc = null, catalogued = null, chineseCoverage = null, now = Date.now() } = {}) {
+  const metas = Object.entries(doc?.channelMeta ?? {})
+    .map(([channel, raw]) => ({ channel, ...normalizeChannelMeta(raw) }))
+  const verified = metas.filter((m) => m.lastVerifiedAt !== null && now - m.lastVerifiedAt <= VERIFY_EXPIRE_DAYS * DAY_MS && m.lastVerifiedAt <= now)
+  const asOf = dateLabel(now)
+  const labelChanges = (Array.isArray(doc?.audit) ? doc.audit : [])
+    .filter((e) => e && (e.field === 'riskTag' || e.field === 'allowAutoOverride'))
+    .map((e) => ({ at: e.at ?? null, channel: String(e.channel ?? ''), field: e.field, from: e.from ?? null, to: e.to ?? null }))
+  return {
+    asOf,
+    verifiedWithin7d: verified.length,
+    verifiedChannels: verified.map((m) => m.channel).sort(),
+    verifiedClaim: '最近 7 天验证通过 ' + verified.length + ' 个渠道（截至 ' + asOf + '）',
+    catalogued: Number.isFinite(Number(catalogued)) && catalogued !== null ? Number(catalogued) : null,
+    cataloguedClaim: Number.isFinite(Number(catalogued)) && catalogued !== null
+      ? '目录收录 ' + Number(catalogued) + ' 家（收录不等于已验证可用）' : null,
+    chineseCoverage: Number.isFinite(Number(chineseCoverage)) && chineseCoverage !== null ? Number(chineseCoverage) : null,
+    chineseClaim: Number.isFinite(Number(chineseCoverage)) && chineseCoverage !== null
+      ? '中文覆盖单列：' + Number(chineseCoverage) + ' 家（与验证通过数分开计）' : null,
+    labelChanges,
+    unsignedInstaller: true,
+    unsignedClaim: '安装包未签名，Windows SmartScreen 会提示未知发布者；请比对 SHA256SUMS.txt 或从源码构建。',
+  }
+}
