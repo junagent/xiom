@@ -58,7 +58,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | `/v1/embeddings` | POST | **501** | 见 4.1：当前没有向量渠道，明确拒绝而不是假成功；可插拔真实向量服务 |
 | `/health` | GET | 可用 | `{ok, models, responses, messages, store, embeddings, modelHealth, channels, channelLimits, timeouts, listen, lan, limits}` |
 
-**思考挡位**：`/v1/responses` 的 `reasoning.effort`，以及 Anthropic `/v1/messages` 的 `thinking.budget_tokens`（≤2048→low、≤10240→medium、≤32768→high、更大→max），都会翻成上游的 `reasoning_effort`；`none`/`off` 则一个字段都不发。回包里回显 `reasoning: {effort, summary: null}`。详见 6.8。
+**思考挡位**：`/v1/responses` 的 `reasoning.effort`，以及 Anthropic `/v1/messages` 的 `thinking.budget_tokens`（≤2048→low、≤10240→medium、≤32768→high、更大→max），都会翻成上游的 `reasoning_effort`；`none`/`off` 则一个字段都不发。回包里回显 `reasoning: {effort, summary: null}`。
 Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic 客户端指到 `http://127.0.0.1:8326`）+ 网关 key 即可。托盘菜单里可一键复制 `/v1/responses`、`/v1/messages` 示例。
 
 ### 3.1 通用上游：用你自己的 API（不依赖账号池的模型来源）
@@ -157,8 +157,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 「用量账本」只记**元数据**（模型、渠道、密钥、耗时、token、状态、错误摘要），**不记对话正文**；账本与模型目录都不在「备份」导出范围内（备份是池子的配置，这两样是宿主的副产物）。
 - 流式调用只学到 token 与延迟；「支持工具 / 只推理」这两个能力标记来自**非流式**答复（上游每帧会重复发完整工具名，流式解析故意保守，不去猜）。
 - 体检失败**一次**即进 10 分钟冷却（真实调用要连续失败两次才冷却）：体检是一次刻意的测量，不该等第二次证据。
-- 思考挡位在**不受支持时会静默退化**：上游对不认识的 `reasoning_effort` 不报错，只回落到它自己的默认值（实测 `zzz-nonsense` 与不传几乎一致）。所以「同步到 DSH」只写有依据的挡位。
-- 「同步到 DSH」改的是 DeepSeek Harness 的 profile，**必须重启 DSH 才生效**（XIOM 不会替你重启，那会杀掉正在跑的会话）；名单随池子当前暴露的模型波动（实测在 40 与 70 之间），重启 XIOM 会自动重同步一次。
+- 思考挡位在**不受支持时会静默退化**：上游对不认识的 `reasoning_effort` 不报错，只回落到它自己的默认值（实测 `zzz-nonsense` 与不传几乎一致）。所以 XIOM 只转发有依据的挡位，不去猜。
 - 账本按天一个文件、保留 30 天；模型目录与账本都是本机明文文件，不加密（里面没有凭据）。
 - 请求体上限 **32 MiB**（`XIOM_GATEWAY_MAX_BODY_MB` 可改）：超过的请求立刻回 `413`，说清上限与怎么调，不会把进程顶住、也不会被转发给上游。`GET /health` 的 `limits.maxBodyBytes` 公布当前值（字节）。
 - 回包也有上限：非流式 **64 MiB**（`XIOM_GATEWAY_MAX_REPLY_MB` 可改，超出回 `502`），流式缓冲与模型列表/体检回包各 **8 MiB**。转发请求时不带客户端的 `accept-encoding`（上游因此不会回 gzip），重建过的流式应答不转发上游的 `content-length`。
@@ -166,8 +165,6 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 渠道熔断是**本机进程内**的判断（内存计数 + 目录冷却），重启 XIOM 会清掉失败计数（冷却截止时间仍在目录里）。
 - 渠道熔断按「模型名的渠道前缀」归并，所以同一个渠道的不同账号共享这一个开关；它**不区分是哪个账号坏了** —— 账号级证据由下面的「凭据哨兵」与账本的 `accounts` 列补上（见 6.10）。
 - 凭据哨兵**只读** `channel-pack/state.json`、只按 `expiresAt` 算天数，不猜测、不自动刷新、不外推；没有 `expiresAt` 的账号记为「无期限」，不当作健康也不当作过期。
-- 回写监测只自动修「挡位全丢」这一种形状（见 6.11）：你手工删掉几个模型、或手工加模型，XIOM **不会**把它们加回去，只在面板上标「磁盘上被手工改过，XIOM 不覆盖」。
-- 自动补回一次启动最多 3 次；用完之后要手动点「同步到 DSH」，否则 DSH 那边会一直停留在旧表上。
 - 「整个渠道无凭据可用」只在**该渠道所有账号都已过期**时成立：一个渠道有 2 个账号、坏 1 个仍然算健康（池子会自动换号）。
 
 ### 4.8 上下文兜底的三个前提
@@ -190,11 +187,9 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 | `%APPDATA%\XIOM\xiom\snapshots\<fileId>\*.json` | 配置快照（每个含 full content + sha256） | 宿主（`snapshot.mjs`） |
 | `<桌面>\XIOM-诊断-YYYYMMDD-HHMMSS.zip` | 诊断包（脱敏，见 3.3） | 宿主按需生成 |
 | `%APPDATA%\XIOM\xiom\usage\usage-YYYY-MM-DD.jsonl` | 用量账本，一天一个文件，每行一次调用（无对话正文），保留 30 天 | 宿主（`usage.mjs`） |
-| `%APPDATA%\XIOM\xiom\dsh-sync.json` | 上次写进 DSH profile 的模型 id 清单、模型数、带挡位条数、写入口（`auto`/`manual`/`drift`） | 宿主（回写监测用，见 6.11） |
 | `%APPDATA%\XIOM\xiom\catalog.json` | 模型能力目录：实测延迟、成功/失败数、工具/只推理标记、别名/收藏/隐藏、冷却截止 | 宿主（`catalog.mjs`） |
 | `C:\Users\16400\.xdpool\aggregate.json` | 聚合渠道 store（池子真正读的那份） | 池子 |
 | `C:\Users\16400\.dsh\.xdpool\aggregate.json` | 聚合渠道（DSH 宿主那一侧的另一份，XIOM 不读，仅快照） | 池子 |
-| `C:\Users\16400\.dsh\profiles\desktop\cordis.patch.yml` | DSH 的 profile：`llm-pi-ai` 里 `xiom` provider 的模型表（上下文/最大输出/思考挡位） | DSH 自己写；「同步到 DSH」只重写其中 `models:` 一段，写前备份 `.bak-xiom-models` |
 | `C:\Users\16400\.dsh\channel-pack\state.json` | 账号索引（9 个账号，含各自 `expiresAt`） | channel-pack（XIOM **只读**，见 6.10） |
 | `C:\Users\16400\.dsh\.xdpool\channel-usage.json` | 每渠道调度策略 | 池子 |
 | `C:\Users\16400\.dsh\.credentials.yaml` | 真实凭据（records + legacy refs） | channel-pack |
@@ -233,16 +228,6 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 目录跨重启保留（`catalog.json`，写入 500ms 防抖 + 原子替换）；重启后仍在冷却窗口内的模型会被自动重新置为冷却。
 - 与网关健康表的关系：健康表在内存里（`/v1/models` 的 `xiom.state` 与 `?healthy=1` 用它），目录是它的持久化影子与历史。
 
-### 6.8 同步到 DeepSeek Harness（模型清单 + 思考挡位）
-DSH 的 profile 里 `llm-pi-ai` 的 `xiom` provider 是**手写的静态快照**，每条只有 `id` 和 `name`。于是两件事同时发生：清单里混着早就死掉的模型（看不出哪个能用），而且没有 `reasoningEfforts` —— pi-ai 判定这些模型不会推理，思考挡位（off/low/medium/high…）**根本不出现在界面上**。
-两项配套修复：
-- **网关把挡位真正发下去**：`/v1/responses` 的 `reasoning.effort`、`/v1/messages` 的 `thinking.budget_tokens` 都会翻译成上游 `reasoning_effort`。实测同一句提问（buddy:auto）：不传 → 1 个推理 token / 2.9 s；传 `max` → 163 个 / 5.1 s。
-- **模型面板「同步到 DSH」**（`GET`/`POST /xiom/dsh-models`）：把 provider 表写入 profile 的 `xiom:` 段，只写网关照单里能接的（排除 `dead`、正在冷却、以及在「模型」面板里被**隐藏**的），每条带 `contextWindow` / `maxTokens` / `input`（模态）/ `reasoningEfforts`（挡位优先取池子的 `supportedEfforts`，池子没说就只给 `low/medium/high`；不自称推理的模型不写这一项）。
-- **名字给人看，id 给机器用**：`id` 保持 `渠道:模型` / `别名/模型` 不变（路由靠它），`name` 取数据源自带的可读名，并保留渠道/别名 —— 池子模型写 `GLM-5.1 · x0.83 (trae)`、只有泳道知道的写 `Only lane (trae)`、通用上游写 `mock-small (my-upstream)`。这样选择器里既能读懂，也不会把两个渠道的同名模型混成一个。上游元数据未知的模型不借用池子的上下文/挡位数字（仍标 `unknown`），名字退回模型名本身。
-- 写入安全：先备份 `cordis.patch.yml.bak-xiom-models`，再 splice → js-yaml 解析 → 结构断言（顶层是数组、找得到 `config.providers.xiom`、模型数相等、每条有 id）→ 落盘 → 读回再断言；任何一步失败立刻写回原文。只动 `xiom:` 段里的 `models:`，文件其余每一字节（含注释、CRLF、`panel` provider）原样保留。
-- 自动化：每次启动 XIOM 20 秒后自动同步一次（若新清单比现有少一半以上则跳过并记日志，避免池子刚起来还没热完就把名单写小）。
-- 未同步也不影响使用：DSH 里仍能调老清单里的模型，只是看不到新模型、也没有挡位。
-
 ### 6.9 死渠道快速失败 + 渠道熔断
 池子最坏的情况不是「报错」，而是**什么都不回**：凭据过期的渠道会把请求挂住（实测 `loomy:spark-x` 90 秒零字节），而原来的非流式路径只受 300 秒总超时约束——调用方在那里白等五分钟。
 - **非流式也有看门狗**：非流式没有中间字节，所以那 120 秒（`XIOM_GATEWAY_NONSTREAM_MS`）是「整段回答」的期限，超时立刻 504 `upstream_slow`，文案直接说明"这个渠道是死的不是慢的"。流式仍是三道闸：首字节 45s / 空闲 60s / 总 300s。
@@ -264,14 +249,6 @@ DSH 的 profile 里 `llm-pi-ai` 的 `xiom` provider 是**手写的静态快照**
 - **修复索引写盘要有退路**：`state.json` 的原子替换在 Windows 上被占用（杀软、索引器）时短暂重试；写不成只返回原因，不会让 XIOM 起不来。`.before-repair.bak` 只保留第一份（索引坏掉之前的那一份）。
 - 一句话边界：**它只告诉你哪个账号该重新登录，不会替你登录、不会替你改凭据文件。**
 
-### 6.11 DSH 回写监测（写进去的东西被换回来怎么办）
-XIOM 只拥有 profile 里 `xiom:` 那一段的 `models:`，整份文件归 DSH 所有。DSH 保存自己的设置时会**整份重写** profile —— 用的可能是它的旧副本，于是我们的模型表连同 `reasoningEfforts` 一起消失，文件却照样能解析。表现就是用户那边「DSH 里又看不到新模型、又没有思考挡位」，而 XIOM 这边一切正常。
-- **记住写进去的东西**：每次写入（启动自动同步 / 面板手动同步 / 自动补回）都把模型 id 清单、条数、带挡位条数写进 `dsh-sync.json`。
-- **盯文件**：`watchFile` 每 5 秒看一次（自己写的时候跳过、并做 1.5 秒去抖），与记忆比对得出一种状态：`same`（一致）/ `reverted`（被换回来了）/ `grown`（磁盘上比我们写的多）/ `edited`（被手工改过）/ `missing`（`xiom:` 段没了）/ `unknown`（还没写过）。
-- **只自动修一种**：`reverted` —— 且定义很窄：**id 全一样但思考挡位全没了**，或者**变成我们那份的子集且挡位全没了**。因为 DSH 根本不知道 `reasoningEfforts` 是什么，这两种形状只可能是它的旧副本；反之「用户删掉几个不用的模型」一定还留着挡位，那种情况我们**不碰**（`edited`），只在面板上说明。
-- **自动补回有预算**：一次启动最多补 3 次，之后停手并提示「反复被 DSH 覆盖，已停止自动补回 —— 请点『同步到 DSH』」；手动点一次即重新开始计数。这样万一真和 DSH 打起架来，最多三次就收手，不会无限互相覆盖。
-- **面板说清磁盘现状**：「模型」面板在「同步到 DSH」下面多一行：`磁盘 40 个 · 上次写入 40 个（12-05 03:46 自动补回）· 37 条带思考挡位`，后面跟一句结论（一致 / 刚被覆盖过已自动重新同步 / 反复被覆盖已停止 / 磁盘上被手工改过 XIOM 不覆盖 / profile 里找不到 xiom 的模型段），以及「本次启动已补回 N 次」。
-- 一句话边界：**它修的是「被 DSH 整份换回旧副本」，不修「你故意删模型」，也不保证每次都能修**（预算用完就停手，剩下的交给手动同步）。
 ### 6.5 为什么壳自己的设置不写 settings.json
 池子会用自身快照**整体重写** `settings.json`，写进去的自定义键会在下次启动被抹掉。因此壳的偏好（主题等）一律走 `ui-theme.json` 这类 sidecar。
 
@@ -324,7 +301,7 @@ XIOM 只拥有 profile 里 `xiom:` 那一段的 `models:`，整份文件归 DSH 
 
 XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内部）。池子自己的**默认 relay 端口也是 8326** —— 和网关公布出去的号码一样，谁先起来谁占住它，所以「端口被占用」在默认配置下是常事，不是意外。
 
-- **网关（8326）**：绑定失败先找出占用者（`netstat -ano` + `tasklist`/`wmic`，显示成 `XIOM.exe（PID 56556）`），再换到 8326 之后第一个空闲端口，并把一句中文说明放进网关卡片与自检：`8326 被 … 占用，网关这次改用 8340 —— 客户端要把地址改成 http://127.0.0.1:8340/v1（密钥不变）；占用解除后重启会回到 8326`。`settings.json` 里存的是**意图**（你填的端口），一次性的占用不会把它改掉。**地址变了要自己去改客户端**：DSH profile 的 `baseUrl` 不会被自动改写（`dsh-models.mjs` 只同步模型表）。在网关页把端口填回 8326 并保存即可重试，仍被占则返回 409 并带原因。
+- **网关（8326）**：绑定失败先找出占用者（`netstat -ano` + `tasklist`/`wmic`，显示成 `XIOM.exe（PID 56556）`），再换到 8326 之后第一个空闲端口，并把一句中文说明放进网关卡片与自检：`8326 被 … 占用，网关这次改用 8340 —— 客户端要把地址改成 http://127.0.0.1:8340/v1（密钥不变）；占用解除后重启会回到 8326`。`settings.json` 里存的是**意图**（你填的端口），一次性的占用不会把它改掉。**地址变了要自己去改客户端**：XIOM 不会去改任何客户端里的 Base URL。在网关页把端口填回 8326 并保存即可重试，仍被占则返回 409 并带原因。
 - **界面（8325）**：取端口的顺序是 **8325 → 上次用过的（记在 `%APPDATA%\XIOM\xiom\ui-port.json`）→ 8350 起第一个空闲端口**，用哪个就记哪个。渲染层存储跟着 origin 走，**换端口等于换一个应用**（页签、备份历史会像是第一次运行）——所以只在被占时才挪，占用一解除就回到 8325，原来的页签与备份历史也跟着回来。仍然一个都拿不到才退回临时端口（此时界面能用，但存储不落地）。
 - **relay（8331）**：由宿主分配，避开网关端口。每次先试 8331，被占（常见原因：上一轮自己刚退出、端口还没放手）会等 1.2 秒复探一次，再顺延到 8332 起第一个空闲端口。**顺延结果不写进设置**，所以下次启动还是先试 8331 —— 这样不会每重启一次就把内部端口往前挪一格。实际端口看自检面板的「监听端口」一行，或 `GET /plugins/dsh-xdpool/relay`。
 - 常见占用者：同一台机器上同时开着**安装版和便携版**；上一次退得不干净的 `XIOM.exe`（托盘里还有图标就是它）。任务管理器里结束残留的 `XIOM.exe`，网关就会回到 8326。

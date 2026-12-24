@@ -94,7 +94,6 @@ curl http://127.0.0.1:8326/v1/chat/completions \
 | 用量账本 | 落盘 30 天（Pro 保留 10 年），按模型 / 密钥 / 渠道 / 协议归因，含推理与缓存 token、解码 tok/s，可导出 CSV，Pro 还能一键导出 Markdown 报表 |
 | 凭据哨兵 | 按 `expiresAt` 盯每个账号（顶栏红色胶囊 + 「试刷新」核验假成功），过期渠道的模型会从 `/v1/models` 摘掉 |
 | 配置快照 | 三份不可重建的配置（聚合渠道 / 账号索引 / 渠道策略）滚动快照 + 一键回滚，回滚前会自动再存一份 |
-| 思考挡位同步 | 把模型表（含上下文、最大输出、思考挡位）写进 DeepSeek Harness，并在它覆盖回来时自动补回 |
 | 备份 | 加密导出/导入整份配置 |
 
 ## 意图别名：填 `xiom/coding`，绝不偷偷花钱
@@ -168,7 +167,6 @@ Electron 主进程 (main.mjs)
  ├─ upstreams.mjs 通用上游（OpenAI 兼容端点 + `别名/模型` 路由）
  ├─ accounts.mjs  只读凭据健康哨兵    catalog.mjs  模型目录与冷却
  ├─ usage.mjs  账本  snapshot.mjs  快照与回滚  diagnostics.mjs  脱敏诊断包  logging.mjs  按天日志与脱敏
- ├─ dsh-models.mjs / capabilities.mjs  DSH 模型表读写、漂移判定
  └─ BrowserWindow → http://127.0.0.1:<port>/  渲染原版 React 卡片 (renderer/)
 ```
 
@@ -181,7 +179,7 @@ npm install --legacy-peer-deps
 npm run build:renderer   # 打包 react 到 renderer/vendor.js
 npm start                # 开发运行
 npm run lint             # 源码门禁：所有 .mjs 可解析、打包清单完整、文档版本一致
-npm test                 # 288 条测试（约 12 秒，不联网、不碰账号池）
+npm test                 # 277 条测试（约 11 秒，不联网、不碰账号池）
 npm run dist             # 安装版 → release/XIOM Setup <版本>.exe
 npm run dist:portable    # 便携版（免安装，单 exe）
 ```

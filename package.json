@@ -96,8 +96,6 @@
       "usage.mjs",
       "catalog.mjs",
       "accounts.mjs",
-      "capabilities.mjs",
-      "dsh-models.mjs",
       "license.mjs",
       "pro.mjs",
       "renderer/**/*",
