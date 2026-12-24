@@ -16,7 +16,10 @@
 import fs from 'node:fs';
 
 const argPath = process.argv.slice(2).find((a) => !a.startsWith('--'));
-const TARGET = argPath ?? 'C:/Users/16400/xiom/node_modules/dsh-xdpool/lib/client.js';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const TARGET = argPath ?? join(ROOT, 'node_modules', 'dsh-xdpool', 'lib', 'client.js');
 const DRY = process.argv.includes('--dry');
 const original = fs.readFileSync(TARGET, 'utf8');
 let s = original;

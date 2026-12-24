@@ -46,7 +46,7 @@ test('trial 故意不含 priority-support —— 否则没人有理由付费', (
 
 test('trial 不进 OFFERS —— 价格表里不该出现 0 元档', () => {
   assert.equal(OFFERS.some((o) => o.plan === 'trial'), false)
-  assert.deepEqual(OFFERS.map((o) => o.plan), ['monthly', 'yearly', 'perpetual', 'team'])
+  assert.deepEqual(OFFERS.map((o) => o.plan), ['perpetual'])
 })
 
 test('绑机试用卡：本机验得过，换机器就 machine-mismatch，第 15 天过期', () => {

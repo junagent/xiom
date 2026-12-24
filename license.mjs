@@ -29,13 +29,17 @@ export const FEATURES = Object.freeze({
   PRIORITY_SUPPORT: 'priority-support',// 优先支持（私有 issue / 远程协助）
 })
 
+/* 在售只有两档：免费版与 ¥49 一次买断。
+ * monthly / yearly / team 已停止销售，但签过的卡必须继续有效 —— 删掉键会让老买家
+ * 一升级就掉回免费版。所以定义留着，只是不出现在 OFFERS（售卖页）里。 */
 export const PLANS = Object.freeze({
   free:       { label: '免费版', price: 0,    days: 0,    features: [] },
   trial:      { label: '试用版（14 天）', price: 0,    days: 14,   features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM] },
-  monthly:    { label: 'Pro 月付', price: 4900, days: 31,  features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES] },
-  yearly:     { label: 'Pro 年付', price: 39900, days: 366, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM, FEATURES.PRIORITY_SUPPORT] },
-  perpetual:  { label: 'Pro 买断（终身授权，含 12 个月更新）', price: 69900, days: null, updateDays: 366, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM] },
-  team:       { label: '团队版（5 席位 / 年）', price: 149900, days: 366, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM, FEATURES.PRIORITY_SUPPORT] },
+  perpetual:  { label: 'Pro 买断（终身授权，含 12 个月更新）', price: 4900, days: null, updateDays: 366, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM, FEATURES.PRIORITY_SUPPORT] },
+  /* 停售的历史档位：仅为已签发的卡保留验签能力。 */
+  monthly:    { label: 'Pro 月付（已停售）', price: 4900, days: 31,  features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES] },
+  yearly:     { label: 'Pro 年付（已停售）', price: 39900, days: 366, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM, FEATURES.PRIORITY_SUPPORT] },
+  team:       { label: '团队版（已停售）', price: 149900, days: 366, features: [FEATURES.LAN_SHARE, FEATURES.MULTI_UPSTREAM, FEATURES.UNLIMITED_KEYS, FEATURES.CHAIN_ROUTES, FEATURES.LEDGER_EXPORT, FEATURES.POOL_WARM, FEATURES.PRIORITY_SUPPORT] },
 })
 
 /* ---------------------------------------------------------------- 编解码 */

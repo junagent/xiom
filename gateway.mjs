@@ -13,6 +13,7 @@
  * Responses objects — non-streaming and streaming.
  */
 import { createServer, request as httpRequest } from 'node:http'
+import { StringDecoder } from 'node:string_decoder'
 import { randomUUID, createHash, timingSafeEqual } from 'node:crypto'
 import { createAnthropicTranslator } from './gateway-anthropic.mjs'
 import { createToolCallTracker, mergeFragment } from './tool-calls.mjs'
@@ -77,10 +78,19 @@ const CHANNEL_COOLDOWN_MS = envMs('XIOM_GATEWAY_CHANNEL_COOLDOWN_MS', 10 * 60 * 
  */
 function createSseFold() {
   let buf = ''
+  let pendingCR = false
   let sawText = false
   let sawTool = false
   let reasoning = ''
   const tracker = createToolCallTracker()
+  /* 只规范化新块，末尾单独的 CR 留到下一块再判：CRLF 与孤立 CR 都折成 LF，
+     而 JSON 里的 CR 一定是转义过的 '\\r' 两字符，不会被误伤。 */
+  const feed = (chunk) => {
+    let text = String(chunk)
+    if (pendingCR) { text = '\r' + text; pendingCR = false }
+    if (text.endsWith('\r')) { pendingCR = true; text = text.slice(0, -1) }
+    return text.replace(/\r\n?/g, '\n')
+  }
   /* 上游的并行调用可能全都盖着 index:0（见 tool-calls.mjs），这里把它们重新编号，并把
      「每帧重复整段 name」「累积式 arguments」折成只发增量的一帧 —— 客户端按 index 拼接，
      收到五帧同名 name 就会拼出 get_weatherget_weather 这种不存在的工具。 */
@@ -153,7 +163,7 @@ function createSseFold() {
          过去这里只认 '\n\n'，于是合规但用 CRLF 回答的中转整段压在 buf 里，直到上游 end
          才一次性吐出 —— 客户端看到的是「卡住 1.5 秒再全量返回」，流式等于没有。
          每次把整段缓冲折成 LF：JSON 里的 CR 一定是转义过的 '\r' 两字符，不会被误伤。 */
-      buf = (buf + chunk).replace(/\r\n?/g, '\n')
+      buf += feed(chunk)
       let out = ''
       for (;;) {
         const cut = buf.indexOf('\n\n')
@@ -167,6 +177,7 @@ function createSseFold() {
       return out
     },
     flush() {
+      if (pendingCR) { buf += '\n'; pendingCR = false }
       const rest = buf
       buf = ''
       if (rest.trim() === '') return ''
@@ -871,19 +882,32 @@ export function createGateway(options) {
       if (streaming) {
         /* Stream straight through, but repair an answer that lives only in reasoning_content. */
         const fold = createSseFold()
+        /* Chunks are bytes, not characters: a 3-byte 汉字 can straddle a TCP boundary, and
+           toString('utf8') per chunk turns each half into U+FFFD. StringDecoder holds the
+           partial sequence until the next chunk completes it. */
+        const decoder = new StringDecoder('utf8')
         /* The token counts travel in the last frame of the stream, but the answer is already on
            its way out: keep the tail of the raw text just long enough to read the usage block. */
         let tailWindow = ''
         res.writeHead(code, up.headers)
         up.on('data', (chunk) => {
           if (done) return
-          const raw = chunk.toString('utf8')
+          const raw = decoder.write(chunk)
           tailWindow = (tailWindow + raw).slice(-4096)
           const out1 = fold.push(raw)
-          if (out1 !== '' && !res.destroyed) res.write(out1)
+          if (out1 === '' || res.destroyed) return
+          /* A slow client must slow the upstream down, not fill our heap: when the socket
+             buffer is full, pause the upstream until the client drains. */
+          if (res.write(out1) === false) { up.pause(); res.once('drain', () => up.resume()) }
         })
         up.on('end', () => {
           if (done) return
+          const last = decoder.end()
+          if (last !== '') {
+            tailWindow = (tailWindow + last).slice(-4096)
+            const more = fold.push(last)
+            if (more !== '' && !res.destroyed) res.write(more)
+          }
           const tail = fold.flush()
           if (tail !== '' && !res.destroyed) res.write(tail)
           if (!res.destroyed) res.end()
@@ -1944,8 +1968,21 @@ export function createGateway(options) {
     })
   }
 
+  /* The built-in table is 12 entries and never changes; rebuilding it (with a full
+     normalize+Map pass) on every request was pure waste. Keyed by the user-prices array so
+     an edited routing.json still gets a fresh table. */
+  const EMPTY_PRICES = []
+  const priceTables = new WeakMap()
+  const priceTableNow = () => {
+    const prices = routingDoc()?.prices
+    const userPrices = Array.isArray(prices) ? prices : EMPTY_PRICES
+    let table = priceTables.get(userPrices)
+    if (table === undefined) { table = createPriceTable({ userPrices }); priceTables.set(userPrices, table) }
+    return table
+  }
+
   function priceCandidates(candidates, body, guardrails) {
-    const table = createPriceTable({ userPrices: routingDoc()?.prices ?? [] })
+    const table = priceTableNow()
     const inputTokens = estimateTokens(body)
     return candidates.map((c) => {
       const tag = c.riskTag ?? 'terms_unverified'
@@ -2059,6 +2096,7 @@ export function createGateway(options) {
         }
         /* Streaming: buffer until the first complete SSE frame. */
         const fold = createSseFold()
+        const decoder = new StringDecoder('utf8')
         let buffered = ''
         let tailWindow = ''
         let eventBuffer = ''
@@ -2081,7 +2119,7 @@ export function createGateway(options) {
         up.on('data', (chunk) => {
           if (settled) return
           if (firstByteMs === null) firstByteMs = Date.now() - started
-          const raw = chunk.toString('utf8')
+          const raw = decoder.write(chunk)
           tailWindow = (tailWindow + raw).slice(-4096)
           if (code >= 400) { buffered += raw; return }
           if (!committed) {
@@ -2105,12 +2143,23 @@ export function createGateway(options) {
           }
           if (sink.collect === true) { emitEvents(raw); return }
           const folded = fold.push(raw)
-          if (folded !== '' && !res.destroyed) res.write(folded)
+          if (folded !== '' && !res.destroyed && res.write(folded) === false) { up.pause(); res.once('drain', () => up.resume()) }
         })
         up.on('error', (e) => fail(String(e?.message ?? e), 502, true))
         up.on('aborted', () => fail('upstream aborted the answer', 502, true))
         up.on('end', () => {
           if (settled) return
+          const rest = decoder.end()
+          if (rest !== '') {
+            if (firstByteMs === null) firstByteMs = Date.now() - started
+            tailWindow = (tailWindow + rest).slice(-4096)
+            if (!committed) buffered += rest
+            else if (sink.collect === true) emitEvents(rest)
+            else {
+              const extra = fold.push(rest)
+              if (extra !== '' && !res.destroyed) res.write(extra)
+            }
+          }
           if (code >= 400) return fail(readableUpstream(upstreamErrorText(buffered), candidate.id) || 'upstream answered ' + code, code, retryableStatus(code))
           if (!committed) {
             /* Stream ended with no frame: treat a JSON body as the answer,
@@ -2698,7 +2747,7 @@ export function createGateway(options) {
           || (outcome.model.includes('/') ? outcome.model.slice(0, outcome.model.indexOf('/')) : '')
         const bare = outcome.model.includes(':') ? outcome.model.slice(outcome.model.indexOf(':') + 1)
           : outcome.model.includes('/') ? outcome.model.slice(outcome.model.indexOf('/') + 1) : outcome.model
-        const table = createPriceTable({ userPrices: routingDoc()?.prices ?? [] })
+        const table = priceTableNow()
         const price = table.lookup(channel, bare) ?? table.lookup(channel, outcome.model)
         const est = estimateCost({ price, inputTokens: outcome.inputTokens ?? 0,
           maxOutputTokens: outcome.outputTokens ?? 0, costBasis: 'paid' })

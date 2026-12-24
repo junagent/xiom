@@ -1,7 +1,11 @@
 import fs from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
+/* 仓库可能在任意路径下：一律以脚本所在目录为锚点，不能写死某个人的机器。 */
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const argPath = process.argv.slice(2).find((a) => !a.startsWith('--'));
-const TARGET = argPath ?? 'C:/Users/16400/xiom/node_modules/dsh-xdpool/lib/client.js';
+const TARGET = argPath ?? join(ROOT, 'node_modules', 'dsh-xdpool', 'lib', 'client.js');
 const DRY = process.argv.includes('--dry');
 const original = fs.readFileSync(TARGET, 'utf8');
 let s = original;
@@ -158,15 +162,17 @@ for (const name of ['COMMUNITY_QR_WECHAT', 'COMMUNITY_QR_QQ']) {
   log.push('DSH->XIOM replacements: ' + replaced + ' (base64 skipped: ' + kept + ')');
 }
 
-// 7) neutralise the phone-mode CSS comment that named the removed entries
-s = s.replace('（Star、交流群、侧栏入口都塞不进 dock）', '（侧栏入口塞不进 dock）');
+// 7) neutralise the comments that still name the removed entries (they ship inside the bundle)
+s = s.replace('（Star、交流群、侧栏入口都塞不进 dock）', '（底栏塞不进 dock）');
+s = s.replace('/* 底栏只放 7 个功能页，Star / 群 / 侧栏入口收起 */', '/* 底栏只放 7 个功能页 */');
+s = s.replace('（侧栏入口塞不进 dock）', '（底栏塞不进 dock）');
 
 // 12) pin the displayed version to the app's own version (popup used the baked plugin version).
 // package.json is the single source of truth: XIOM's product version is whatever is shipped in
 // the installer, so read it here instead of restating the literal in this script.
 {
   let version = '1.0.0';
-  try { version = JSON.parse(fs.readFileSync('C:/Users/16400/xiom/package.json', 'utf8')).version ?? version } catch {}
+  try { version = JSON.parse(fs.readFileSync(join(ROOT, 'package.json'), 'utf8')).version ?? version } catch {}
   const at = /const POOL_VERSION = "[^"]*";/.exec(s);
   if (at) {
     const want = 'const POOL_VERSION = "' + version + '";';
@@ -191,7 +197,7 @@ s = s.replace('（Star、交流群、侧栏入口都塞不进 dock）', '（侧�
   if (marker.test(s)) { s = s.replace(marker, ''); log.push('community-qr region marker removed'); }
 }
 
-const backup = 'C:/Users/16400/xiom/scripts/client.js.orig';
+const backup = join(ROOT, 'scripts', 'client.js.orig');
 if (!fs.existsSync(backup)) fs.writeFileSync(backup, fs.readFileSync(TARGET));
 changed = s !== original;
 if (!DRY && changed) {

@@ -6,10 +6,10 @@
  * 爬虫来了看到的是没有价格结构的页面，等于白推。
  *
  * 两份都放进去：
- *   Product + Offer[]  → 让搜索引擎知道有四档价格、货币是 CNY、都是可购买状态
+ *   Product + Offer[]  → 让搜索引擎知道价格（免费 + 买断 49）、货币是 CNY、可购买
  *   FAQPage            → 让页面底部那六问有机会在结果页展开
  *
- * 事实必须与页面正文一致：价格取自 buy/index.html 的 plans 区块（49/399/699/1499），
+ * 事实必须与页面正文一致：价格取自 buy/index.html 的 plans 区块（免费 + 买断 49），
  * 退款政策取自 FAQ 原文（7 天原路全退）。不要在这里写页面上没有的承诺 —— 结构化数据
  * 造假是会被搜索引擎惩罚的，而且那是骗买家。
  */
@@ -44,39 +44,21 @@ const ld = {
       offers: [
         {
           '@type': 'Offer',
-          name: 'Pro 月付',
-          price: '49',
+          name: '免费版',
+          price: '0',
           priceCurrency: 'CNY',
           availability: 'https://schema.org/InStock',
           url: SITE + '/buy/#plans',
-          description: '31 天，7 项 Pro 能力，随时停。',
-        },
-        {
-          '@type': 'Offer',
-          name: 'Pro 年付',
-          price: '399',
-          priceCurrency: 'CNY',
-          availability: 'https://schema.org/InStock',
-          url: SITE + '/buy/#plans',
-          description: '366 天，折合 33 元/月，多数人买这个。',
+          description: '下载即用，长期有效，不限期限。',
         },
         {
           '@type': 'Offer',
           name: 'Pro 买断',
-          price: '699',
+          price: '49',
           priceCurrency: 'CNY',
           availability: 'https://schema.org/InStock',
           url: SITE + '/buy/#plans',
-          description: '终身授权，一次性，含 12 个月更新。',
-        },
-        {
-          '@type': 'Offer',
-          name: '团队版',
-          price: '1499',
-          priceCurrency: 'CNY',
-          availability: 'https://schema.org/InStock',
-          url: SITE + '/buy/#plans',
-          description: '366 天，5 个席位，每台机器各自一张卡，可绑定指定机器。',
+          description: '一次买断 49 元，终身授权，含 12 个月更新。',
         },
       ],
     },

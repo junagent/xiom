@@ -114,10 +114,7 @@ export function deactivate({ dataDir } = {}) {
 /* --------------------------------------------------------------- 售卖页 */
 /** 面板要展示的档位：价格用「元」给人看，PLANS 里存的是分。 */
 export const OFFERS = [
-  { plan: 'monthly', label: 'Pro 月付', price: 49, unit: '月', note: '先试一个月，随时停' },
-  { plan: 'yearly', label: 'Pro 年付', price: 399, unit: '年', note: '最划算：相当于 ¥33/月', best: true },
-  { plan: 'perpetual', label: 'Pro 买断', price: 699, unit: '终身', note: '终身授权，含 12 个月更新，之后可继续用' },
-  { plan: 'team', label: '团队版', price: 1499, unit: '年', note: '5 席位，一台机器给全组用' },
+  { plan: 'perpetual', label: 'Pro 买断', price: 49, unit: '终身', note: '一次买断，终身授权，含 12 个月更新；之后继续用已购版本', best: true },
 ]
 
 /** 每一项 Pro 功能位的中文说法：面板与自检共用，避免两处写岔。 */

@@ -4,14 +4,14 @@
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>购买 XIOM Pro —— 离线卡密，粘贴即激活</title>
-<meta name="description" content="XIOM Pro 四档价格：月付 49、年付 399、买断 699、团队 1499。离线卡密授权，断网可用，7 天无理由退款。" />
+<meta name="description" content="XIOM 价格：免费版长期可用，Pro 一次买断 ¥49 终身授权。离线卡密授权，断网可用，7 天无理由退款。" />
 <link rel="icon" href="../icon.png" />
 <link rel="canonical" href="https://junagent.github.io/xiom/buy/" />
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://junagent.github.io/xiom/buy/" />
 <meta property="og:site_name" content="XIOM" />
 <meta property="og:title" content="购买 XIOM Pro —— 离线卡密，粘贴即激活" />
-<meta property="og:description" content="四档价格：月付 49、年付 399、买断 699、团队 1499。离线卡密，断网可用，先白用 14 天。" />
+<meta property="og:description" content="免费版长期可用；Pro 一次买断 ¥49，终身授权。离线卡密，断网可用，先白用 14 天。" />
 <meta property="og:image" content="https://junagent.github.io/xiom/shots/main-dark.png" />
 <!-- BUY-JSONLD: 价格与 FAQ 的结构化数据，让搜索结果能显示档位而不是一行灰字 -->
 <script type="application/ld+json">
@@ -36,39 +36,21 @@
       "offers": [
         {
           "@type": "Offer",
-          "name": "Pro 月付",
-          "price": "49",
+          "name": "免费版",
+          "price": "0",
           "priceCurrency": "CNY",
           "availability": "https://schema.org/InStock",
           "url": "https://junagent.github.io/xiom/buy/#plans",
-          "description": "31 天，7 项 Pro 能力，随时停。"
-        },
-        {
-          "@type": "Offer",
-          "name": "Pro 年付",
-          "price": "399",
-          "priceCurrency": "CNY",
-          "availability": "https://schema.org/InStock",
-          "url": "https://junagent.github.io/xiom/buy/#plans",
-          "description": "366 天，折合 33 元/月，多数人买这个。"
+          "description": "下载即用，长期有效，不限期限。"
         },
         {
           "@type": "Offer",
           "name": "Pro 买断",
-          "price": "699",
+          "price": "49",
           "priceCurrency": "CNY",
           "availability": "https://schema.org/InStock",
           "url": "https://junagent.github.io/xiom/buy/#plans",
-          "description": "终身授权，一次性，含 12 个月更新。"
-        },
-        {
-          "@type": "Offer",
-          "name": "团队版",
-          "price": "1499",
-          "priceCurrency": "CNY",
-          "availability": "https://schema.org/InStock",
-          "url": "https://junagent.github.io/xiom/buy/#plans",
-          "description": "366 天，5 个席位，每台机器各自一张卡，可绑定指定机器。"
+          "description": "一次买断 49 元，终身授权，含 12 个月更新。"
         }
       ]
     },
@@ -148,7 +130,7 @@
 
 <meta name="twitter:card" content="summary_large_image" />
 <meta name="twitter:title" content="购买 XIOM Pro —— 离线卡密，粘贴即激活" />
-<meta name="twitter:description" content="四档价格：月付 49、年付 399、买断 699、团队 1499。离线卡密，断网可用，先白用 14 天。" />
+<meta name="twitter:description" content="免费版长期可用；Pro 一次买断 ¥49，终身授权。离线卡密，断网可用，先白用 14 天。" />
 <style>
   :root {
     --bg: #0d1013; --bg-2: #12161a; --panel: #161b20;
@@ -362,33 +344,19 @@
     <div class="wrap">
       <div class="plans">
         <div class="plan">
-          <div class="name">Pro 月付</div>
-          <div class="price">&yen;49<small>/月</small></div>
-          <div class="per">31 天</div>
-          <ul><li>7 项 Pro 能力</li><li>先试一个月</li><li>随时停，不续费</li></ul>
-          <button class="btn btn-ghost" data-plan="monthly">选这个</button>
+          <div class="name">免费版</div>
+          <div class="price">&yen;0</div>
+          <div class="per">永久免费</div>
+          <ul><li>本机自用网关</li><li>3 个上游、1 条路由链</li><li>账本保留 30 天</li></ul>
+          <button class="btn btn-ghost" disabled>下载即用</button>
         </div>
         <div class="plan best">
-          <span class="badge">最划算</span>
-          <div class="name">Pro 年付</div>
-          <div class="price">&yen;399<small>/年</small></div>
-          <div class="per">折合 &yen;33 / 月，省 &yen;189</div>
-          <ul><li>7 项 Pro 能力</li><li>够用一整年</li><li>多数人买这个</li></ul>
-          <button class="btn btn-primary" data-plan="yearly">选这个</button>
-        </div>
-        <div class="plan">
+          <span class="badge">一次买断</span>
           <div class="name">Pro 买断</div>
-          <div class="price">&yen;699</div>
+          <div class="price">&yen;49</div>
           <div class="per">终身授权</div>
-          <ul><li>7 项 Pro 能力</li><li>一次性，不再续费</li><li>含 12 个月更新</li></ul>
-          <button class="btn btn-ghost" data-plan="perpetual">选这个</button>
-        </div>
-        <div class="plan">
-          <div class="name">团队版</div>
-          <div class="price">&yen;1499<small>/年</small></div>
-          <div class="per">5 个席位</div>
-          <ul><li>7 项 Pro 能力</li><li>5 台机器各自一张卡</li><li>可绑定指定机器</li></ul>
-          <button class="btn btn-ghost" data-plan="team">选这个</button>
+          <ul><li>7 项 Pro 能力全开</li><li>一次性付款，不再续费</li><li>含 12 个月更新</li></ul>
+          <button class="btn btn-primary" data-plan="perpetual">选这个</button>
         </div>
       </div>
       <p class="hint" style="text-align:center;margin-top:16px">
@@ -465,10 +433,7 @@
           <div class="field">
             <label>档位</label>
             <select id="plan">
-              <option value="monthly">Pro 月付 &yen;49 / 31 天</option>
-              <option value="yearly" selected>Pro 年付 &yen;399 / 366 天（最划算）</option>
-              <option value="perpetual">Pro 买断 &yen;699 / 终身授权</option>
-              <option value="team">团队版 &yen;1499 / 366 天 / 5 席位</option>
+              <option value="perpetual" selected>Pro 买断 &yen;49 / 终身授权</option>
             </select>
           </div>
           <div class="field">
@@ -479,7 +444,7 @@
         <div class="field">
           <label>机器指纹（可留空 —— 留空则不绑机，换电脑也能用）</label>
           <input id="machine" type="text" placeholder="16 位十六进制，例如 2cce0248128c08d7" autocomplete="off" />
-          <div class="hint">在 XIOM 里点顶栏「免费版」胶囊，「当前状态」里能看到这串。团队版建议填，防止一卡多机。</div>
+          <div class="hint">在 XIOM 里点顶栏「免费版」胶囊，「当前状态」里能看到这串。绑机卡必须填，不绑的卡可以不填。</div>
         </div>
         <div class="field">
           <label>订单信息（点下面的按钮生成，然后整段复制）</label>
@@ -532,7 +497,7 @@
       <div class="box" style="margin-top:18px">
         <h3>已经付过了？找回卡密</h3>
         <p>填订单号和下单时留的联系方式，两样都对才给卡 —— 单靠订单号不安全，单靠邮箱也可能撞库。</p>
-        <p class="hint">如果下单时售卖台刚好离线（页面上提示过"自助发卡当前离线"），那条单没存下联系方式：这时第二个框改填你<strong>实际付款的金额</strong>（例如 <code>399</code>），一样能取回卡密。</p>
+        <p class="hint">如果下单时售卖台刚好离线（页面上提示过"自助发卡当前离线"），那条单没存下联系方式：这时第二个框改填你<strong>实际付款的金额</strong>（例如 <code>49</code>），一样能取回卡密。</p>
         <div class="row">
           <div class="field" style="margin-bottom:0">
             <label>订单号</label>
@@ -540,7 +505,7 @@
           </div>
           <div class="field" style="margin-bottom:0">
             <label>联系方式（或实付金额）</label>
-            <input id="qContact" type="text" placeholder="下单时填的那个；若提示未留联系方式，改填金额如 399" autocomplete="off" />
+            <input id="qContact" type="text" placeholder="下单时填的那个；若提示未留联系方式，改填金额如 49" autocomplete="off" />
           </div>
         </div>
         <div style="margin-top:12px"><button class="btn btn-ghost btn-sm" id="lookup">查我的卡</button></div>
@@ -592,7 +557,7 @@
         </details>
         <details>
           <summary>能开发票 / 对公转账吗？</summary>
-          <p>团队版可以走对公，请在 <a href="https://github.com/junagent/xiom/issues/new?template=buy-pro.yml">issue</a> 里说明需求。个人档位暂时只走平台上的一次性付款。</p>
+          <p>只卖一档（Pro 买断 ¥49）。有任何问题，请在 <a href="https://github.com/junagent/xiom/issues/new?template=buy-pro.yml">issue</a> 里说明需求。</p>
         </details>
         <details>
           <summary>不满意能退吗？</summary>
@@ -619,9 +584,9 @@
 
 <script>
 (function () {
-  var PRICE = { monthly: 49, yearly: 399, perpetual: 699, team: 1499 }
-  var LABEL = { monthly: 'Pro 月付', yearly: 'Pro 年付', perpetual: 'Pro 买断', team: '团队版' }
-  var TERM = { monthly: '31 天', yearly: '366 天', perpetual: '终身授权（含 12 个月更新）', team: '366 天' }
+  var PRICE = { perpetual: 49 }
+  var LABEL = { perpetual: 'Pro 买断' }
+  var TERM = { perpetual: '终身授权（含 12 个月更新）' }
 
   var planEl = document.getElementById('plan')
   var contactEl = document.getElementById('contact')

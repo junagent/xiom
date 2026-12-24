@@ -142,11 +142,14 @@ test('describeEntitlement：Pro 报出档位、剩余天数与绑机状态', () 
   assert.equal(d.machineMatched, true)
 })
 
-test('档位表与售卖页对得上：四个价格、年付标为最划算', () => {
-  assert.equal(OFFERS.length, 4)
-  assert.deepEqual(OFFERS.map((o) => o.plan), ['monthly', 'yearly', 'perpetual', 'team'])
-  assert.deepEqual(OFFERS.map((o) => o.price), [49, 399, 699, 1499])
+test('档位表与售卖页对得上：只卖 ¥49 一次买断', () => {
+  assert.equal(OFFERS.length, 1)
+  assert.deepEqual(OFFERS.map((o) => o.plan), ['perpetual'])
+  assert.deepEqual(OFFERS.map((o) => o.price), [49])
+  assert.equal(OFFERS[0].unit, '终身')
   assert.equal(OFFERS.filter((o) => o.best === true).length, 1)
+  /* 买断必须拿到全部功能位，不能比任何一档少。 */
+  assert.deepEqual(PLANS.perpetual.features.slice().sort(), Object.values(FEATURES).sort())
   /* PLANS 里存的是分，售卖页存的是元：两边不能各写一个数。 */
   for (const o of OFFERS) assert.equal(PLANS[o.plan].price, o.price * 100, o.plan + ' 的价格两处不一致')
 })
@@ -160,8 +163,12 @@ test('每个功能位都有中文说明，面板不会露出英文 key', () => {
 
 test('免费档不含任何功能位；付费档至少解锁局域网共享', () => {
   assert.deepEqual(PLANS.free.features, [])
-  for (const name of ['monthly', 'yearly', 'perpetual', 'team']) {
+  for (const name of ['perpetual', 'yearly', 'team']) {
     assert.ok(PLANS[name].features.includes(FEATURES.LAN_SHARE), name + ' 应含局域网共享')
+  }
+  /* 停售档位还在表里：已签发的卡不能因为下架而失效。 */
+  for (const legacy of ['monthly', 'yearly', 'team']) {
+    assert.ok(PLANS[legacy], legacy + ' 必须保留以验证老卡')
   }
 })
 

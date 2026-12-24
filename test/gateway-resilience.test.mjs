@@ -24,7 +24,7 @@ const KEY = 'resilience-master-key'
 const MODELS = [
   'cutchatstream:one', 'cutchatjson:one', 'cutrespstream:one', 'cutrespjson:one', 'cutmsgstream:one', 'cutmsgjson:one',
   'hangheadchat:one', 'hangheadresp:one', 'hangheadmsg:one', 'hangbodyresp:one', 'hangbodymsg:one',
-  'miststream:one', 'mistjson:one', 'slot:one', 'slowjson:one', 'crlfstream:one',
+  'miststream:one', 'mistjson:one', 'slot:one', 'slowjson:one', 'crlfstream:one', 'utf8split:one',
 ]
 const frame = (payload) => 'data: ' + JSON.stringify(payload) + '\n\n'
 const frameCRLF = (payload) => 'data: ' + JSON.stringify(payload) + '\r\n\r\n'
@@ -117,6 +117,22 @@ async function startStub() {
         setTimeout(() => { try { if (!res.writableEnded) res.end() } catch {} }, 950)
         return
       }
+      if (channel === 'utf8split') {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        const payload = Buffer.from(frame(chunk({ content: '汉字流式', finish_reason: null })), 'utf8')
+        /* 在第一个 3 字节汉字的中间切开：逐块 toString('utf8') 会把两半各解成 U+FFFD。 */
+        const at = payload.indexOf(Buffer.from('汉')) + 1
+        res.write(payload.subarray(0, at))
+        setTimeout(() => {
+          try {
+            res.write(payload.subarray(at))
+            res.write(frame(tail()))
+            res.write('data: [DONE]\n\n')
+            res.end()
+          } catch {}
+        }, 60)
+        return
+      }
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ id: 'ok', object: 'chat.completion', choices: [{ index: 0, message: { role: 'assistant', content: 'ok' }, finish_reason: 'stop' }] }))
     })
@@ -188,6 +204,14 @@ function send(target, path, { method = 'GET', body, key = KEY, timeoutMs = 4000,
     call.end()
   })
 }
+
+test('多字节字符被 TCP 块切开时不会变成替换符', async () => {
+  const r = await send(base, '/v1/chat/completions', { method: 'POST', timeoutMs: 4000,
+    body: { model: 'utf8split:one', stream: true, messages: [{ role: 'user', content: 'hi' }] } })
+  assert.equal(r.status, 200, JSON.stringify(r))
+  assert.ok(r.text.includes('汉字流式'), '中文必须原样到达：' + r.text)
+  assert.ok(!r.text.includes('\uFFFD'), '不应出现 U+FFFD：' + r.text)
+})
 
 async function modelState(id) {
   const list = await send(base, '/v1/models')

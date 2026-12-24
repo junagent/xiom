@@ -1,4 +1,8 @@
 import fs from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 
 // Patch the vendored channel-pack so that the per-channel 「账号使用方式」
 // (POST /plugins/dsh-xdpool/channels/usage) actually influences account
@@ -9,7 +13,7 @@ import fs from 'node:fs';
 
 const argPath = process.argv.slice(2).find((a) => !a.startsWith('--'));
 const TARGET =
-  argPath ?? 'C:/Users/16400/xiom/node_modules/dsh-xdpool/vendor/channel-pack/pack.js';
+  argPath ?? join(ROOT, 'node_modules', 'dsh-xdpool', 'vendor', 'channel-pack', 'pack.js');
 const DRY = process.argv.includes('--dry');
 const MARK = 'xdpoolUsageOrder';
 
