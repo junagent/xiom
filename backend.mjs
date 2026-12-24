@@ -139,8 +139,24 @@ export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPa
       this.rpc = { call: async () => { throw new Error('rpc not available') } }
     }
     async bridge(route, req, res) {
+      /* The pack's own routes are loopback-only but not size-limited: a backup import is the one
+         big body expected here. Cap it (and check the declaration first) so a runaway upload
+         cannot fill memory. */
+      const BRIDGE_MAX = 64 * 1024 * 1024
+      const refuse = () => {
+        res.statusCode = 413
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify({ error: 'body is too large (max 64 MiB)' }))
+      }
+      const declared = Number(req.headers['content-length'] ?? 0)
+      if (Number.isFinite(declared) && declared > BRIDGE_MAX) return refuse()
       const chunks = []
-      for await (const c of req) chunks.push(c)
+      let size = 0
+      for await (const c of req) {
+        size += c.length
+        if (size > BRIDGE_MAX) return refuse()
+        chunks.push(c)
+      }
       const body = Buffer.concat(chunks)
       // Backup sealing, request side: strip the password before the pack sees it, and turn a
       // sealed import back into the plain payload the pack expects.

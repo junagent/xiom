@@ -30,6 +30,14 @@ const server = createServer((req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' })
       return res.end(JSON.stringify({ error: { message: 'bad key' } }))
     }
+    /* Answer with a model list far past the reply ceiling: the old code buffered all of it. */
+    if (req.url.startsWith('/huge/v1/models')) {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.write('{"object":"list","data":[')
+      const row = JSON.stringify({ id: 'x'.repeat(2000) })
+      for (let i = 0; i < 1200; i++) res.write(row + ',')
+      return res.end(']}')
+    }
     if (req.url.startsWith('/sse/v1/models')) {
       res.writeHead(200, { 'content-type': 'application/json' })
       return res.end(JSON.stringify({ object: 'list', data: [{ id: 'm1' }] }))
@@ -84,6 +92,15 @@ test('HTTP 200 的 error 体不算成功；总回 SSE 的兼容端点仍算成�
   assert.equal(checked.detail.sample, 'pong-sse')
   store.remove(bad.id)
   store.remove(sse.id)
+})
+
+test('超大回包被封顶成「响应过大」，不把整个文件读进内存', async () => {
+  const store = make()
+  const huge = await store.add({ alias: 'huge', baseUrl: origin + '/huge/v1' })
+  assert.equal(huge.lastCheck.ok, false)
+  assert.match(huge.lastCheck.error, /响应过大/u)
+  assert.equal(store.summary().usable, 0)
+  store.remove(huge.id)
 })
 
 test('失败的 update 不留下半截修改（内存与磁盘都不变）', async () => {

@@ -84,7 +84,18 @@ export function createUpstreams(options = {}) {
     mkdirSync(dirname(file), { recursive: true })
     const tmp = file + '.tmp'
     writeFileSync(tmp, JSON.stringify(doc, null, 2))
-    renameSync(tmp, file)
+    /* Windows holds a file for a moment (indexer, antivirus, another reader) and the rename then
+       throws EPERM/EBUSY. Retrying briefly turns "保存失败" into "保存慢了一秒". */
+    const pause = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* not on this thread */ } }
+    let last = null
+    for (let attempt = 0; attempt < 6; attempt++) {
+      try { renameSync(tmp, file); return } catch (e) {
+        last = e
+        if (e?.code !== 'EPERM' && e?.code !== 'EBUSY' && e?.code !== 'EACCES') break
+        pause(100)
+      }
+    }
+    throw new Error('配置文件写入失败（可能被杀软或另一个程序占用）：' + String(last?.code ?? last?.message ?? last))
   }
 
   const keyOf = (entry) => secrets.get(entry.id) ?? ''
@@ -149,6 +160,9 @@ export function createUpstreams(options = {}) {
     return out
   }
 
+  /* A model list or one ping reply is kilobytes. An endpoint that answers with a 500 MB file used
+     to be buffered whole into this process; stop at a sane ceiling and say so. */
+  const MAX_REPLY_BYTES = 2 * 1024 * 1024
   const call = (method, url, headers, body, timeoutMs = 15000) => new Promise((resolve) => {
     let target = null
     try { target = new URL(url) } catch { resolve({ code: 0, text: '', error: '地址无效' }); return }
@@ -160,7 +174,17 @@ export function createUpstreams(options = {}) {
     try {
       req = lib({ hostname: target.hostname, port: target.port, path: target.pathname + target.search, method, headers }, (res) => {
         const chunks = []
-        res.on('data', (c) => chunks.push(c))
+        let size = 0
+        res.on('data', (c) => {
+          if (settled) return
+          size += c.length
+          if (size > MAX_REPLY_BYTES) {
+            finish({ code: 0, text: '', error: '响应过大（超过 2 MiB）' })
+            try { res.destroy() } catch { /* already gone */ }
+            return
+          }
+          chunks.push(c)
+        })
         res.on('end', () => finish({ code: res.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8'), error: '' }))
         res.on('aborted', () => finish({ code: 0, text: '', error: '响应中断' }))
         res.on('error', (e) => finish({ code: 0, text: '', error: String(e?.message ?? e) }))

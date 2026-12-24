@@ -11,7 +11,7 @@
  * scan login actually writes (<PREFIX>_ACCOUNT_<hash>). Rows are only ever ADDED;
  * nothing that already exists is touched or removed.
  */
-import { readFileSync, writeFileSync, existsSync, renameSync, copyFileSync } from 'node:fs'
+import { readFileSync, writeFileSync, existsSync, renameSync, copyFileSync, rmSync } from 'node:fs'
 import { join } from 'node:path'
 import { homedir } from 'node:os'
 import YAML from 'yaml'
@@ -81,6 +81,11 @@ export function repairChannelAccounts(dshHome, options) {
     return { added: [], reason: 'index unreadable: ' + String(e?.message ?? e) }
   }
   if (refs === null || typeof refs !== 'object' || Array.isArray(refs)) refs = {}
+  /* A valid JSON array is still not an index: spreading it would write numeric keys into
+     state.json and lose the shape the pool expects. Refuse instead of half-writing. */
+  if (state === null || typeof state !== 'object' || Array.isArray(state)) {
+    return { added: [], reason: 'index is not an object' }
+  }
   const accounts = Array.isArray(state.accounts) ? state.accounts : []
   const known = new Set(accounts.map((a) => a?.credentialRef).filter(Boolean))
 
@@ -108,11 +113,31 @@ export function repairChannelAccounts(dshHome, options) {
 
   if (added.length === 0 || dryRun) return { added, total: accounts.length, dryRun }
   const next = { ...state, accounts: [...accounts, ...added] }
-  copyFileSync(stateFile, stateFile + '.before-repair.bak')
+  /* Keep the FIRST backup. Overwriting it on every repair would replace the state from before
+     the index broke with a half-fixed one, which is the copy someone actually needs. */
+  if (!existsSync(stateFile + '.before-repair.bak')) copyFileSync(stateFile, stateFile + '.before-repair.bak')
   const tmp = stateFile + '.repair.tmp'
-  writeFileSync(tmp, JSON.stringify(next, null, 2))
-  renameSync(tmp, stateFile)
+  const written = writeAtomic(stateFile, tmp, JSON.stringify(next, null, 2))
+  if (written.ok !== true) return { added: [], reason: 'index is locked: ' + written.code }
   return { added, total: next.accounts.length }
+}
+
+/* Windows: the pool, an indexer or an antivirus can hold state.json for a moment, and
+   renameSync then throws EPERM/EBUSY. Retry briefly, then report instead of throwing — a
+   failed self-heal must not stop XIOM from booting. */
+function writeAtomic(target, tmp, text) {
+  try { writeFileSync(tmp, text) } catch (e) { return { ok: false, code: String(e?.code ?? e?.message ?? e) } }
+  const pause = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* main thread only */ } }
+  let code = ''
+  for (let attempt = 0; attempt < 6; attempt++) {
+    try { renameSync(tmp, target); return { ok: true } } catch (e) {
+      code = String(e?.code ?? e?.message ?? e)
+      if (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES') break
+      pause(100)
+    }
+  }
+  try { rmSync(tmp, { force: true }) } catch { /* leave it if even that fails */ }
+  return { ok: false, code }
 }
 
 /**
@@ -135,6 +160,8 @@ export function inspectChannelAccounts(dshHome) {
   let state = {}
   try { refs = YAML.parse(readFileSync(credFile, 'utf8'))?.refs ?? {} } catch (e) { return { ...empty, reason: 'credentials unreadable: ' + (e?.message ?? e) } }
   try { state = JSON.parse(readFileSync(stateFile, 'utf8')) } catch (e) { return { ...empty, reason: 'index unreadable: ' + (e?.message ?? e) } }
+  if (refs === null || typeof refs !== 'object' || Array.isArray(refs)) refs = {}
+  if (state === null || typeof state !== 'object' || Array.isArray(state)) return { ...empty, reason: 'index is not an object' }
   const wanted = Object.keys(refs).filter((ref) => REF_SHAPE.test(ref) && providerOf(ref) !== undefined)
   const accounts = Array.isArray(state.accounts) ? state.accounts : []
   const known = new Set(accounts.map((a) => a?.credentialRef).filter((r) => typeof r === 'string' && r !== ''))

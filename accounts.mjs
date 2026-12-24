@@ -22,7 +22,13 @@ const time = (value) => {
   const parsed = Date.parse(value)
   return Number.isFinite(parsed) ? parsed : 0
 }
-const text = (value, max = 160) => String(value ?? '').slice(0, max)
+/* Nicknames and providers come from credentials written by other programs. A control
+   character or a line break in one of them used to reach the log and the panel verbatim,
+   which splits one log line into two and can hide the next one. Flatten, then cut. */
+const text = (value, max = 160) => String(value ?? '')
+  .replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, ' ')
+  .trim()
+  .slice(0, max)
 
 /** Default: warn a full day ahead, because refreshing usually needs a browser and a human. */
 export const SOON_MS = 24 * 60 * 60 * 1000
@@ -51,12 +57,18 @@ export function createAccounts({ stateFile = '', soonMs = SOON_MS, staleMs = 300
     try { raw = readFileSync(stateFile, 'utf8') } catch (e) { return { accounts: [], error: String(e?.message ?? e) } }
     let doc = null
     try { doc = JSON.parse(raw) } catch (e) { return { accounts: [], error: 'state.json is not JSON: ' + String(e?.message ?? e) } }
-    const list = Array.isArray(doc?.accounts) ? doc.accounts : []
+    /* Cap the read: a corrupted index with a million rows must not turn every /v1/models
+       into a multi-second parse. 5000 accounts is far past any real pool. */
+    const list = Array.isArray(doc?.accounts) ? doc.accounts.slice(0, 5000) : []
     const accounts = []
+    /* Ids are the key the state log and accountOf use. A duplicate row would make the two
+       disagree with the counters, so the first row for an id wins. */
+    const seen = new Set()
     for (const entry of list) {
       if (entry === null || typeof entry !== 'object') continue
       const id = text(entry.id ?? entry.accountId, 80)
-      if (id === '') continue
+      if (id === '' || seen.has(id)) continue
+      seen.add(id)
       const mark = classify(entry.expiresAt, now, soonMs)
       accounts.push({
         id,
@@ -107,7 +119,10 @@ export function createAccounts({ stateFile = '', soonMs = SOON_MS, staleMs = 300
    *  Pass force=true after the user just re-authorised an account: waiting up to staleMs for a
    *  fresh verdict reads like the login did not work. */
   function snapshot(now = Date.now(), force = false) {
-    if (!force && cache !== null && now - cache.at < staleMs) return cache
+    /* "now - cache.at < staleMs" alone would pin a cache forever if the clock stepped
+       backwards (sleep/resume, NTP correction): the difference goes negative and stays small
+       in absolute terms. Only a forward-moving window counts as fresh. */
+    if (!force && cache !== null && now >= cache.at && now - cache.at < staleMs) return cache
     const fresh = read(now)
     for (const account of fresh.accounts) {
       const was = lastState.get(account.id)
@@ -152,6 +167,28 @@ export function createAccounts({ stateFile = '', soonMs = SOON_MS, staleMs = 300
   }
 
   return { stateFile, soonMs, read, snapshot, lines, deadProviders, accountOf, watch }
+}
+
+/**
+ * Read an account back until its expiry moves, or the tries run out.
+ *
+ * The pack's refresh RPC answers before the pool has necessarily written the new
+ * expiresAt to state.json. Reading once, immediately, therefore reports "上游说成功了，
+ * 但 expiresAt 一个毫秒都没动" for a refresh that did work. Poll instead — bounded, and
+ * it never throws: a missing row is a valid answer. */
+export async function waitForExpiry(accountOf, accountId, before, options = {}) {
+  const tries = Math.max(1, Math.min(20, Number(options.tries ?? 5)))
+  const everyMs = Math.max(0, Math.min(5000, Number(options.everyMs ?? 400)))
+  const beforeAt = Number(before?.expiresAt ?? 0)
+  let last = accountOf(accountId)
+  for (let i = 0; i < tries; i++) {
+    if (before === null || before === undefined) return last
+    if (last !== null && last !== undefined && Number(last.expiresAt) > beforeAt) return last
+    if (i + 1 >= tries) break
+    await new Promise((resolve) => setTimeout(resolve, everyMs))
+    last = accountOf(accountId)
+  }
+  return last
 }
 
 /**

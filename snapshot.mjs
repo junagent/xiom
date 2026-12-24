@@ -167,7 +167,14 @@ export function createSnapshots({ files, dir, keep = 40 }) {
       mkdirSync(dirname(file.path), { recursive: true })
       const tmp = file.path + '.xiom-restore-tmp'
       writeFileSync(tmp, envelope.content, 'utf8')
-      renameSync(tmp, file.path)
+      /* The pool or an indexer can hold the live document for a moment; retry instead of
+         reporting a failed restore that actually left a temp file behind. */
+      for (let attempt = 0; ; attempt++) {
+        try { renameSync(tmp, file.path); break } catch (e) {
+          if (attempt >= 5) { try { rmSync(tmp, { force: true }) } catch {} throw e }
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100)
+        }
+      }
     }
     return {
       file: { id: file.id, label: file.label, path: file.path },

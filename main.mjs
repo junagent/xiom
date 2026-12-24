@@ -16,7 +16,7 @@ import { createCatalog } from './catalog.mjs'
 import { createRoutingConfig, routingDiagnosticsSummary, INTENT_ALIASES, RISK_TAGS } from './routing-config.mjs'
 import { ALIAS_CARDS, auditToCsv, auditToMarkdown, autoEnableConfirmText, channelView, securityPosture, verifyDecision } from './channel-health.mjs'
 import { createCapabilities, packRpc } from './capabilities.mjs'
-import { createAccounts, refreshOutcome } from './accounts.mjs'
+import { createAccounts, refreshOutcome, waitForExpiry } from './accounts.mjs'
 import { createUpstreams } from './upstreams.mjs'
 import { renderModels, syncProfile, readTable, driftOf } from './dsh-models.mjs'
 import { collectLogs, jsonEntry, readmeText, writeBundle } from './diagnostics.mjs'
@@ -492,6 +492,21 @@ async function boot() {
 
   const json = (res, code, body) => { res.setHeader('content-type', 'application/json'); res.statusCode = code; res.end(JSON.stringify(body)) }
 
+  /* Every UI POST body is a short JSON patch. Capping the read here keeps one local page from
+     making the UI listener buffer without limit (same rule as the gateway's request body).
+     Returns null after answering 413, so the caller only has to return. */
+  const UI_BODY_MAX = 256 * 1024
+  const uiChunks = async (req, res) => {
+    const chunks = []
+    let size = 0
+    for await (const c of req) {
+      size += c.length
+      if (size > UI_BODY_MAX) { json(res, 413, { error: 'body is too large (max 256 KiB)' }); return null }
+      chunks.push(c)
+    }
+    return chunks
+  }
+
   // ---- configuration snapshots (C) ----------------------------------------------------------
   // A rolling timeline of the three documents XIOM cannot regenerate, with one-click restore.
   // 'boot' + 'quit' bracket every session, a 2-minute ticker catches writes made while we run,
@@ -565,7 +580,8 @@ async function boot() {
   ws.register({ kind: 'exact', path: '/xiom/snapshots/restore', handler: async (req, res) => {
     if (snapshots === null) return json(res, 503, { error: 'snapshots not ready' })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-    const chunks = []; for await (const c of req) chunks.push(c)
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
     let patch = {}
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     try {
@@ -589,7 +605,8 @@ async function boot() {
   ws.register({ kind: 'exact', path: '/xiom/settings', handler: async (req, res) => {
     if (req.method === 'GET') return json(res, 200, backend.root.settings.store.xdpool ?? {})
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-    const chunks = []; for await (const c of req) chunks.push(c)
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
     try {
       const patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
       await backend.root.settings.update('xdpool', patch)
@@ -723,7 +740,8 @@ async function boot() {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method === 'GET') return json(res, 200, { ok: true, ...licenseBody() })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-    const chunks = []; for await (const c of req) chunks.push(c)
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
     let patch = {}
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     const action = String(patch.action ?? '').trim()
@@ -775,7 +793,8 @@ async function boot() {
   ws.register({ kind: 'exact', path: '/xiom/caption', handler: async (req, res) => {
     if (req.method === 'GET') return json(res, 200, { theme: captionLight ? 'light' : 'dark', overlay: captionOverlay(), window: !!(win && !win.isDestroyed()) })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-    const chunks = []; for await (const c of req) chunks.push(c)
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
     let patch = {}
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     const theme = patch.theme === 'light' ? 'light' : 'dark'
@@ -801,8 +820,8 @@ async function boot() {
     if (upstreams === null) return json(res, 503, { error: '上游注册表还没就绪' })
     if (req.method === 'GET') return json(res, 200, { ok: true, file: upstreams.file, summary: upstreams.summary(), upstreams: upstreams.list() })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-    const chunks = []
-    for await (const c of req) chunks.push(c)
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
     let patch = {}
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     const action = String(patch.action ?? '').trim()
@@ -1251,7 +1270,8 @@ async function boot() {
     if (req.method === 'GET') return json(res, 200, { ok: true, routing: routingDiagnosticsSummary(routingConfig.get()) })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
-    const chunks = []; for await (const c of req) chunks.push(c)
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
     let patch = {}
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     const features = {}
@@ -1270,8 +1290,9 @@ async function boot() {
   /* ---- M4 风险/验证/健康/别名设置 (034-043) -----------------------------------
      渠道视图只带标签/健康/能力与「额度未知」, 不带密钥、账号标识与 prompt;
      写操作都要 UI 令牌, 风险开启走确认 + 审计 (035/036). */
-  const routingBody = async (req) => {
-    const chunks = []; for await (const c of req) chunks.push(c)
+  const routingBody = async (req, res) => {
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return null
     return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}')
   }
   const channelModels = () => {
@@ -1315,7 +1336,7 @@ async function boot() {
     if (routingConfig === null) return json(res, 503, { error: 'routing config is not ready' })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     let patch = {}
-    try { patch = await routingBody(req) } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    try { patch = await routingBody(req, res); if (patch === null) return } catch { return json(res, 400, { error: 'body is not JSON' }) }
     const channel = String(patch.channel ?? '').trim()
     if (channel === '') return json(res, 400, { error: 'channel is required' })
     const before = routingConfig.channelMetaOf(channel)
@@ -1379,7 +1400,7 @@ async function boot() {
     if (req.method === 'GET') return json(res, 200, { ok: true, settings: routingSettingsView() })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     let patch = {}
-    try { patch = await routingBody(req) } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    try { patch = await routingBody(req, res); if (patch === null) return } catch { return json(res, 400, { error: 'body is not JSON' }) }
     const update = {}
     if (patch.features !== null && typeof patch.features === 'object') update.features = patch.features
     if (patch.verify !== null && typeof patch.verify === 'object') {
@@ -1407,7 +1428,7 @@ async function boot() {
     if (routingConfig === null) return json(res, 503, { error: 'routing config is not ready' })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     let patch = {}
-    try { patch = await routingBody(req) } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    try { patch = await routingBody(req, res); if (patch === null) return } catch { return json(res, 400, { error: 'body is not JSON' }) }
     const trigger = patch.trigger === 'auto' ? 'auto' : 'manual'
     const decision = verifyDecision({ trigger, autoDaily: routingConfig.get().verify.autoDaily,
       lastAutoVerifyAt: routingConfig.get().verify.lastAutoVerifyAt })
@@ -1477,7 +1498,8 @@ async function boot() {
   ws.register({ kind: 'exact', path: '/xiom/gateway', handler: async (req, res) => {
     if (req.method === 'GET') return json(res, 200, gatewayStatus({ reveal: uiTokenOk(req) }))
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-    const chunks = []; for await (const c of req) chunks.push(c)
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
     let patch = {}
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     try {
@@ -1682,7 +1704,8 @@ async function boot() {
       } catch (error) { return json(res, 500, { ok: false, error: String(error?.message ?? error) }) }
     }
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-    const chunks = []; for await (const c of req) chunks.push(c)
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
     let patch = {}
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     try {
@@ -1706,7 +1729,8 @@ async function boot() {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method === 'GET') return json(res, 200, keysPublic())
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-    const chunks = []; for await (const c of req) chunks.push(c)
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
     let patch = {}
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     const action = String(patch.action ?? '')
@@ -1876,28 +1900,49 @@ async function boot() {
   /* account.refresh answers {ok:true, success:true} whether or not anything moved — measured on a
      loomy account whose expiresAt did not change by a single millisecond. So the panel compares the
      expiry before and after, and this route reports the difference instead of the claim. */
+  /* One refresh per account at a time: a double click used to start two RPCs, both racing to
+     write the same credential, and the second answer overwrote the first panel state. */
+  const refreshJobs = new Map()
   ws.register({ kind: 'exact', path: '/xiom/accounts/refresh', handler: async (req, res) => {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-    const chunks = []; for await (const c of req) chunks.push(c)
+    /* This body is two short strings; anything bigger is not a refresh request. Bounded like the
+       gateway, so a local page cannot make the UI listener buffer megabytes. */
+    const chunks = []; let size = 0
+    for await (const c of req) {
+      size += c.length
+      if (size > 64 * 1024) return json(res, 413, { error: 'body is too large (max 64 KiB)' })
+      chunks.push(c)
+    }
     let body = {}
     try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
-    const provider = String(body.provider ?? '').trim()
-    const accountId = String(body.accountId ?? '').trim()
+    if (body === null || typeof body !== 'object') return json(res, 400, { error: 'body must be a JSON object' })
+    const provider = String(body.provider ?? '').trim().slice(0, 40)
+    const accountId = String(body.accountId ?? '').trim().slice(0, 80)
     if (provider === '' || accountId === '') return json(res, 400, { error: 'provider and accountId are required' })
-    const before = accounts.accountOf(accountId)
-    let answer = null
+    const jobKey = provider + '/' + accountId
+    if (refreshJobs.has(jobKey)) {
+      return json(res, 409, { ok: false, refreshed: false, provider, accountId, busy: true,
+        note: '这个账号正在刷新，请等它完成后再看结果。', accounts: accounts.snapshot() })
+    }
+    refreshJobs.set(jobKey, Date.now())
     try {
-      answer = await packRpc('http://127.0.0.1:' + (ws?.port ?? 8325), 'account.refresh', { provider, accountId }, 20000)
-    } catch (e) { answer = { error: String(e?.message ?? e) } }
-    const after = accounts.accountOf(accountId)
-    const outcome = refreshOutcome(before, after, answer)
-    return json(res, 200, { ok: true, refreshed: outcome.refreshed, provider, accountId,
-      before: before === null ? null : { expiresAt: before.expiresAt, state: before.state, expiresInMs: before.expiresInMs },
-      after: after === null ? null : { expiresAt: after.expiresAt, state: after.state, expiresInMs: after.expiresInMs },
-      /* Fresh, not the 30s cache: the panel replaces its whole account list with this answer,
-         so a cached snapshot would show the just-refreshed account as expired again. */
-      upstream: answer, note: outcome.note, accounts: accounts.snapshot(Date.now(), true) })
+      const before = accounts.accountOf(accountId)
+      let answer = null
+      try {
+        answer = await packRpc('http://127.0.0.1:' + (ws?.port ?? 8325), 'account.refresh', { provider, accountId }, 20000)
+      } catch (e) { answer = { error: String(e?.message ?? e) } }
+      /* The pool may persist the new expiresAt a moment after it answers; poll briefly so a
+         working refresh is not reported as a fake success. */
+      const after = await waitForExpiry((id) => accounts.accountOf(id), accountId, before)
+      const outcome = refreshOutcome(before, after, answer)
+      return json(res, 200, { ok: true, refreshed: outcome.refreshed, provider, accountId,
+        before: before === null ? null : { expiresAt: before.expiresAt, state: before.state, expiresInMs: before.expiresInMs },
+        after: after === null ? null : { expiresAt: after.expiresAt, state: after.state, expiresInMs: after.expiresInMs },
+        /* Fresh, not the 30s cache: the panel replaces its whole account list with this answer,
+           so a cached snapshot would show the just-refreshed account as expired again. */
+        upstream: answer, note: outcome.note, accounts: accounts.snapshot(Date.now(), true) })
+    } finally { refreshJobs.delete(jobKey) }
   }})
 
   // The catalogue: what each model was measured to do, plus the user's alias / favourite / hidden.
@@ -1908,7 +1953,8 @@ async function boot() {
       catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
     }
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-    const chunks = []; for await (const c of req) chunks.push(c)
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
     let patch = {}
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     const id = String(patch.id ?? '').trim()
@@ -1968,7 +2014,8 @@ async function boot() {
     if (req.method === 'GET') return json(res, 200, { ok: true, summary: catalog.summary(), job: probePublic() })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     if (probeJob !== null && probeJob.running === true) return json(res, 409, { error: '体检正在进行中', job: probePublic() })
-    const chunks = []; for await (const c of req) chunks.push(c)
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
     let patch = {}
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     const timeoutMs = clampInt(patch.timeoutMs, 3000, 60000, 12000)

@@ -34,6 +34,9 @@ export function scrubLedgerText(value, max = 200, { keepEmail = false } = {}) {
   out = out.replace(/\b(api[_-]?key|access[_-]?token|authorization|password|secret)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
   out = out.replace(/\b[A-Za-z0-9_\-]{32,}\b/g, '[redacted]')
   if (!keepEmail) out = out.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[account]')
+  /* Upstream errors can carry line breaks (an HTML error page, a multi-line message). The ledger
+     is JSONL so the file survives, but the panel and the CSV do not need the break. */
+  out = out.replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, ' ').trim()
   return out.slice(0, max)
 }
 export const keyIdHash = (keyId) => {
@@ -353,7 +356,13 @@ export function createUsage({ dir, keepDays = 30 } = {}) {
     const m = readMetrics(); m.traceViews += 1
     try {
       writeFileSync(metricsFile() + '.tmp', JSON.stringify(m))
-      renameSync(metricsFile() + '.tmp', metricsFile())
+      /* A reader holding metrics.json makes rename throw EPERM on Windows for a moment. */
+      for (let attempt = 0; ; attempt++) {
+        try { renameSync(metricsFile() + '.tmp', metricsFile()); break } catch (e) {
+          if (attempt >= 4) throw e
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+        }
+      }
     } catch { /* metrics must not break UI */ }
     return m.traceViews
   }

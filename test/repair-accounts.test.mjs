@@ -77,6 +77,33 @@ test('修复索引：只补缺行，ISO 过期时间与 refreshable 都从凭据
   }
 })
 
+test('修复索引：备份只写一次，坏结构（数组）不半写', () => {
+  const f = fixture()
+  try {
+    const first = repairChannelAccounts(f.home)
+    assert.equal(first.added.length, 3)
+    const backup = readFileSync(f.stateFile + '.before-repair.bak', 'utf8')
+    assert.equal(JSON.parse(backup).accounts.length, 1, 'backup is the state from before the repair')
+
+    /* Empty the index again with different content: the first backup must survive, because it is
+       the copy from before the break. */
+    writeFileSync(f.stateFile, JSON.stringify({ version: 3, accounts: [] }), 'utf8')
+    const second = repairChannelAccounts(f.home)
+    assert.equal(second.added.length, 4)
+    assert.equal(readFileSync(f.stateFile + '.before-repair.bak', 'utf8'), backup, 'first backup is kept')
+
+    /* Valid JSON, wrong shape: refuse instead of writing numeric keys into state.json. */
+    writeFileSync(f.stateFile, JSON.stringify([{ id: 'x' }]), 'utf8')
+    const arrayState = repairChannelAccounts(f.home)
+    assert.deepEqual(arrayState.added, [])
+    assert.equal(arrayState.reason, 'index is not an object')
+    assert.equal(readFileSync(f.stateFile, 'utf8'), '[{"id":"x"}]', 'nothing is written')
+    assert.equal(inspectChannelAccounts(f.home).reason, 'index is not an object')
+  } finally {
+    rmSync(f.dir, { recursive: true, force: true })
+  }
+})
+
 test('修复索引：坏文件给出原因而不是抛异常', () => {
   const f = fixture()
   try {

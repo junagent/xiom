@@ -11,7 +11,12 @@ import { dirname, join } from 'node:path'
  */
 
 const int = (value) => (Number.isFinite(Number(value)) ? Math.round(Number(value)) : 0)
-const text = (value, max = 160) => String(value ?? '').slice(0, max)
+/* lastError comes from upstream bodies and is shown in the panel: a line break or control
+   character in it would break the row it is drawn into. */
+const text = (value, max = 160) => String(value ?? '')
+  .replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, ' ')
+  .trim()
+  .slice(0, max)
 
 export function channelOf(model) {
   const id = String(model ?? '')
@@ -54,7 +59,10 @@ export function createCatalog({ file, log = () => {} } = {}) {
     try { raw = readFileSync(path, 'utf8') } catch { return }
     try {
       const parsed = JSON.parse(raw)
-      if (parsed !== null && typeof parsed === 'object' && parsed.models !== null && typeof parsed.models === 'object') {
+      /* An array is an object too; treating it as the model table would put numeric keys in
+         doc.models and make every list() row lack an id. */
+      if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+        && parsed.models !== null && typeof parsed.models === 'object' && !Array.isArray(parsed.models)) {
         doc = { version: 1, models: parsed.models }
       }
     } catch {
@@ -72,7 +80,14 @@ export function createCatalog({ file, log = () => {} } = {}) {
       mkdirSync(dirname(path), { recursive: true })
       const tmp = path + '.tmp'
       writeFileSync(tmp, payload)
-      renameSync(tmp, path)
+      /* Windows: a reader holding catalog.json makes rename throw EPERM for a moment. One retry
+         keeps a busy minute from losing the whole batch. */
+      for (let attempt = 0; ; attempt++) {
+        try { renameSync(tmp, path); break } catch (e) {
+          if (attempt >= 4) throw e
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50)
+        }
+      }
     } catch (error) { log('catalog save failed: ' + String(error?.message ?? error)) }
     flushing = false
   }
@@ -84,12 +99,42 @@ export function createCatalog({ file, log = () => {} } = {}) {
     if (typeof timer.unref === 'function') timer.unref()
   }
 
+  /* The file on disk may hold an older or hand-edited shape. "okCount": "5" used to concatenate
+     ("5" + 1 = "51") instead of counting, and a string coolingUntil compared wrongly. Every
+     field is coerced once, here, so the rest of the module only sees the declared types. */
+  const count = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.round(n) : 0 }
+  const optInt = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? Math.round(n) : null }
   function entryOf(id) {
     const key = String(id ?? '')
     if (key === '') return null
     let entry = doc.models[key]
-    if (entry === undefined) { entry = blank(key); doc.models[key] = entry }
-    const merged = { ...blank(key), ...entry, id: key, channel: entry.channel || channelOf(key) }
+    if (entry === undefined || entry === null || typeof entry !== 'object' || Array.isArray(entry)) {
+      entry = blank(key)
+      doc.models[key] = entry
+    }
+    const merged = {
+      ...blank(key),
+      ...entry,
+      id: key,
+      channel: typeof entry.channel === 'string' && entry.channel !== '' ? entry.channel.slice(0, 80) : channelOf(key),
+      alias: typeof entry.alias === 'string' ? entry.alias.slice(0, 40) : '',
+      favorite: entry.favorite === true,
+      hidden: entry.hidden === true,
+      firstSeenAt: count(entry.firstSeenAt),
+      lastOkAt: count(entry.lastOkAt),
+      lastFailAt: count(entry.lastFailAt),
+      okCount: count(entry.okCount),
+      failCount: count(entry.failCount),
+      ttfbMs: optInt(entry.ttfbMs),
+      supportsTools: typeof entry.supportsTools === 'boolean' ? entry.supportsTools : null,
+      reasoningOnly: entry.reasoningOnly === true,
+      coolingUntil: count(entry.coolingUntil),
+      lastProbeAt: count(entry.lastProbeAt),
+      lastProbeOk: typeof entry.lastProbeOk === 'boolean' ? entry.lastProbeOk : null,
+      lastProbeMs: optInt(entry.lastProbeMs),
+      lastError: text(entry.lastError),
+      lastProbeNote: text(entry.lastProbeNote),
+    }
     doc.models[key] = merged
     return merged
   }

@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { classify, createAccounts, refreshOutcome, SOON_MS } from '../accounts.mjs'
+import { classify, createAccounts, refreshOutcome, waitForExpiry, SOON_MS } from '../accounts.mjs'
 
 const HOUR = 3600000
 const temp = () => mkdtempSync(join(tmpdir(), 'xiom-accounts-'))
@@ -102,6 +102,58 @@ test('凭据哨兵：按渠道汇总、全过期才算死、缓存与变更节�
   assert.equal(typeof accounts.watch({ everyMs: 60000 }), 'function', 'watch 返回停止函数')
 
   rmSync(dir, { recursive: true, force: true })
+})
+
+test('凭据哨兵：昵称里的控制字符被摊平，重复 id 只算一次', () => {
+  const dir = temp()
+  const file = join(dir, 'state.json')
+  const now = Date.now()
+  writeState(file, [
+    /* A newline in a nickname used to split one log line into two and hide the next one. */
+    { id: 'cred-a', provider: 'buddy', nickname: '主号\n[xiom] 伪装日志', expiresAt: now + 100 * HOUR },
+    { id: 'cred-a', provider: 'buddy', nickname: '重复行', expiresAt: now - 100 * HOUR },
+    { id: 'cred-b', provider: 'trae\t', expiresAt: now + 100 * HOUR },
+  ])
+  const snap = createAccounts({ stateFile: file }).read(now)
+  assert.equal(snap.counts.total, 2, 'same id twice is one account, not two')
+  const a = snap.accounts.find((row) => row.id === 'cred-a')
+  assert.equal(a.nickname, '主号 [xiom] 伪装日志')
+  assert.ok(!/[\u0000-\u001F]/.test(a.nickname))
+  assert.equal(snap.accounts.find((row) => row.id === 'cred-b').provider, 'trae')
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('凭据哨兵：系统时间回拨后缓存不被永久钉住', () => {
+  const dir = temp()
+  const file = join(dir, 'state.json')
+  const now = Date.now()
+  writeState(file, [{ id: 'cred-a', provider: 'buddy', expiresAt: now + 100 * HOUR }])
+  const accounts = createAccounts({ stateFile: file })
+  assert.equal(accounts.snapshot(now).counts.total, 1)
+  writeState(file, [])
+  /* One hour earlier than the cached read: a machine waking from sleep can do exactly this. */
+  assert.equal(accounts.snapshot(now - HOUR).counts.total, 0, 'a backwards clock must re-read, not serve the old cache')
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('刷新回读：有效期后移就停，不后移就读到次数用完', async () => {
+  const before = { expiresAt: 1000 }
+  let value = { expiresAt: 1000 }
+  let reads = 0
+  const moving = await waitForExpiry(() => { reads += 1; if (reads === 3) value = { expiresAt: 2000 }; return value }, 'cred-a', before, { tries: 5, everyMs: 1 })
+  assert.equal(moving.expiresAt, 2000)
+  assert.ok(reads < 5, 'stops as soon as the expiry moved')
+
+  const stuck = await waitForExpiry(() => ({ expiresAt: 1000 }), 'cred-a', before, { tries: 3, everyMs: 1 })
+  assert.equal(stuck.expiresAt, 1000)
+
+  /* No row before the refresh: there is nothing to compare, answer at once. */
+  const none = await waitForExpiry(() => ({ expiresAt: 5000 }), 'cred-a', null, { tries: 5, everyMs: 1 })
+  assert.equal(none.expiresAt, 5000)
+
+  /* A disappearing row is an answer, not a crash. */
+  const gone = await waitForExpiry(() => null, 'cred-a', before, { tries: 2, everyMs: 1 })
+  assert.equal(gone, null)
 })
 
 test('凭据哨兵：文件缺失或坏 JSON 不抛异常，只报错', () => {
