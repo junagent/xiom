@@ -607,7 +607,7 @@ test('049 演练: 快照回滚恢复别名/护栏/风险标签, 回滚不删轨�
   const usage = createUsage({ dir: join(dir, 'usage') })
   usage.record({ model: 'xiom/auto', alias: 'auto', channel: 'sub', status: 200,
     routeTrace: { requestId: 'req_drill', alias: 'xiom/auto', selectedChannel: 'sub', selectedModel: 'sub:chat', attempts: [] } })
-  const snaps = createSnapshots({ files: defaultFiles(dir, dir, dataDir), dir: join(dir, 'snaps') })
+  const snaps = createSnapshots({ files: defaultFiles(dir, dataDir), dir: join(dir, 'snaps') })
   const taken = snaps.create('manual')
   const routingSnap = taken.find((s) => s.fileId === 'routing')
   assert.ok(routingSnap, 'routing.json 进快照集')

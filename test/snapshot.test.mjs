@@ -95,10 +95,10 @@ test('元数据缓存：重复 list 命中缓存，envelope 被外部改写后�
   } finally { f.close() }
 })
 
-test('defaultFiles 在 DSH_HOME 与用户主目录不同时保留两份聚合文档', () => {
-  const list = defaultFiles('/tmp/dsh', '/home/u')
-  assert.ok(list.some((x) => x.path.endsWith(join('.xdpool', 'aggregate.json'))))
-  assert.ok(list.some((x) => x.id === 'aggregate-dsh'))
-  assert.ok(list.some((x) => x.id === 'accounts'))
-  assert.ok(list.some((x) => x.id === 'usage'))
+test('defaultFiles 只列 XIOM 自己池子目录下的三份配置', () => {
+  const list = defaultFiles('/tmp/pool')
+  assert.equal(list.length, 3)
+  assert.ok(list.some((x) => x.id === 'aggregate' && x.path === join('/tmp/pool', '.xdpool', 'aggregate.json')))
+  assert.ok(list.some((x) => x.id === 'accounts' && x.path === join('/tmp/pool', 'channel-pack', 'state.json')))
+  assert.ok(list.some((x) => x.id === 'usage' && x.path === join('/tmp/pool', '.xdpool', 'channel-usage.json')))
 })

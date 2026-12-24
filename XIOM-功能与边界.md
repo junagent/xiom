@@ -15,7 +15,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 网关端口 | `127.0.0.1:8326`（OpenAI 兼容；被占则自动换端口并在面板与自检里说明，见 §6.15） |
 | 池子内部 relay | `127.0.0.1:8331`（由宿主分配，仅本进程内部使用，不要对外暴露） |
 | 应用数据 | `%APPDATA%\XIOM\xiom\` |
-| 账号/凭据数据 | `C:\Users\16400\.dsh\`、`C:\Users\16400\.xdpool\` |
+| 账号/凭据数据 | `%APPDATA%\XIOM\xiom\pool\`（便携版 `<exe 目录>\XIOM-data\xiom\pool\`） |
 
 ## 2. 界面
 
@@ -188,16 +188,16 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 | `<桌面>\XIOM-诊断-YYYYMMDD-HHMMSS.zip` | 诊断包（脱敏，见 3.3） | 宿主按需生成 |
 | `%APPDATA%\XIOM\xiom\usage\usage-YYYY-MM-DD.jsonl` | 用量账本，一天一个文件，每行一次调用（无对话正文），保留 30 天 | 宿主（`usage.mjs`） |
 | `%APPDATA%\XIOM\xiom\catalog.json` | 模型能力目录：实测延迟、成功/失败数、工具/只推理标记、别名/收藏/隐藏、冷却截止 | 宿主（`catalog.mjs`） |
-| `C:\Users\16400\.xdpool\aggregate.json` | 聚合渠道 store（池子真正读的那份） | 池子 |
-| `C:\Users\16400\.dsh\.xdpool\aggregate.json` | 聚合渠道（插件默认位置的另一份，XIOM 不读，仅快照） | 池子 |
-| `C:\Users\16400\.dsh\channel-pack\state.json` | 账号索引（9 个账号，含各自 `expiresAt`） | channel-pack（XIOM **只读**，见 6.10） |
-| `C:\Users\16400\.dsh\.xdpool\channel-usage.json` | 每渠道调度策略 | 池子 |
-| `C:\Users\16400\.dsh\.credentials.yaml` | 真实凭据（records + legacy refs） | channel-pack |
+| `%APPDATA%\XIOM\xiom\pool\.xdpool\aggregate.json` | 聚合渠道 store：路由链、API Key、中继端口 | 池子 |
+| `%APPDATA%\XIOM\xiom\pool\channel-pack\state.json` | 账号索引（每个账号含各自 `expiresAt`） | channel-pack（XIOM **只读**，见 6.10） |
+| `%APPDATA%\XIOM\xiom\pool\.xdpool\channel-usage.json` | 每渠道调度策略 | 池子 |
+| `%APPDATA%\XIOM\xiom\pool\.credentials.yaml` | 真实凭据（records + legacy refs） | channel-pack |
+| `%APPDATA%\XIOM\xiom\pool\migrated.json` | 旧目录拷贝完成的时间与条目 | 宿主（`pool-home.mjs`） |
 
 ## 6. 关键机制
 
 ### 6.1 配置快照 + 一键回滚
-顶栏「快照」按钮：`aggregate.json` / 插件默认位置的同名文件 / `state.json` / `channel-usage.json` 四份各存快照。启动、退出各存一份，之后每 2 分钟一份（**内容未变则跳过**），每个文件最多 40 份。回滚前先自动存一份 `pre-restore`（回滚本身可再回滚），恢复为原子替换，完成后提示重启（面板内有「立即重启 XIOM」）。不存在的文件也记录为「当时不存在」，所以误删同样能回滚。脚本/单元测试：`snapshot.mjs`、`scripts/test-snapshot.mjs`。
+顶栏「快照」按钮：`aggregate.json` / `state.json` / `channel-usage.json` 三份各存快照（另有 XIOM 自己的 `routing.json` 与 `catalog.json`）。启动、退出各存一份，之后每 2 分钟一份（**内容未变则跳过**），每个文件最多 40 份。回滚前先自动存一份 `pre-restore`（回滚本身可再回滚），恢复为原子替换，完成后提示重启（面板内有「立即重启 XIOM」）。不存在的文件也记录为「当时不存在」，所以误删同样能回滚。脚本/单元测试：`snapshot.mjs`、`scripts/test-snapshot.mjs`。
 
 ### 6.2 关窗到托盘
 关闭窗口 → 窗口隐藏，网关继续跑（首次会弹气泡提示）；彻底退出用托盘菜单「退出」。托盘菜单可勾选「关闭窗口时缩到托盘」取消该行为，另有「开机自启」。
@@ -309,7 +309,7 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 
 #### 6.15.1 中继守护（1.3.6 起）
 
-中继的端口记在**池子自己那份文档**里（`~/.xdpool/aggregate.json` 的 `relay.port`），而 XIOM 只借用不拥有它 —— 这就是它能被别人改坏的原因：池子读不到端口号时会回落到默认的 **8326**，也就是 XIOM 网关公布出去的号码；而 XIOM 的「网关」卡片本来就把 8326 显示给用户（那张卡片说的就是网关）。于是**任何一次把卡片上的号写回中继配置的保存**，都等于让中继自己去绑网关的端口：`EADDRINUSE` → 中继干脆不监听 → 网关的上游还指着开机时选定的那个端口 → 所有渠道调用 `ECONNREFUSED`。
+中继的端口记在**池子自己那份文档**里（`pool\.xdpool\aggregate.json` 的 `relay.port`），而 XIOM 只借用不拥有它 —— 这就是它能被别人改坏的原因：池子读不到端口号时会回落到默认的 **8326**，也就是 XIOM 网关公布出去的号码；而 XIOM 的「网关」卡片本来就把 8326 显示给用户（那张卡片说的就是网关）。于是**任何一次把卡片上的号写回中继配置的保存**，都等于让中继自己去绑网关的端口：`EADDRINUSE` → 中继干脆不监听 → 网关的上游还指着开机时选定的那个端口 → 所有渠道调用 `ECONNREFUSED`。
 
 实测（2026-12-11 22:45）：启动时 8331 被上一轮进程占着，中继落到 8332；之后文档被改成 8326，中继停了，自检只剩一行「连不上池子中继：`connect ECONNREFUSED 127.0.0.1:8332`」，`/health` 里 buddy/minimax 的 `lastError` 是同一条 errno，**只有重启 XIOM 才能恢复**。
 

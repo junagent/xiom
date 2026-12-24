@@ -14,19 +14,16 @@ import { dirname, join, sep } from 'node:path'
 
 const sha = (text) => createHash('sha256').update(text, 'utf8').digest('hex')
 
-// The upstream code resolves these paths from two different bases: the aggregate store uses
-// process.env.DSH_HOME ?? homedir() while the pack and the usage table use
-// $DSH_HOME (default ~/.dsh). Both are listed so a snapshot covers whichever one the running
-// process actually writes.
-export function defaultFiles(dshHome, home, dataDir) {
-  const aggregateHome = join(home, '.xdpool', 'aggregate.json')
-  const aggregateDsh = join(dshHome, '.xdpool', 'aggregate.json')
+// Every path below lives in XIOM's own pool folder (`<dataDir>/pool`), which is what DSH_HOME
+// points at while the plugin runs. The older ~/.xdpool and ~/.dsh copies are not snapshotted: they
+// stopped being written when the pool home moved, and keeping them in the timeline would offer a
+// restore that changes nothing.
+export function defaultFiles(poolHome, dataDir) {
   const files = [
-    { id: 'aggregate', label: '聚合渠道', path: aggregateHome },
-    { id: 'accounts', label: '账号索引', path: join(dshHome, 'channel-pack', 'state.json') },
-    { id: 'usage', label: '渠道策略', path: join(dshHome, '.xdpool', 'channel-usage.json') },
+    { id: 'aggregate', label: '聚合渠道', path: join(poolHome, '.xdpool', 'aggregate.json') },
+    { id: 'accounts', label: '账号索引', path: join(poolHome, 'channel-pack', 'state.json') },
+    { id: 'usage', label: '渠道策略', path: join(poolHome, '.xdpool', 'channel-usage.json') },
   ]
-  if (aggregateDsh !== aggregateHome) files.push({ id: 'aggregate-dsh', label: '聚合渠道（DSH 宿主）', path: aggregateDsh })
   /* XIOM-owned sidecars join the timeline when the data dir is known: routing
      guardrails/risk tags (routing.json) and the learned model catalogue.
      Old snapshot sets simply have no entries for these ids; list/restore of

@@ -16,6 +16,7 @@ import { createCatalog } from './catalog.mjs'
 import { createRoutingConfig, routingDiagnosticsSummary, INTENT_ALIASES, RISK_TAGS } from './routing-config.mjs'
 import { ALIAS_CARDS, auditToCsv, auditToMarkdown, autoEnableConfirmText, channelView, securityPosture, verifyDecision } from './channel-health.mjs'
 import { createAccounts, refreshOutcome, waitForExpiry } from './accounts.mjs'
+import { ensurePoolHome } from './pool-home.mjs'
 import { createUpstreams } from './upstreams.mjs'
 import { collectLogs, jsonEntry, readmeText, writeBundle } from './diagnostics.mjs'
 import { createLogging } from './logging.mjs'
@@ -203,6 +204,9 @@ let diagnosticsBundle = null
 // the per-channel usage table cannot be rebuilt once a plugin write replaces them.
 let snapshots = null
 let snapshotTimer = null
+/* 账号池插件自己的数据目录（<dataDir>/pool）：凭证、账号索引、聚合渠道都在这里，
+   不再与机器上其它宿主共用 ~/.dsh 与 ~/.xdpool。旧文件由 pool-home.mjs 一次性拷贝。 */
+let poolHome = ''
 /* 通用上游（直连）：用户自己登记的 OpenAI 兼容端点，让 XIOM 在没有账号池的情况下也能转发。 */
 let upstreams = null
 /* ① the call ledger (per-day JSONL) and ② the model catalogue (learned capabilities). Both are
@@ -378,8 +382,12 @@ const xiomFields = (saved) => ({
 async function boot() {
   const dataDir = join(app.getPath('userData'), 'xiom')
   mkdirSync(dataDir, { recursive: true })
+  const pool = ensurePoolHome({ dataDir, home: app.getPath('home'), log: (line) => console.log('[xiom] ' + line) })
+  poolHome = pool.home
+  if (pool.error !== '') console.warn('[xiom] 池子数据留在旧目录 ' + pool.home + '：' + pool.error)
+  else if (pool.migrated) console.log('[xiom] 池子数据已拷到 ' + pool.home + '（原目录保留）')
   const uiPort = await pickUiPort()
-  backend = await startBackend({ dataDir, port: uiPort })
+  backend = await startBackend({ dataDir, port: uiPort, poolHome })
   const ws = backend.webServer
   const origin = 'http://127.0.0.1:' + ws.port
   writeUiPort(ws.port)
@@ -507,8 +515,7 @@ async function boot() {
   // 'boot' + 'quit' bracket every session, a 2-minute ticker catches writes made while we run,
   // and 'pre-restore' makes every restore itself undoable. Snapshots live in the XIOM data dir,
   // never next to the originals, so the pool can never look at one and adopt it as its own.
-  const dshHome = process.env.DSH_HOME ?? join(app.getPath('home'), '.dsh')
-  snapshots = createSnapshots({ files: defaultFiles(dshHome, app.getPath('home'), dataDir), dir: join(dataDir, 'snapshots') })
+  snapshots = createSnapshots({ files: defaultFiles(poolHome, dataDir), dir: join(dataDir, 'snapshots') })
   try { snapshots.create('boot') } catch (e) { console.warn('[xiom] boot snapshot failed', e?.message) }
   snapshotTimer = setInterval(() => { try { snapshots.auto() } catch {} }, 120000)
   if (typeof snapshotTimer.unref === 'function') snapshotTimer.unref()
@@ -540,7 +547,7 @@ async function boot() {
      a token could expire two weeks ago while its models quietly dropped out of /v1/models. This
      reads the same file (read-only), classifies every account, logs a transition once, and gives
      the gateway a list of channel prefixes that have no live credential left. */
-  accounts = createAccounts({ stateFile: join(dshHome, 'channel-pack', 'state.json'), log: (line) => console.log('[xiom] ' + line) })
+  accounts = createAccounts({ stateFile: join(poolHome, 'channel-pack', 'state.json'), log: (line) => console.log('[xiom] ' + line) })
   accounts.watch({ everyMs: 10 * 60 * 1000 })
   try { for (const line of accounts.lines()) console.log('[xiom] credential: ' + line) } catch (e) { console.warn('[xiom] accounts check failed', e?.message) }
   /* 启动时的那次 prune 不在这里做 —— 授权还没读（在下面第 816 行附近），此刻窗口还是 30 天，
@@ -1088,11 +1095,10 @@ async function boot() {
      · 渠道预热：Pro 在网关起来后主动给渠道发一次最小请求，把「登录过期 / 没余额 / 服务挂了」
        的渠道在用户第一次调用之前就标死；免费版不跑（这是它省掉的那部分工作）。
      预热只做「测量」，失败照旧由网关的熔断机制记账，这里不额外改模型健康状态。 */
-  const aggregateHome = () => process.env.DSH_HOME ?? join(app.getPath('home'), '.dsh')
-  /* 插件的聚合文档解析到 $DSH_HOME/.xdpool/aggregate.json，而 backend.mjs 读的是 ~/.xdpool ——
-     两个都看，取条数多的那个：哪边是活的就以哪边为准，不让「装过两个版本」变成 0 条链。 */
+  /* 活的聚合文档在 XIOM 自己的池子目录里；旧位置也看一眼，只读，为的是本次迁移动过的用户
+     不会因为一个没拷到的文件就变成 0 条链。 */
   const chainFiles = () => [
-    join(aggregateHome(), '.xdpool', 'aggregate.json'),
+    join(poolHome, '.xdpool', 'aggregate.json'),
     join(app.getPath('home'), '.xdpool', 'aggregate.json'),
   ]
   const readChainCount = () => {

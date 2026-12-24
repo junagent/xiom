@@ -187,7 +187,7 @@ npm run dist:portable    # 便携版（免安装，单 exe）
 `npm run strip` 会在打包前对 `node_modules/dsh-xdpool` 打一串补丁（去社区入口、改文案、修显示等），
 `predist` 已把它挂在 `dist` 之前，所以直接 `npm run dist` 即可。
 
-上游插件数据目录沿用 `~/.dsh/.xdpool`（账号池插件自己的位置：账号、路由链、API Key 都在这里）；
+账号池的数据在 `%APPDATA%\XIOM\xiom\pool\`（便携版在 `XIOM-data\xiom\pool\`）：账号、凭据、路由链、API Key 都在这里。第一次启动会把旧位置（`~/.dsh`、`~/.xdpool`）的文件拷过来，原文件保留；
 XIOM 自己的设置放 `%APPDATA%\XIOM\xiom\`（`settings.json` 会被上游整体重写，因此壳层偏好走 sidecar：
 `ui-theme.json`、`keys.json`、`embeddings.json`、`snapshots/`、`dsh-sync.json`、`logs/`）。
 
@@ -242,7 +242,7 @@ XIOM 是独立桌面应用，**不是** XD Pool 的官方版本，也未获其�
 ## 风险声明（请务必阅读）
 
 1. **账号与密钥由你自己提供。** XIOM 不附带、不分发、不上传任何账号或 API Key；所有凭据只保存在
-   本机（`~/.dsh/`、`%APPDATA%\XIOM\`），密钥经 Windows DPAPI 加密。
+   本机（`%APPDATA%\XIOM\`，账号池在其中的 `pool\`），密钥经 Windows DPAPI 加密。
 2. **合规责任在使用者。** 用自动化方式登录第三方服务、聚合其额度，可能违反该服务的用户协议。
    由此产生的账号封禁、费用或纠纷由使用者自行承担，与本项目作者无关。
 3. **无担保。** 本软件按「现状」提供，不保证可用性、不保证不丢配置（尽管有快照与回滚）。

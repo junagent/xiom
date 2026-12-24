@@ -73,7 +73,7 @@ test('快照纳入 routing.json 与 catalog.json，旧快照集兼容', () => {
     mkdirSync(dataDir, { recursive: true })
     writeFileSync(join(dataDir, 'routing.json'), '{"version":1,"mark":"v1"}', 'utf8')
     writeFileSync(join(dataDir, 'catalog.json'), '{"version":1,"models":{}}', 'utf8')
-    const files = defaultFiles(join(dir, 'dsh'), join(dir, 'home'), dataDir)
+    const files = defaultFiles(join(dir, 'pool'), dataDir)
     assert.ok(files.some((f) => f.id === 'routing'))
     assert.ok(files.some((f) => f.id === 'catalog'))
     const snaps = createSnapshots({ files, dir: join(dir, 'snapshots') })
@@ -85,7 +85,7 @@ test('快照纳入 routing.json 与 catalog.json，旧快照集兼容', () => {
     assert.match(readFileSync(join(dataDir, 'routing.json'), 'utf8'), /v1/u)
 
     /* 旧版快照集（无 routing 目标）读同一目录不报错、原目标照常恢复 */
-    const legacy = createSnapshots({ files: defaultFiles(join(dir, 'dsh'), join(dir, 'home')), dir: join(dir, 'snapshots') })
+    const legacy = createSnapshots({ files: defaultFiles(join(dir, 'pool')), dir: join(dir, 'snapshots') })
     assert.ok(Array.isArray(legacy.list()))
     assert.ok(legacy.status().every((s) => s.id !== 'routing'))
   } finally { rmSync(dir, { recursive: true, force: true }) }

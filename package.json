@@ -96,6 +96,7 @@
       "usage.mjs",
       "catalog.mjs",
       "accounts.mjs",
+      "pool-home.mjs",
       "license.mjs",
       "pro.mjs",
       "renderer/**/*",

@@ -17,6 +17,7 @@ import { credentialRef } from '@deepseek-ai/dsh-credentials'
 import { LocalCredentialProvider } from '@deepseek-ai/dsh-credentials-local'
 import * as xdpool from 'dsh-xdpool'
 import { repairChannelAccounts, inspectChannelAccounts } from './repair-accounts.mjs'
+import { ensurePoolHome } from './pool-home.mjs'
 
 const log = (...a) => console.log('[xiom]', ...a)
 const warn = (...a) => console.warn('[xiom]', ...a)
@@ -65,18 +66,20 @@ function sendJsonResponse(res, code, body) {
   res.end(text)
 }
 
-export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPassword, dshHome }) {
-  // The credential document and the pool state live in the pool home (~/.dsh), so XIOM and
-  // the pool always see the same accounts, keys and chains.
-  const DSH_HOME = dshHome ?? join(homedir(), '.dsh')
-  // NOTE (store split, deliberate): the plugin resolves its aggregate document as
-  // `${process.env.DSH_HOME ?? homedir()}/.xdpool/aggregate.json` (its store.ts), while the
-  // credential document, channel-pack state, channel-usage and sticky-affinity all resolve to
-  // the DSH home (~/.dsh). DSH_HOME is therefore left UNSET: setting it to ~/.dsh would also
-  // flip the pack's poolHoldsAccounts() probe and hand the buddy/workbuddy lanes back to the
-  // plugin's own account pool. The chains (路由) and aggregate providers of XIOM live in
-  // ~/.xdpool/aggregate.json — that is the file the 路由 page reads and writes.
-  const AGGREGATE_FILE = join(process.env.DSH_HOME ?? homedir(), '.xdpool', 'aggregate.json')
+export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPassword, poolHome }) {
+  // The plugin reads every path from DSH_HOME, so XIOM points that variable at its own pool
+  // folder (<dataDir>/pool) before the plugin loads. pool-home.mjs copies the old files there
+  // once; until that ran, the variables below still name the folders the previous install used.
+  const POOL_HOME = poolHome ?? ensurePoolHome({ dataDir, log: (line) => log(line) }).home
+  // NOTE (store split, deliberate): the aggregate document resolves as
+  // `${DSH_HOME ?? homedir()}/.xdpool/aggregate.json` (its store.ts), while the credential
+  // document, channel-pack state, channel-usage and sticky-affinity all resolve to DSH_HOME.
+  // Setting DSH_HOME to XIOM's own folder keeps both bases inside it. The pack also decides
+  // whether buddy/workbuddy come from its own account file by looking for
+  // <DSH_HOME>/.xdpool/accounts.json; the migration copies that file when it exists, so the
+  // choice stays what the previous install had.
+  process.env.DSH_HOME = POOL_HOME
+  const AGGREGATE_FILE = join(POOL_HOME, '.xdpool', 'aggregate.json')
   if (!existsSync(AGGREGATE_FILE)) warn('aggregate store missing: ' + AGGREGATE_FILE + ' — 路由 will start empty')
   else log('aggregate store: ' + AGGREGATE_FILE)
   const root = new Context()
@@ -110,9 +113,9 @@ export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPa
     }
   }
 
-  // ---- credentials: DSH's own provider, pointed at the DSH credential document.
+  // ---- credentials: the pool's own provider, pointed at XIOM's credential document.
   // The login channels (CodeArts/Qoder/TRAE/Loomy/Raccoon/MiniMax/Gemini) keep their
-  // secrets in <dshHome>/.credentials.yaml under `refs:`, and the pack resolves them
+  // secrets in <poolHome>/.credentials.yaml under `refs:`, and the pack resolves them
   // through this service. A private JSON store here would answer "not found" for every
   // existing account — which is exactly what made signed-in channels look logged-out
   // and unrefreshable.
@@ -232,14 +235,14 @@ export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPa
   // Self-heal the login-channel index before anything reads it: a scan login writes only
   // the credential, so a lost/emptied index leaves live sessions reading as logged out.
   try {
-    const repaired = repairChannelAccounts(DSH_HOME)
+    const repaired = repairChannelAccounts(POOL_HOME)
     if (repaired.added?.length) log('restored ' + repaired.added.length + ' login-channel account(s) from the credential store')
   } catch (e) { warn('channel account repair skipped:', e?.message ?? e) }
 
   root.plugin(LlmRuntime)
   root.plugin(WebServer, { host, port })
   root.plugin(FileSettings)
-  root.plugin(LocalCredentialProvider, { dshHome: DSH_HOME, watch: true })
+  root.plugin(LocalCredentialProvider, { dshHome: POOL_HOME, watch: true })
   await new Promise(r => setTimeout(r, 200))
   root.plugin(FetchConnection)
   await new Promise(r => setTimeout(r, 100))
@@ -281,7 +284,7 @@ export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPa
   // is repaired silently at boot, and a silent repair hides the fact that something emptied it.
   const warnings = []
   try {
-    const health = inspectChannelAccounts(DSH_HOME)
+    const health = inspectChannelAccounts(POOL_HOME)
     if (health.credentialRefs > 0 && health.accounts === 0) {
       warnings.push('登录通道索引是空的：凭据里仍有 ' + health.credentialRefs + ' 条登录记录，账号池会全部读成未登录。重启 XIOM 会自动重建。')
     } else if (health.missing.length > 0) {

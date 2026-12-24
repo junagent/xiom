@@ -4,6 +4,14 @@ XIOM 的版本号为三段式：**主版本.次版本.修订**。任何能改变
 
 ## 未发布
 
+**账号池数据搬家：不再与机器上其它宿主共用目录**
+
+- 新建 `pool-home.mjs`：启动时把 `DSH_HOME` 指向 XIOM 自己的 `%APPDATA%\XIOM\xiom\pool`（便携版 `XIOM-data\xiom\pool`），池子的凭据、账号索引、渠道策略、聚合渠道（路由链、API Key、中继端口）全在里面。
+- 一次性迁移：按「不覆盖新目录里已有的文件」把旧 `~/.xdpool`、`~/.dsh\.xdpool`、`~/.dsh\channel-pack`、`~/.dsh\.credentials.yaml` 拷过来，**原文件不删**（降级回旧版照常能用）；`migrated.json` 记下时间与条目，以后不再扫。
+- 拷不动就留在旧目录并写日志：宁可维持现状，也不拿半份数据启动。
+- 快照、账号磕兵、路由链裁剪、账号索引修复全部改读写新的池子目录；快照不再列旧 `~/.xdpool`（那份已不再写入）。
+- 测试：新增 `test/pool-home.test.mjs` 6 条（迁移、不覆盖、幂等、失败回退、清单），快照测试改成新签名。仓库 283 条。
+
 **移除 DSH 回写：网关面向所有客户端，不再替任何宿主改写配置**
 
 - 删除 `dsh-models.mjs` 与其测试：「同步到 DSH」按钮、磁盘比对行、启动自动同步、回写监视、`/xiom/dsh-models` 端点全部移除，XIOM 不再读写 `~/.dsh/profiles/desktop/cordis.patch.yml`。
