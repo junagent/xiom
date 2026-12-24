@@ -1,9 +1,9 @@
 /**
  * XIOM Desktop — backend (Electron-independent).
- * Boots a cordis container with the real DSH host services the plugin expects
+ * Boots a cordis container with the host services the pool plugin expects
  * (llm / webServer / settings / credentials / connection) and applies the
  * unmodified dsh-xdpool plugin, so every lane (account pool, aggregate,
- * combos, free lane, login channels) behaves exactly as in DSH.
+ * combos, free lane, login channels) behaves exactly as it does under its own host.
  */
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
@@ -66,8 +66,8 @@ function sendJsonResponse(res, code, body) {
 }
 
 export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPassword, dshHome }) {
-  // The credential document and the pool state both live in the DSH home, so XIOM and
-  // DSH see the same accounts, keys and chains.
+  // The credential document and the pool state live in the pool home (~/.dsh), so XIOM and
+  // the pool always see the same accounts, keys and chains.
   const DSH_HOME = dshHome ?? join(homedir(), '.dsh')
   // NOTE (store split, deliberate): the plugin resolves its aggregate document as
   // `${process.env.DSH_HOME ?? homedir()}/.xdpool/aggregate.json` (its store.ts), while the

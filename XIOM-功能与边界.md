@@ -189,7 +189,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 | `%APPDATA%\XIOM\xiom\usage\usage-YYYY-MM-DD.jsonl` | 用量账本，一天一个文件，每行一次调用（无对话正文），保留 30 天 | 宿主（`usage.mjs`） |
 | `%APPDATA%\XIOM\xiom\catalog.json` | 模型能力目录：实测延迟、成功/失败数、工具/只推理标记、别名/收藏/隐藏、冷却截止 | 宿主（`catalog.mjs`） |
 | `C:\Users\16400\.xdpool\aggregate.json` | 聚合渠道 store（池子真正读的那份） | 池子 |
-| `C:\Users\16400\.dsh\.xdpool\aggregate.json` | 聚合渠道（DSH 宿主那一侧的另一份，XIOM 不读，仅快照） | 池子 |
+| `C:\Users\16400\.dsh\.xdpool\aggregate.json` | 聚合渠道（插件默认位置的另一份，XIOM 不读，仅快照） | 池子 |
 | `C:\Users\16400\.dsh\channel-pack\state.json` | 账号索引（9 个账号，含各自 `expiresAt`） | channel-pack（XIOM **只读**，见 6.10） |
 | `C:\Users\16400\.dsh\.xdpool\channel-usage.json` | 每渠道调度策略 | 池子 |
 | `C:\Users\16400\.dsh\.credentials.yaml` | 真实凭据（records + legacy refs） | channel-pack |
@@ -197,7 +197,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 ## 6. 关键机制
 
 ### 6.1 配置快照 + 一键回滚
-顶栏「快照」按钮：`aggregate.json` / DSH 侧 `aggregate.json` / `state.json` / `channel-usage.json` 四份各存快照。启动、退出各存一份，之后每 2 分钟一份（**内容未变则跳过**），每个文件最多 40 份。回滚前先自动存一份 `pre-restore`（回滚本身可再回滚），恢复为原子替换，完成后提示重启（面板内有「立即重启 XIOM」）。不存在的文件也记录为「当时不存在」，所以误删同样能回滚。脚本/单元测试：`snapshot.mjs`、`scripts/test-snapshot.mjs`。
+顶栏「快照」按钮：`aggregate.json` / 插件默认位置的同名文件 / `state.json` / `channel-usage.json` 四份各存快照。启动、退出各存一份，之后每 2 分钟一份（**内容未变则跳过**），每个文件最多 40 份。回滚前先自动存一份 `pre-restore`（回滚本身可再回滚），恢复为原子替换，完成后提示重启（面板内有「立即重启 XIOM」）。不存在的文件也记录为「当时不存在」，所以误删同样能回滚。脚本/单元测试：`snapshot.mjs`、`scripts/test-snapshot.mjs`。
 
 ### 6.2 关窗到托盘
 关闭窗口 → 窗口隐藏，网关继续跑（首次会弹气泡提示）；彻底退出用托盘菜单「退出」。托盘菜单可勾选「关闭窗口时缩到托盘」取消该行为，另有「开机自启」。
@@ -371,7 +371,7 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 
 | 脚本 | 作用 |
 | --- | --- |
-| `strip-community.mjs` | 去掉「点 Star」「交流群」、二维码资源、26 条 locale、更新面板外链、DSH→XIOM 品牌替换、版本号钉到 `package.json` 的 `version` |
+| `strip-community.mjs` | 去掉「点 Star」「交流群」、二维码资源、26 条 locale、更新面板外链、宿主品牌替换成 XIOM、版本号钉到 `package.json` 的 `version` |
 | `patch-usage-strategy.mjs` | 让每渠道「账号使用方式」真正生效（见 4.5） |
 | `patch-combo-platforms.mjs` | 组合成员的展开要认得登录渠道（否则 `trae:x` 被改写成 `trae/x`） |
 | `patch-split-platforms.mjs` | 把成员还原成编辑器分组时保留 `channel:model` 形式 |
@@ -387,7 +387,7 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 | `patch-pool-display.mjs` | 账号池显示修复（今日已领、签到状态、凭据到期标识、冷启动「预热中」自愈） |
 | `patch-app-icon.mjs` | 侧栏品牌图标换成应用图标 `/icon.png` |
 | `patch-brand-icon-only.mjs` | 侧栏品牌区整块置空（品牌只在顶栏） |
-| `patch-remove-rail-links.mjs` | 移除无意义的「侧栏入口」开关（DSH 宿主专属功能） |
+| `patch-remove-rail-links.mjs` | 移除无意义的「侧栏入口」开关（插件面向宿主、XIOM 里没有对象的功能） |
 
 ## 8. 构建与验收
 
@@ -440,7 +440,7 @@ CDP 工具：`audit/lib.mjs`（`connect(9339)` → `{evaluate, shot, sleep}`）�
 - `THIRD-PARTY-NOTICES.txt` 第一节写明「哪些文件被改、改了什么、为什么」；
 - 托盘「关于 XIOM」直接给出上游名称、作者、链接与 MIT 许可，用户不需要翻源码才能看到归属。
 
-XIOM 是**独立应用**，不是 XD Pool 的官方版本，也未获其背书。上游界面里的交流群 / Star 入口在打包时被移除（那是 DSH 宿主侧的东西，XIOM 里点它没有意义），但**署名与链接不删除** —— 删掉入口和删掉署名是两件事。
+XIOM 是**独立应用**，不是 XD Pool 的官方版本，也未获其背书。上游界面里的交流群 / Star 入口在打包时被移除（那是插件面向宿主的东西，XIOM 里点它没有意义），但**署名与链接不删除** —— 删掉入口和删掉署名是两件事。
 
 ### 9.3 仓库卫生
 - `npm run scan`（`scripts/scan-secrets.mjs`）扫描所有受版本控制的文件：DPAPI 块、网关密钥、`sk-*` / `sk-ant-*` / `ghp_*` / `AKIA*` / 私钥块、字面量 Bearer 与 `x-api-key`。命中即 `exit 1`；`--all` 另附「本机痕迹」（个人绝对路径、个人邮箱）提示，第三方版权行豁免。

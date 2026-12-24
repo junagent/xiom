@@ -160,7 +160,7 @@ Pro 解锁的是 7 位「团队 / 规模化」能力，每一条在免费版里�
 
 ```
 Electron 主进程 (main.mjs)
- ├─ backend.mjs   cordis 容器 + DSH 宿主服务(llm/webServer/settings/credentials/connection)
+ ├─ backend.mjs   cordis 容器 + 账号池运行所需的宿主服务(llm/webServer/settings/credentials/connection)
  │                └─ 原版 dsh-xdpool 插件 apply() → 全部 lane + OpenAI shim + LAN relay
  ├─ gateway.mjs   对外 8326：路由、代理、多密钥、限额、熔断、账本接线
  ├─ gateway-anthropic.mjs  Anthropic Messages 的请求/响应/流式翻译（含工具调用与 reasoning 兜底）
@@ -187,7 +187,7 @@ npm run dist:portable    # 便携版（免安装，单 exe）
 `npm run strip` 会在打包前对 `node_modules/dsh-xdpool` 打一串补丁（去社区入口、改文案、修显示等），
 `predist` 已把它挂在 `dist` 之前，所以直接 `npm run dist` 即可。
 
-上游插件数据目录沿用 `~/.dsh/.xdpool`（与 DSH 共享账号池、路由链、API Key）；
+上游插件数据目录沿用 `~/.dsh/.xdpool`（账号池插件自己的位置：账号、路由链、API Key 都在这里）；
 XIOM 自己的设置放 `%APPDATA%\XIOM\xiom\`（`settings.json` 会被上游整体重写，因此壳层偏好走 sidecar：
 `ui-theme.json`、`keys.json`、`embeddings.json`、`snapshots/`、`dsh-sync.json`、`logs/`）。
 
