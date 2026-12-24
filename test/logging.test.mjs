@@ -39,6 +39,16 @@ test('日志按天分文件，只留最近 7 天', () => withDir((dir) => {
   assert.ok(readFileSync(join(dir, names[names.length - 1]), 'utf8').includes('hello'))
 }))
 
+test('超长日志行被截断，不把整段上游错误写进文件', () => withDir((dir) => {
+  const log = createLogging({ dir: () => dir })
+  log.write('ERROR', ['body', 'x'.repeat(50000)])
+  const text = readFileSync(join(dir, 'xiom-' + localDay() + '.log'), 'utf8')
+  const line = text.split('\n').find((row) => row.includes('body')) ?? ''
+  assert.ok(line.length < 8300, 'one line stays under the cap: ' + line.length)
+  assert.ok(line.includes('已截断'))
+  assert.ok(text.includes('body'), 'the beginning is kept')
+}))
+
 test('对象与 Error 都能变成一行，写不进去也不抛', () => withDir((dir) => {
   const log = createLogging({ dir: () => dir })
   log.write('ERROR', ['boom', new Error('kaput'), { a: 1 }])

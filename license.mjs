@@ -158,13 +158,32 @@ export function licensePath(dataDir) {
   return path.join(dir, 'license.key')
 }
 
+/* Read with one retry: an antivirus or indexer holding license.key for a moment used to look
+   exactly like "no license" and silently drop a paying user to the free tier. */
 export function readLicenseFile(file = licensePath()) {
-  try { return fs.readFileSync(file, 'utf8').trim() } catch { return '' }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try { return fs.readFileSync(file, 'utf8').trim() } catch (e) {
+      if (e?.code === 'ENOENT') return ''
+      if (attempt === 1) return ''
+      const pause = (ms) => { try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms) } catch { /* not here */ } }
+      pause(60)
+    }
+  }
+  return ''
 }
 
+/* Atomic, like every other file XIOM owns: a crash or power cut mid-write must not leave a
+   truncated key, which would read as "no license" and cost the user their activation. */
 export function writeLicenseFile(token, file = licensePath()) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
-  fs.writeFileSync(file, token.trim() + '\n', 'utf8')
+  const tmp = file + '.tmp'
+  fs.writeFileSync(tmp, token.trim() + '\n', 'utf8')
+  for (let attempt = 0; ; attempt++) {
+    try { fs.renameSync(tmp, file); break } catch (e) {
+      if (attempt >= 5) { try { fs.rmSync(tmp, { force: true }) } catch { /* leave it */ } throw e }
+      try { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60) } catch { /* not here */ }
+    }
+  }
   return file
 }
 

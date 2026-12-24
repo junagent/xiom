@@ -10,6 +10,9 @@ import { appendFileSync, mkdirSync, readdirSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 
 const KEEP_DAYS = 7
+/* One log line is a line, not a document. A 40 MB upstream error body used to land in the file
+   whole (and in the string the redactor splits), which made the log unreadable and slow. */
+const MAX_LINE = 8192
 
 const two = (n) => String(n).padStart(2, '0')
 
@@ -65,7 +68,11 @@ export function createLogging(options) {
       const folder = dir()
       if (day !== logDay) { mkdirSync(folder, { recursive: true }); logDay = day; prune(folder, day) }
       const text = args.map((a) => (typeof a === 'string' ? a : a instanceof Error ? (a.stack ?? a.message) : safeJson(a))).join(' ')
-      appendFileSync(join(folder, 'xiom-' + day + '.log'), redact(stamp() + ' ' + level + ' ' + text) + '\n')
+      /* Redact FIRST, then cut: cutting first could leave the first half of a key in the file
+         because the second half is past the limit. */
+      const line = redact(stamp() + ' ' + level + ' ' + text)
+      const body = line.length > MAX_LINE ? line.slice(0, MAX_LINE) + ' …（已截断 ' + (line.length - MAX_LINE) + ' 字符）' : line
+      appendFileSync(join(folder, 'xiom-' + day + '.log'), body + '\n')
     } catch { /* a broken log must never break the app */ }
   }
 
