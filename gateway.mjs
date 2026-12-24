@@ -1016,10 +1016,45 @@ export function createGateway(options) {
    * verbatim to the pool and comes back as a 502 "the channel reported a failure without a
    * message" from whichever account answered first — which reads like a broken account.
    */
+  /* Largest body we will buffer. Without a cap, one POST with a 4 GB "messages" array parks the
+     whole app: the process holds the bytes in memory and every other caller waits behind it.
+     32 MiB is far above a real context window (a 1 M-token prompt is ~4 MiB of UTF-8). */
+  const MAX_BODY_BYTES = (() => {
+    const mb = Number(process.env.XIOM_GATEWAY_MAX_BODY_MB)
+    return Number.isFinite(mb) && mb > 0 ? Math.round(mb * 1048576) : 32 * 1048576
+  })()
+
+  function bodyTooLarge(limit) {
+    const error = new Error('request body is larger than ' + Math.round(limit / 1048576)
+      + ' MiB; send fewer or shorter messages, or raise XIOM_GATEWAY_MAX_BODY_MB')
+    error.code = 'BODY_TOO_LARGE'
+    return error
+  }
+
   async function readBody(req) {
+    /* Trust the declared length first, so an oversized upload is refused before we read it. */
+    const declared = Number(req.headers['content-length'])
+    if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) throw bodyTooLarge(MAX_BODY_BYTES)
     const chunks = []
-    for await (const chunk of req) chunks.push(chunk)
+    let total = 0
+    for await (const chunk of req) {
+      total += chunk.length
+      if (total > MAX_BODY_BYTES) throw bodyTooLarge(MAX_BODY_BYTES)
+      chunks.push(chunk)
+    }
     return Buffer.concat(chunks).toString('utf8')
+  }
+
+  /* readBody, but an oversized body becomes a plain 413 sentence instead of a generic 500. */
+  async function readBodyOr(req, res, reply) {
+    try {
+      return await readBody(req)
+    } catch (error) {
+      if (error?.code !== 'BODY_TOO_LARGE') throw error
+      state.stats.failed += 1
+      reply(res, 413, error.message)
+      return null
+    }
   }
 
   /**
@@ -1066,7 +1101,8 @@ export function createGateway(options) {
   function handleEmbeddings(req, res) {
     return (async () => {
       if (req.method !== 'POST') { state.stats.failed += 1; return openaiError(res, 405, 'method not allowed', 'invalid_request_error') }
-      const raw = await readBody(req)
+      const raw = await readBodyOr(req, res, openaiError)
+      if (raw === null) return
       let body
       try { body = JSON.parse(raw === '' ? '{}' : raw) } catch {
         state.stats.failed += 1
@@ -2915,7 +2951,7 @@ export function createGateway(options) {
         /* 042: 聚合计数/护栏摘要/最近验证, 旧字段不变, 不带渠道明细与账号密钥标识. */
         ...healthRoutingSummary({ doc: sw.doc, channels: [...new Set((options.catalog?.list?.() ?? [])
           .map((e) => e.channel || channelOf(e.id)).filter((c) => c !== ''))] }) } })(),
-      listen: { host: state.host, port: state.port }, lan: state.host === '0.0.0.0' ? (options.lanAddresses?.() ?? []) : [], limits: { keys: keyring().filter((k) => k?.enabled !== false).length + (state.key === '' ? 0 : 1), maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } })
+      listen: { host: state.host, port: state.port }, lan: state.host === '0.0.0.0' ? (options.lanAddresses?.() ?? []) : [], limits: { keys: keyring().filter((k) => k?.enabled !== false).length + (state.key === '' ? 0 : 1), maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal(), maxBodyBytes: MAX_BODY_BYTES } })
     if (!state.enabled) { state.stats.failed += 1; return openaiError(res, 503, 'the XIOM gateway is switched off', 'service_unavailable') }
     const identity = identify(req)
     ledgerIdentity = identity
@@ -2931,7 +2967,8 @@ export function createGateway(options) {
     enterFlight(identity, res)
     try {
       if (path === '/v1/chat/completions' && req.method === 'POST') {
-        const raw = await readBody(req)
+        const raw = await readBodyOr(req, res, openaiError)
+        if (raw === null) return
         let body
         try { body = JSON.parse(raw === '' ? '{}' : raw) } catch { state.stats.failed += 1; return openaiError(res, 400, 'body is not JSON', 'invalid_request_error') }
         const problem = chatBodyProblem(body)
@@ -2981,7 +3018,8 @@ export function createGateway(options) {
       /* Anthropic Messages: translated, never proxied — the relay speaks chat/completions only. */
       if (MESSAGES_PATHS.has(path) || COUNT_TOKENS_PATHS.has(path)) {
         if (req.method !== 'POST') return anthropicError(res, 405, 'method not allowed')
-        const raw = await readBody(req)
+        const raw = await readBodyOr(req, res, anthropicError)
+        if (raw === null) return
         let body = {}
         try { body = JSON.parse(raw === '' ? '{}' : raw) } catch {
           state.stats.failed += 1
@@ -3013,10 +3051,10 @@ export function createGateway(options) {
       if (PROXIED.has(path)) return proxy(req, res)
       if (RESPONSES_PATHS.has(path)) {
         if (req.method !== 'POST') return openaiError(res, 405, 'method not allowed')
-        const chunks = []
-        for await (const chunk of req) chunks.push(chunk)
+        const raw = await readBodyOr(req, res, openaiError)
+        if (raw === null) return
         let body
-        try { body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return openaiError(res, 400, 'body is not JSON') }
+        try { body = JSON.parse(raw === '' ? '{}' : raw) } catch { return openaiError(res, 400, 'body is not JSON') }
         if (typeof body.model === 'string' && body.model.startsWith('xiom/')) return await handleResponses(req, res, body, identity)
         /* /v1/responses carries the prompt in input (string or item array) and its own budget field. */
         const respText = JSON.stringify(body.input ?? body.messages ?? '')

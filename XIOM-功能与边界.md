@@ -1,6 +1,6 @@
 # XIOM 功能与边界说明书
 
-版本 1.4.0 · 生成于 2026-12-24 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
+版本 1.4.2 · 生成于 2026-12-24 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
 
 ## 1. 这是什么
 
@@ -9,8 +9,8 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 项 | 值 |
 | --- | --- |
 | 安装目录 | `C:\Users\16400\AppData\Local\Programs\XIOM\XIOM.exe` |
-| 安装包 | `release\XIOM Setup 1.3.0.exe`（130,144,761 字节，NSIS，可选安装目录） |
-| 便携包 | `release\XIOM-Portable-1.3.0.exe`（116,867,154 字节，单文件免安装） |
+| 安装包 | `release\XIOM Setup 1.4.2.exe`（NSIS，可选安装目录；字节数与 SHA256 见发布页 `SHA256SUMS.txt`） |
+| 便携包 | `release\XIOM-Portable-1.4.2.exe`（`npm run dist:portable` 产出，单文件免安装） |
 | 界面端口 | `http://127.0.0.1:8325`（默认；被占则顺延，见 §6.15） |
 | 网关端口 | `127.0.0.1:8326`（OpenAI 兼容；被占则自动换端口并在面板与自检里说明，见 §6.15） |
 | 池子内部 relay | `127.0.0.1:8331`（由宿主分配，仅本进程内部使用，不要对外暴露） |
@@ -149,7 +149,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 登记时会去问一次 `/v1/models`；端点不允许列模型（如部分中转）时，保存仍成功但模型列表为空，需要手动填模型名（`models` 字段可逗号分隔）。
 
 ### 4.7 其他
-- 「检查更新」是**假的**：固定显示「已是最新版本 v<package.json 的 version>」（当前 1.3.0），没有自更新通道（按用户指示保持现状）。
+- 「检查更新」是**假的**：固定显示「已是最新版本 v<package.json 的 version>」（当前 1.4.2），没有自更新通道（按用户指示保持现状）。
 - 快照**不含凭据**（`.credentials.yaml` 与密钥）；换机迁移请用「备份」页导出。
 - 快照回滚需重启 XIOM 生效（池子把配置缓存在内存）。
 - 网关 key 用 Windows DPAPI（safeStorage）加密存在 `settings.json` 的 `gatewayKeyEnc`；绑定当前 Windows 账号，换用户/换机需重置。
@@ -160,6 +160,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 思考挡位在**不受支持时会静默退化**：上游对不认识的 `reasoning_effort` 不报错，只回落到它自己的默认值（实测 `zzz-nonsense` 与不传几乎一致）。所以「同步到 DSH」只写有依据的挡位。
 - 「同步到 DSH」改的是 DeepSeek Harness 的 profile，**必须重启 DSH 才生效**（XIOM 不会替你重启，那会杀掉正在跑的会话）；名单随池子当前暴露的模型波动（实测在 40 与 70 之间），重启 XIOM 会自动重同步一次。
 - 账本按天一个文件、保留 30 天；模型目录与账本都是本机明文文件，不加密（里面没有凭据）。
+- 请求体上限 **32 MiB**（`XIOM_GATEWAY_MAX_BODY_MB` 可改）：超过的请求立刻回 `413`，说清上限与怎么调，不会把进程顶住、也不会被转发给上游。`GET /health` 的 `limits.maxBodyBytes` 公布当前值（字节）。
 - 非流式请求有 120 秒的「整段回答」上限（超时即 504）：如果要让模型写很长的非流式内容，请改用流式，或调大 `XIOM_GATEWAY_NONSTREAM_MS`。
 - 渠道熔断是**本机进程内**的判断（内存计数 + 目录冷却），重启 XIOM 会清掉失败计数（冷却截止时间仍在目录里）。
 - 渠道熔断按「模型名的渠道前缀」归并，所以同一个渠道的不同账号共享这一个开关；它**不区分是哪个账号坏了** —— 账号级证据由下面的「凭据哨兵」与账本的 `accounts` 列补上（见 6.10）。
@@ -430,7 +431,7 @@ env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec
 
 静默安装并核对包内容（asar 路径**不带**前导反斜杠）：
 ```
-spawnSync('release\\XIOM Setup 1.3.0.exe', ['/S'])                 // 约 36–44 秒
+spawnSync('release\\XIOM Setup 1.4.2.exe', ['/S'])                 // 约 36–44 秒
 asar.extractFile(arch, 'gateway.mjs')                            // 核对代码版本
 asar.extractFile(arch, 'renderer\\app.js')
 ```

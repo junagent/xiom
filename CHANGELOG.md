@@ -2,6 +2,22 @@
 
 XIOM 的版本号为三段式：**主版本.次版本.修订**。任何能改变外部行为的东西（新增协议、新增面板、配置格式变化）都会升次版本；只修 bug 的升修订。
 
+## 1.4.2 — 2026-12-24
+
+**稳定性与工程门禁：请求体上限、源码门禁、CI 真构建**
+
+### 修复
+
+- **请求体没有上限。** `readBody` 把正文全部堆在内存里：一个 4 GB 的 `messages` 能让整个网关卡住，其它调用一起排队。现在上限 32 MiB（`XIOM_GATEWAY_MAX_BODY_MB` 可改），超限立刻回 `413` 并说清上限与怎么调；先看 `content-length`，超大上传不再被读进内存；四种入口（chat / responses / messages / embeddings）同一处理，`GET /health` 的 `limits.maxBodyBytes` 公布当前值。
+- **UI 诊断包端点的正文也没上限。** 只接受一个小开关，现在超过 1 MiB 直接 `413`。
+
+### 新增
+
+- **源码门禁 `npm run lint`（零依赖、不联网）**：所有 `.mjs` 用 `node --check` 解析；`build.files` / `extraResources` 里写死的文件必须存在（1.4.0 的启动失败就是漏文件）；`XIOM-功能与边界.md` 的版本号与安装包名必须与 `package.json` 一致。
+- **CI 变真门禁**：`npm run lint` → `npm run build:renderer` → 密钥扫描 → `npm test`，渲染层构建失败也会被拦住。
+- 新增 `test/gateway-body-limit.test.mjs`（6 条）：小请求照常通过；带与不带 `content-length` 的超大请求都回 413 且不转发上游；Anthropic 入口回 Anthropic 形状的错误；`/health` 公布上限。
+- **文档与实测对齐**：README 测试条数与实际一致（271），功能说明书版本、安装包名、请求体上限同步。
+
 ## 1.4.1 — 2026-12-24
 
 **修 1.4.0 安装包启动失败；界面清干净；价格收敛为免费 + ¥49 买断**

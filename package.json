@@ -1,7 +1,7 @@
 {
   "name": "xiom",
   "productName": "XIOM",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "type": "module",
   "description": "XIOM — 多模型智能路由桌面端：聚合账号池、路由链与本地 OpenAI 兼容网关",
   "main": "main.mjs",
@@ -31,7 +31,8 @@
     "notices": "node scripts/make-notices.mjs",
     "patch:dashboard": "node scripts/patch-rename-dashboard.mjs && node scripts/verify-community-clean.mjs",
     "scan": "node scripts/scan-secrets.mjs",
-    "verify": "npm test && npm run scan",
+    "lint": "node scripts/check-source.mjs",
+    "verify": "npm run lint && npm test && npm run scan",
     "verify:clean": "node scripts/verify-community-clean.mjs",
     "dist:portable": "electron-builder --win portable",
     "build:src": "node scripts/build-from-source.mjs",

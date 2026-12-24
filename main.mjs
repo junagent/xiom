@@ -1441,7 +1441,14 @@ async function boot() {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     const chunks = []
-    for await (const chunk of req) chunks.push(chunk)
+    let total = 0
+    for await (const chunk of req) {
+      total += chunk.length
+      /* The UI only ever posts a small flag object here. Cap it so a stray client cannot
+         park the main process by streaming gigabytes into this endpoint. */
+      if (total > 1048576) return json(res, 413, { error: 'body is larger than 1 MiB' })
+      chunks.push(chunk)
+    }
     let patch = {}
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     try {

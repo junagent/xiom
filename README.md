@@ -146,6 +146,8 @@ Pro 解锁的是 7 位「团队 / 规模化」能力，每一条在免费版里�
 
 鉴权：`Authorization: Bearer <key>` 或 `x-api-key: <key>`。明文只在创建时显示一次（磁盘上只有 sha256）。
 
+请求体上限 32 MiB（`XIOM_GATEWAY_MAX_BODY_MB` 可改）：超限立刻 `413`，不进上游，不占内存。
+
 ## 安装方式与数据在哪
 
 | 方式 | 程序 | 数据 |
@@ -178,7 +180,8 @@ Electron 主进程 (main.mjs)
 npm install --legacy-peer-deps
 npm run build:renderer   # 打包 react 到 renderer/vendor.js
 npm start                # 开发运行
-npm test                 # 125 条测试（约 7 秒，不联网、不碰账号池）
+npm run lint             # 源码门禁：所有 .mjs 可解析、打包清单完整、文档版本一致
+npm test                 # 271 条测试（约 11 秒，不联网、不碰账号池）
 npm run dist             # 安装版 → release/XIOM Setup <版本>.exe
 npm run dist:portable    # 便携版（免安装，单 exe）
 ```
