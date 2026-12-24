@@ -161,6 +161,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 「同步到 DSH」改的是 DeepSeek Harness 的 profile，**必须重启 DSH 才生效**（XIOM 不会替你重启，那会杀掉正在跑的会话）；名单随池子当前暴露的模型波动（实测在 40 与 70 之间），重启 XIOM 会自动重同步一次。
 - 账本按天一个文件、保留 30 天；模型目录与账本都是本机明文文件，不加密（里面没有凭据）。
 - 请求体上限 **32 MiB**（`XIOM_GATEWAY_MAX_BODY_MB` 可改）：超过的请求立刻回 `413`，说清上限与怎么调，不会把进程顶住、也不会被转发给上游。`GET /health` 的 `limits.maxBodyBytes` 公布当前值（字节）。
+- 回包也有上限：非流式 **64 MiB**（`XIOM_GATEWAY_MAX_REPLY_MB` 可改，超出回 `502`），流式缓冲与模型列表/体检回包各 **8 MiB**。转发请求时不带客户端的 `accept-encoding`（上游因此不会回 gzip），重建过的流式应答不转发上游的 `content-length`。
 - 非流式请求有 120 秒的「整段回答」上限（超时即 504）：如果要让模型写很长的非流式内容，请改用流式，或调大 `XIOM_GATEWAY_NONSTREAM_MS`。
 - 渠道熔断是**本机进程内**的判断（内存计数 + 目录冷却），重启 XIOM 会清掉失败计数（冷却截止时间仍在目录里）。
 - 渠道熔断按「模型名的渠道前缀」归并，所以同一个渠道的不同账号共享这一个开关；它**不区分是哪个账号坏了** —— 账号级证据由下面的「凭据哨兵」与账本的 `accounts` 列补上（见 6.10）。
@@ -350,7 +351,7 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 
 | 文件 | 职责 |
 | --- | --- |
-| `gateway.mjs`（约 1,974 行） | 监听、鉴权、限额与渠道并发、代理、`/v1/responses` 的会话存储与流式、模型列表与探测 |
+| `gateway.mjs`（约 3,280 行） | 监听、鉴权、限额与渠道并发、代理、`/v1/responses` 的会话存储与流式、模型列表与探测 |
 | `gateway-anthropic.mjs`（约 286 行） | Anthropic Messages 的全部翻译（请求体、工具、stop_reason、流式事件、reasoning 兜底），通过 `createAnthropicTranslator(deps)` 显式注入依赖 |
 | `logging.mjs`（约 100 行） | 按天日志、7 天保留、`registerSecret` + 脱敏 |
 

@@ -69,6 +69,14 @@ const NONSTREAM_TIMEOUT_MS = Math.min(envMs('XIOM_GATEWAY_NONSTREAM_MS', 120000,
    for once per model it serves. */
 const CHANNEL_FAIL_LIMIT = envMs('XIOM_GATEWAY_CHANNEL_FAILS', 3, 2)
 const CHANNEL_COOLDOWN_MS = envMs('XIOM_GATEWAY_CHANNEL_COOLDOWN_MS', 10 * 60 * 1000, 30000)
+/* Any buffer on the answer path has a ceiling: an upstream that never stops sending — or sends
+   junk that never contains a frame delimiter — would otherwise grow the heap until the app dies. */
+const MAX_REPLY_BYTES = (() => {
+  const mb = Number(process.env.XIOM_GATEWAY_MAX_REPLY_MB)
+  return Number.isFinite(mb) && mb > 0 ? Math.round(mb * 1048576) : 64 * 1048576
+})()
+const MAX_MODELS_BYTES = 8 * 1024 * 1024
+const MAX_SSE_BUFFER = 8 * 1024 * 1024
 
 /**
  * Streaming passthrough that repairs the one thing some clients cannot read: an answer that
@@ -158,6 +166,8 @@ function createSseFold() {
     return null
   }
   return {
+    /* 上游一直不送帧分隔符时 buf 会无限长大；调用方看到这个标记就结束请求。 */
+    get overflowed() { return buf.length > MAX_SSE_BUFFER },
     push(chunk) {
       /* SSE 的行分隔符可以是 LF、CRLF，甚至是单独的 CR（WHATWG Event Stream 明文允许）。
          过去这里只认 '\n\n'，于是合规但用 CRLF 回答的中转整段压在 buf 里，直到上游 end
@@ -807,6 +817,18 @@ export function createGateway(options) {
     const headers = { ...req.headers, host: url.host }
     delete headers.authorization
     delete headers['x-api-key']
+    /* Content negotiation and hop-by-hop headers belong to this hop, not to the caller: if the
+       client's accept-encoding is forwarded the relay may answer gzip, and the SSE repair below
+       reads gzip bytes as text — the stream then never finds a frame and the caller waits for
+       the socket. Asking for identity keeps the bytes readable, whatever the client asked for. */
+    delete headers['accept-encoding']
+    delete headers['connection']
+    delete headers['keep-alive']
+    delete headers['proxy-connection']
+    delete headers['transfer-encoding']
+    delete headers['te']
+    delete headers['trailer']
+    delete headers['upgrade']
     if (payload !== undefined) {
       headers['content-length'] = String(Buffer.byteLength(payload))
       delete headers['transfer-encoding']
@@ -889,12 +911,26 @@ export function createGateway(options) {
         /* The token counts travel in the last frame of the stream, but the answer is already on
            its way out: keep the tail of the raw text just long enough to read the usage block. */
         let tailWindow = ''
-        res.writeHead(code, up.headers)
+        /* The body below is rebuilt (reasoning injected, tool frames rebased), so a length the
+           upstream declared is no longer true of what we send; and a forwarded connection header
+           would tie the caller's socket to the upstream's lifetime. */
+        const streamHeaders = { ...up.headers }
+        delete streamHeaders['content-length']
+        delete streamHeaders['transfer-encoding']
+        delete streamHeaders['connection']
+        delete streamHeaders['keep-alive']
+        res.writeHead(code, streamHeaders)
         up.on('data', (chunk) => {
           if (done) return
           const raw = decoder.write(chunk)
           tailWindow = (tailWindow + raw).slice(-4096)
           const out1 = fold.push(raw)
+          if (fold.overflowed) {
+            failNow('the upstream stream sent more than ' + Math.round(MAX_SSE_BUFFER / 1048576)
+              + ' MiB without a single SSE frame; the channel is not speaking event-stream', 502, 'upstream_error')
+            try { up.destroy(new Error('unframed stream')) } catch { /* already gone */ }
+            return
+          }
           if (out1 === '' || res.destroyed) return
           /* A slow client must slow the upstream down, not fill our heap: when the socket
              buffer is full, pause the upstream until the client drains. */
@@ -921,7 +957,19 @@ export function createGateway(options) {
       }
       /* Not streaming: buffer so the answer can be repaired and the length is honest. */
       const chunks = []
-      up.on('data', (chunk) => { if (!done) chunks.push(chunk) })
+      let received = 0
+      up.on('data', (chunk) => {
+        if (done) return
+        received += chunk.length
+        if (received > MAX_REPLY_BYTES) {
+          chunks.length = 0
+          failNow('the upstream answer is larger than ' + Math.round(MAX_REPLY_BYTES / 1048576)
+            + ' MiB; raise XIOM_GATEWAY_MAX_REPLY_MB only if the channel really answers that big', 502, 'upstream_error')
+          try { up.destroy(new Error('reply too large')) } catch { /* already gone */ }
+          return
+        }
+        chunks.push(chunk)
+      })
       up.on('end', () => {
         if (done) return
         let payload = Buffer.concat(chunks)
@@ -1354,6 +1402,7 @@ export function createGateway(options) {
       const req = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
         upstreamAnswer = up
         const chunks = []
+        let received = 0
         up.on('error', (error) => {
           if (!Number.isInteger(error?.xiomStatus) && !Number.isInteger(error?.upstreamStatus)) {
             error.xiomStatus = 502
@@ -1374,6 +1423,16 @@ export function createGateway(options) {
             if (answerTimer !== null) { clearTimeout(answerTimer); answerTimer = null }
           }
           if (trace !== null && trace.ttfbMs === null) trace.ttfbMs = Date.now() - startedAt
+          received += c.length
+          if (received > MAX_REPLY_BYTES) {
+            const failure = new Error('the upstream answer is larger than ' + Math.round(MAX_REPLY_BYTES / 1048576)
+              + ' MiB; raise XIOM_GATEWAY_MAX_REPLY_MB only if the channel really answers that big')
+            failure.xiomStatus = 502
+            failure.xiomType = 'upstream_error'
+            finish(false, failure)
+            try { up.destroy(failure) } catch { /* already gone */ }
+            return
+          }
           chunks.push(c)
         })
         up.on('end', () => {
@@ -1555,6 +1614,12 @@ export function createGateway(options) {
           if (trace !== null && trace.ttfbMs === null) trace.ttfbMs = Date.now() - streamStarted
         }
         buffer += chunk
+        if (buffer.length > MAX_SSE_BUFFER) {
+          finishFail(new Error('the upstream stream sent more than ' + Math.round(MAX_SSE_BUFFER / 1048576)
+            + ' MiB without a line break; the channel is not speaking event-stream'), 502)
+          try { up.destroy() } catch { /* already gone */ }
+          return
+        }
         let index
         while ((index = buffer.indexOf('\n')) >= 0) {
           const line = buffer.slice(0, index).trim()
@@ -2163,6 +2228,13 @@ export function createGateway(options) {
             if (!buffered.includes('\n\n')) return
             committed = true
             clearTimeout(timer)
+            /* 首帧之后 attempt 的预算计时器已经收工：改挂读空闲期限。否则上游在这里停住，
+               已提交的流既不会重试也不会结束，只能等客户端自己掐断。 */
+            out.setTimeout(STREAM_IDLE_TIMEOUT_MS, () => {
+              if (settled) return
+              try { out.destroy(new Error('upstream idle after the first frame')) } catch { /* gone */ }
+              fail('upstream idle for ' + Math.round(STREAM_IDLE_TIMEOUT_MS / 1000) + 's after the first frame', 504, true)
+            })
             markModelOk(candidate.id, firstByteMs)
             traceOf(res).ttfbMs = firstByteMs
             setAliasHeaders(res, candidate)
@@ -2544,7 +2616,18 @@ export function createGateway(options) {
     const answer = await new Promise((resolve) => {
       const call = httpRequest({ hostname: target.hostname, port: target.port, path: '/v1/models', method: 'GET', headers }, (up) => {
         const chunks = []
-        up.on('data', (c) => chunks.push(c))
+        let received = 0
+        up.on('data', (c) => {
+          if (received === -1) return
+          received += c.length
+          /* 4 万行模型表也只有几 MB；超过这个数就是上游坏了，不要跟着吃内存。 */
+          if (received > MAX_MODELS_BYTES) {
+            received = -1
+            try { up.destroy(new Error('model list is over ' + Math.round(MAX_MODELS_BYTES / 1048576) + ' MiB')) } catch { /* gone */ }
+            return
+          }
+          chunks.push(c)
+        })
         up.on('end', () => resolve({ code: up.statusCode ?? 502, payload: Buffer.concat(chunks) }))
         up.on('error', (e) => resolve({ code: 502, payload: Buffer.from(JSON.stringify({ error: { message: String(e?.message ?? e) } })) }))
       })
@@ -2657,7 +2740,17 @@ export function createGateway(options) {
     const answer = await new Promise((resolve) => {
       const call = httpRequest({ hostname: target.hostname, port: target.port, path: '/v1/models', method: 'GET', headers }, (up) => {
         const chunks = []
-        up.on('data', (c) => chunks.push(c))
+        let received = 0
+        up.on('data', (c) => {
+          if (received === -1) return
+          received += c.length
+          if (received > MAX_MODELS_BYTES) {
+            received = -1
+            try { up.destroy(new Error('model list is over ' + Math.round(MAX_MODELS_BYTES / 1048576) + ' MiB')) } catch { /* gone */ }
+            return
+          }
+          chunks.push(c)
+        })
         up.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
       })
       call.on('error', () => resolve(''))
@@ -2709,7 +2802,19 @@ export function createGateway(options) {
       }
       const call = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
         const chunks = []
-        up.on('data', (c) => { if (ttfbMs === null) ttfbMs = Date.now() - started; chunks.push(c) })
+        let received = 0
+        up.on('data', (c) => {
+          if (received === -1) return
+          if (ttfbMs === null) ttfbMs = Date.now() - started
+          received += c.length
+          /* 体检只要两个 token；超过 8 MiB 的「答案」不值得留在内存里。 */
+          if (received > MAX_MODELS_BYTES) {
+            received = -1
+            try { up.destroy(new Error('probe answer is over ' + Math.round(MAX_MODELS_BYTES / 1048576) + ' MiB')) } catch { /* gone */ }
+            return
+          }
+          chunks.push(c)
+        })
         up.on('error', (error) => finish(false, String(error?.message ?? error)))
         up.on('aborted', () => finish(false, 'upstream aborted the answer'))
         up.on('end', () => {
