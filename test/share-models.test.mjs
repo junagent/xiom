@@ -70,3 +70,24 @@ test('共享清单：池子设成「共享全部模型」时一个字都不写',
   assert.equal(stub.state.posts.length, 0)
   await stub.close()
 })
+
+test('池子目录：只取有账号且没过期的渠道，其余一律不要', async () => {
+  const { modelsForLiveChannels } = await import('../backend.mjs')
+  const candidates = [
+    { id: 'loomy:deepseek-v4.1-flash-1214' },
+    { id: 'buddy:auto' },
+    { id: 'raccoon:sn-x' },
+    { id: 'trae:glm-5.4' },
+    { id: 'combo:主力' },
+    { id: 'opencode/deepseek-v4.1-flash-free' },
+    { id: 'loomy:deepseek-v4.1-flash-1214' },
+  ]
+  const ids = modelsForLiveChannels(candidates, {
+    channels: new Set(['loomy', 'buddy', 'raccoon', 'trae', 'combo']),
+    live: new Set(['loomy', 'raccoon']),
+    dead: new Set(['raccoon']),
+    usable: (id) => !id.includes('\uFFFD'),
+  })
+  assert.deepEqual(ids, ['loomy:deepseek-v4.1-flash-1214'], '没账号、过期、聚合、别家 provider 都不进')
+  assert.deepEqual(modelsForLiveChannels(undefined, { channels: new Set(['loomy']), live: new Set(['loomy']) }), [])
+})

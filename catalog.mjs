@@ -250,6 +250,26 @@ export function createCatalog({ file, log = () => {} } = {}) {
       return removed
     },
 
+    /** Register model ids the pool offers for a channel that can answer, without any measurement.
+     *
+     *  Rows here come from calls XIOM has seen. A channel logged out for a while had its rows
+     *  pruned, and nothing wrote them back when it was logged in again — measured on loomy: the
+     *  new token answered 200 at the provider, but the channel stayed uncallable because its model
+     *  had no row, and the shared list (built from these rows) never got it back. New ids get a
+     *  blank row; existing rows are left untouched, so measured latency and tool flags survive. */
+    adopt(ids) {
+      const added = []
+      for (const raw of Array.isArray(ids) ? ids : []) {
+        const id = String(raw ?? '')
+        if (id === '' || id.includes('\uFFFD')) continue
+        if (doc.models[id] !== undefined) continue
+        if (entryOf(id) === null) continue
+        added.push(id)
+      }
+      if (added.length > 0) { schedule(); flush() }
+      return added
+    },
+
     patch(id, patch = {}) {
       const entry = entryOf(id)
       if (entry === null) return null

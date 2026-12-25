@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { randomBytes, createHash } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
 import { request as httpRequest } from 'node:http'
-import { startBackend, enableRelay, readRelay, readChannelRoster, refreshPoolCatalog, sharePoolModels } from './backend.mjs'
+import { startBackend, enableRelay, readRelay, readChannelRoster, refreshPoolCatalog, sharePoolModels, modelsForLiveChannels } from './backend.mjs'
 import { ensureRelay as ensurePoolRelay, RELAY_RETRY_MS } from './relay-guard.mjs'
 import { portIsFree, findFreePort, portOwner, describeOwner } from './ports.mjs'
 import { createGateway } from './gateway.mjs'
@@ -566,6 +566,7 @@ async function boot() {
      直接转发这份缓存 —— 于是「已经登出的平台还在，刚登录的平台不在」。盯住账号集合，一变就
      让池子重读目录，并按最新的账号集合过滤没账号的渠道。 */
   const poolSync = { signature: '' }
+  let poolSyncRetryUsed = false
   const syncPoolCatalog = async (why) => {
     try { poolChannels = await readChannelRoster(backend.root) } catch (e) { console.warn('[xiom] 通道名单没读到：' + String(e?.message ?? e)) }
     try {
@@ -618,6 +619,22 @@ async function boot() {
         const mode = typeof relayDoc?.modelsMode === 'string' ? relayDoc.modelsMode : ''
         const shared = Array.isArray(relayDoc?.shared) ? relayDoc.shared : null
         const usable = (id) => typeof id === 'string' && id !== '' && !id.includes('\uFFFD')
+        /* 池子目录里有、XIOM 自己的目录里已经没有的模型：渠道登出时这些行被清掉了，重新登录回来后
+           没有任何东西把行写回去（实测 loomy：新令牌直连上游 200，模型却始终不在共享清单里 ——
+           清单是从这些行算出来的）。按「有账号且没过期」补回空白行，下面才拿得到它们。 */
+        const offered = modelsForLiveChannels(relayDoc?.candidates, { channels: poolChannels, live, dead, usable })
+        /* 池子的模型目录是异步发现的：刚启动那一刻它还列不出渠道的模型（实测 loomy：账号早就有效，
+           开机那 8 秒里 candidates 还没就位）。没有模型可补时给一次补试，免得要等到下一次账号变化。 */
+        if (offered.length === 0 && poolSyncRetryUsed === false) {
+          poolSyncRetryUsed = true
+          const retry = setTimeout(() => { void syncPoolCatalog('池子目录补齐') }, 90000)
+          if (typeof retry.unref === 'function') retry.unref()
+        }
+        const back = catalog.adopt(offered)
+        if (back.length > 0) {
+          const channelsBack = [...new Set(back.map((id) => id.slice(0, id.indexOf(':'))))]
+          console.log('[xiom] 已补回池子里有账号的模型 ' + back.length + ' 个（' + channelsBack.join('、') + '）')
+        }
         /* 已知渠道：没账号或凭据过期的一律不共享；XIOM 不认识的条目保持原样。 */
         const keep = (shared ?? []).filter((id) => {
           const cut = String(id ?? '').indexOf(':')

@@ -421,6 +421,31 @@ export async function sharePoolModels(root, ids, { mode = '', shared = null } = 
   return { changed: true, count: want.length, added, removed }
 }
 
+/** Model ids the pool lists for channels that can answer right now.
+ *
+ *  The relay document carries `candidates`: every model of every channel the pool knows about,
+ *  with an account or not. XIOM's own catalogue only keeps rows it has seen, so a channel pruned
+ *  while it was logged out stays invisible after the user logs it in again. Taking the ids from
+ *  the pool instead is what makes a fresh login usable. Order is the pool's; duplicates dropped. */
+export function modelsForLiveChannels(candidates, { channels, live, dead = new Set(), usable = () => true } = {}) {
+  const roster = channels instanceof Set ? channels : new Set()
+  const liveSet = live instanceof Set ? live : new Set()
+  const deadSet = dead instanceof Set ? dead : new Set()
+  const out = []
+  const seen = new Set()
+  for (const row of Array.isArray(candidates) ? candidates : []) {
+    const id = String(row?.id ?? '')
+    if (id === '' || seen.has(id) || usable(id) !== true) continue
+    const cut = id.indexOf(':')
+    const channel = cut > 0 ? id.slice(0, cut) : ''
+    if (channel === '' || !roster.has(channel)) continue
+    if (!liveSet.has(channel) || deadSet.has(channel)) continue
+    seen.add(id)
+    out.push(id)
+  }
+  return out
+}
+
 export async function refreshPoolCatalog(root, { force = false } = {}) {
   if (!force && Date.now() - lastPoolCatalogRefreshAt < POOL_CATALOG_MIN_GAP_MS) return { skipped: true }
   const base = `http://127.0.0.1:${root.webServer.port}/plugins/dsh-xdpool/models/refresh`

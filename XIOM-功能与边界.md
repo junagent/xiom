@@ -1,6 +1,6 @@
 # XIOM 功能与边界说明书
 
-版本 1.4.6 · 生成于 2026-12-25 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
+版本 1.4.7 · 生成于 2026-12-25 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
 
 ## 1. 这是什么
 
@@ -9,8 +9,8 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 项 | 值 |
 | --- | --- |
 | 安装目录 | `C:\Users\16400\AppData\Local\Programs\XIOM\XIOM.exe` |
-| 安装包 | `release\XIOM Setup 1.4.6.exe`（NSIS，可选安装目录；字节数与 SHA256 见发布页 `SHA256SUMS.txt`） |
-| 便携包 | `release\XIOM-Portable-1.4.6.exe`（`npm run dist:portable` 产出，单文件免安装） |
+| 安装包 | `release\XIOM Setup 1.4.7.exe`（NSIS，可选安装目录；字节数与 SHA256 见发布页 `SHA256SUMS.txt`） |
+| 便携包 | `release\XIOM-Portable-1.4.7.exe`（`npm run dist:portable` 产出，单文件免安装） |
 | 界面端口 | `http://127.0.0.1:8325`（默认；被占则顺延，见 §6.15） |
 | 网关端口 | `127.0.0.1:8326`（OpenAI 兼容；被占则自动换端口并在面板与自检里说明，见 §6.15） |
 | 池子内部 relay | `127.0.0.1:8331`（由宿主分配，仅本进程内部使用，不要对外暴露） |
@@ -149,7 +149,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 登记时会去问一次 `/v1/models`；端点不允许列模型（如部分中转）时，保存仍成功但模型列表为空，需要手动填模型名（`models` 字段可逗号分隔）。
 
 ### 4.7 其他
-- 「检查更新」是**假的**：固定显示「已是最新版本 v<package.json 的 version>」（当前 1.4.6），没有自更新通道（按用户指示保持现状）。
+- 「检查更新」是**假的**：固定显示「已是最新版本 v<package.json 的 version>」（当前 1.4.7），没有自更新通道（按用户指示保持现状）。
 - 快照**不含凭据**（`.credentials.yaml` 与密钥）；换机迁移请用「备份」页导出。
 - 快照回滚需重启 XIOM 生效（池子把配置缓存在内存）。
 - 网关 key 用 Windows DPAPI（safeStorage）加密存在 `settings.json` 的 `gatewayKeyEnc`；绑定当前 Windows 账号，换用户/换机需重置。
@@ -412,7 +412,7 @@ env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec
 
 静默安装并核对包内容（asar 路径**不带**前导反斜杠）：
 ```
-spawnSync('release\\XIOM Setup 1.4.6.exe', ['/S'])                 // 约 36–44 秒
+spawnSync('release\\XIOM Setup 1.4.7.exe', ['/S'])                 // 约 36–44 秒
 asar.extractFile(arch, 'gateway.mjs')                            // 核对代码版本
 asar.extractFile(arch, 'renderer\\app.js')
 ```

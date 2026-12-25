@@ -130,3 +130,24 @@ test('目录清理：没有账号的渠道整批删掉并落盘，直连上游�
   catalog.close()
   rmSync(dir, { recursive: true, force: true })
 })
+
+test('目录：池子里有、目录里没有的模型能补回空白行，已测量过的行原样不动', () => {
+  const dir = temp()
+  const file = join(dir, 'catalog.json')
+  writeFileSync(file, JSON.stringify({
+    version: 1,
+    models: { 'loomy:old': { id: 'loomy:old', channel: 'loomy', okCount: 7, ttfbMs: 900 } },
+  }))
+  const catalog = createCatalog({ file, log: () => {} })
+  const added = catalog.adopt(['loomy:deepseek-v4.1-flash-1214', 'loomy:old', '', 'combo:\uFFFD'])
+  assert.deepEqual(added, ['loomy:deepseek-v4.1-flash-1214'])
+  assert.equal(catalog.get('loomy:deepseek-v4.1-flash-1214').channel, 'loomy')
+  const kept = catalog.get('loomy:old')
+  assert.equal(kept.okCount, 7, '已有行不能被重建成 0')
+  assert.equal(kept.ttfbMs, 900)
+  assert.deepEqual(catalog.adopt(['loomy:deepseek-v4.1-flash-1214']), [], '重复调用不重复加')
+  const stored = JSON.parse(readFileSync(file, 'utf8'))
+  assert.ok('loomy:deepseek-v4.1-flash-1214' in stored.models, '补回的行要落盘')
+  catalog.close()
+  rmSync(dir, { recursive: true, force: true })
+})
