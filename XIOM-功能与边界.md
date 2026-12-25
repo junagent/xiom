@@ -1,6 +1,6 @@
 # XIOM 功能与边界说明书
 
-版本 1.4.3 · 生成于 2026-12-24 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
+版本 1.4.6 · 生成于 2026-12-25 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
 
 ## 1. 这是什么
 
@@ -9,8 +9,8 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 项 | 值 |
 | --- | --- |
 | 安装目录 | `C:\Users\16400\AppData\Local\Programs\XIOM\XIOM.exe` |
-| 安装包 | `release\XIOM Setup 1.4.3.exe`（NSIS，可选安装目录；字节数与 SHA256 见发布页 `SHA256SUMS.txt`） |
-| 便携包 | `release\XIOM-Portable-1.4.3.exe`（`npm run dist:portable` 产出，单文件免安装） |
+| 安装包 | `release\XIOM Setup 1.4.6.exe`（NSIS，可选安装目录；字节数与 SHA256 见发布页 `SHA256SUMS.txt`） |
+| 便携包 | `release\XIOM-Portable-1.4.6.exe`（`npm run dist:portable` 产出，单文件免安装） |
 | 界面端口 | `http://127.0.0.1:8325`（默认；被占则顺延，见 §6.15） |
 | 网关端口 | `127.0.0.1:8326`（OpenAI 兼容；被占则自动换端口并在面板与自检里说明，见 §6.15） |
 | 池子内部 relay | `127.0.0.1:8331`（由宿主分配，仅本进程内部使用，不要对外暴露） |
@@ -149,7 +149,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 登记时会去问一次 `/v1/models`；端点不允许列模型（如部分中转）时，保存仍成功但模型列表为空，需要手动填模型名（`models` 字段可逗号分隔）。
 
 ### 4.7 其他
-- 「检查更新」是**假的**：固定显示「已是最新版本 v<package.json 的 version>」（当前 1.4.3），没有自更新通道（按用户指示保持现状）。
+- 「检查更新」是**假的**：固定显示「已是最新版本 v<package.json 的 version>」（当前 1.4.6），没有自更新通道（按用户指示保持现状）。
 - 快照**不含凭据**（`.credentials.yaml` 与密钥）；换机迁移请用「备份」页导出。
 - 快照回滚需重启 XIOM 生效（池子把配置缓存在内存）。
 - 网关 key 用 Windows DPAPI（safeStorage）加密存在 `settings.json` 的 `gatewayKeyEnc`；绑定当前 Windows 账号，换用户/换机需重置。
@@ -224,6 +224,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 
 ### 6.7 模型能力目录 + 一键体检（顶栏「模型」）
 以「XIOM 见过的模型」为单位记事实：滚动平均首字节、成功/失败次数、最后错误、是否支持工具调用、是否只回推理、体检结果、冷却截止时间；可给模型起**别名**、标**收藏**、**隐藏**（隐藏的模型默认不出现在 `/v1/models`，加 `?all=1` 才列）。这些都会立刻反映在 `/v1/models` 每一项的 `xiom` 块里。
+- **没有账号的渠道会自己清掉**：启动 8 秒后、以及之后每 60 秒账号集合一变，XIOM 拿「池子登录通道名单」减去「还有账号的渠道」，把剩下的渠道的模型从 `catalog.json` 删掉并写盘（日志：`已清理无账号渠道的模型 N 个（渠道名）`）。只动 XIOM 自己的目录，不碰池子文件；渠道重新登录后模型随池子刷新再出现。读不到账号时整批跳过，绝不用空集合当「全都没账号」。面板默认也不列这些行，可点「含无账号」展开核对。
 - 「全量体检」用一句 `ping`（`max_tokens: 8`、`temperature: 0`）把上游全部模型量一遍（并发 6，每个 12 秒上限），面板有进度（done/total、可用/不可用），结果写进目录并**当场把失败的模型打进 10 分钟冷却**。实测 70 个模型约 75 秒，可用 43 / 不可用 27。
 - 目录跨重启保留（`catalog.json`，写入 500ms 防抖 + 原子替换）；重启后仍在冷却窗口内的模型会被自动重新置为冷却。
 - 与网关健康表的关系：健康表在内存里（`/v1/models` 的 `xiom.state` 与 `?healthy=1` 用它），目录是它的持久化影子与历史。
@@ -241,7 +242,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 池子最安静的故障是**凭据过期**：账号还在、卡片还写「已连」，但它名下的模型会从 `/v1/models` 里悄悄消失（实测 loomy 凭据过期 15 天、16 个模型全消失，日志里零条相关记录）。两件事补上：
 - **哨兵（只读）**：`accounts.mjs` 每 10 分钟读一次 `channel-pack/state.json`，按 `expiresAt` 分四态：**已过期 / 24 小时内过期 / 正常 / 无期限**。状态变化才写日志（`[xiom] accounts: loomy/cred-18f086d5 ok -> expired (已过期 0h)`），不会刷屏。
 - **顶栏徽章**：有问题时出现红色胶囊「凭据 1 过期」，点开是「账号凭据健康」面板：按渠道分组、每个账号的状态胶囊 + 剩余时长 + 到期时刻；整个渠道全过期时红字标「整个渠道无凭据可用：loomy（这些渠道的模型已从 /v1/models 摘掉）」。托盘菜单也有同名入口。
-- **出口一致**：`/v1/models` 每条模型的 `xiom` 里多出 `credential: 'expired' | 'ok' | 'missing'`，整渠道过期时 `state: 'dead'`，`?healthy=1` 会剔掉它们；`/health` 与目录冷却口径一致。
+- **出口一致**：`/v1/models` 每条模型的 `xiom` 里多出 `credential: 'expired' | 'ok' | 'missing'`，整渠道过期时 `state: 'dead'`。**默认不列出这类渠道的模型**（`xiom.deadModels` 说明摘掉几条，`xiom.deadProviders` 点名渠道），排查时加 `?all=1` 仍能看到它们；`?healthy=1` 同样剔掉；`/health` 与目录冷却口径一致。
 - **「试刷新」是真核验**：`POST /xiom/accounts/refresh` 调上游 `account.refresh` 前后比自己读到的 `expiresAt`。上游常年回 `{"success":true}` 而时间**一毫秒不动**（实测 loomy），这时面板直接说「上游说成功了，但 expiresAt 一个毫秒都没动 —— 这是假成功：请到『登录通道』重新授权这个账号。」，不把假的成功当成功。
 - **账号级归因进账本**：上游错误串里本来就带账号标签（`after 1 account(s) [176****6560#59f7581a]`），以前被丢掉；现在 `accountTag()` 抽出来写进账本每行的 `account` 字段，顶栏「用量」面板有「账号」维度，CSV 第 4 列是 `accounts`（形如 `176****6560#59f7581a:3; (unknown):1`）。成功调用没有账号归属（上游不回），所以只对失败有意义。
 - 阈值与缓存：24 小时算「即将过期」，快照缓存 30 秒（面板上是「重新读取」强制刷新）。
@@ -411,7 +412,7 @@ env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec
 
 静默安装并核对包内容（asar 路径**不带**前导反斜杠）：
 ```
-spawnSync('release\\XIOM Setup 1.4.3.exe', ['/S'])                 // 约 36–44 秒
+spawnSync('release\\XIOM Setup 1.4.6.exe', ['/S'])                 // 约 36–44 秒
 asar.extractFile(arch, 'gateway.mjs')                            // 核对代码版本
 asar.extractFile(arch, 'renderer\\app.js')
 ```

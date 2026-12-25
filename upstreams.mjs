@@ -61,6 +61,10 @@ export function createUpstreams(options = {}) {
             baseUrl: normaliseBase(u.baseUrl),
             keyEnc: typeof u.keyEnc === 'string' ? u.keyEnc : '',
             models: Array.isArray(u.models) ? u.models.map((m) => text(m, 200)).filter((m) => m !== '') : [],
+            /* 'manual' = the user typed the model names; 'discovered' = read from the endpoint.
+               Only discovered lists are auto-refreshed, so a hand-typed list is never wiped.
+               Rows written before this field existed default to 'manual' (the safe side). */
+            modelsSource: u.modelsSource === 'discovered' ? 'discovered' : 'manual',
             enabled: u.enabled !== false,
             createdAt: Number(u.createdAt) || 0,
             lastCheck: u.lastCheck && typeof u.lastCheck === 'object' ? u.lastCheck : null,
@@ -121,6 +125,7 @@ export function createUpstreams(options = {}) {
     baseUrl: entry.baseUrl,
     enabled: entry.enabled,
     models: entry.models.slice(),
+    modelsSource: entry.modelsSource,
     hasKey: keyOf(entry) !== '',
     createdAt: entry.createdAt,
     lastCheck: entry.lastCheck,
@@ -317,16 +322,18 @@ export function createUpstreams(options = {}) {
     const key = keyFrom(input)
     const entry = {
       id: idOf(alias + '|' + Date.now() + '|' + Math.random()), name, alias, baseUrl,
-      keyEnc: key === '' ? '' : wrapKey(key), models: [], enabled: true, createdAt: Date.now(), lastCheck: null,
+      keyEnc: key === '' ? '' : wrapKey(key), models: [], modelsSource: 'manual', enabled: true, createdAt: Date.now(), lastCheck: null,
     }
     if (key !== '') secrets.set(entry.id, key)
     const supplied = Array.isArray(input.models) ? input.models : text(input.models, 2000).split(/[\n,]/)
     entry.models = [...new Set(supplied.map((m) => text(m, 200)).filter((m) => m !== ''))]
+    if (entry.models.length > 0) entry.modelsSource = 'manual'
     doc.upstreams.push(entry)
     try {
       if (entry.models.length === 0) {
         const found = await discover(entry.id)
         entry.models = found.models
+        entry.modelsSource = 'discovered'
         if (found.models.length === 0) stamp(entry, { ok: false, error: '端点没有列出任何模型' })
         else stamp(entry, { ok: true, ms: found.ms, note: '已连通，读取到 ' + found.models.length + ' 个模型' })
       } else {
@@ -375,6 +382,7 @@ export function createUpstreams(options = {}) {
     if (patch.models !== undefined) {
       const list = Array.isArray(patch.models) ? patch.models : text(patch.models, 2000).split(/[\n,]/)
       next.models = [...new Set(list.map((m) => text(m, 200)).filter((m) => m !== ''))]
+      next.modelsSource = 'manual'
     }
     Object.assign(entry, next)
     if (secretAction === 'set') secrets.set(entry.id, newKey)
@@ -401,6 +409,9 @@ export function createUpstreams(options = {}) {
     try {
       const found = await discover(id)
       entry.models = found.models
+      /* A manual refresh is the user asking for the endpoint's list, so from now on this row
+         follows the endpoint on the timer too. */
+      entry.modelsSource = 'discovered'
       const checked = entry.models.length === 0 ? { ok: false, error: '端点没有列出任何模型' } : { ok: true, ms: found.ms, note: '读取到 ' + found.models.length + ' 个模型' }
       stamp(entry, checked)
       save()
@@ -422,6 +433,33 @@ export function createUpstreams(options = {}) {
     return { upstream: view(entry), check: entry.lastCheck, detail: result }
   }
 
+  /* In-flight guard: the boot timer and a panel open can both ask at once. */
+  let staleRun = null
+  /**
+   * Re-read the model list of every discovered upstream whose list is older than maxAgeMs.
+   *
+   *  A hand-typed list (modelsSource === 'manual') is never touched here — the user wrote those
+   *  names on purpose. A discovered list follows the endpoint (and, for an endpoint that is a
+   *  pool or gateway, follows the account pool's current channels). Failure keeps the old list
+   *  and records lastCheck, exactly like refresh().
+   */
+  const refreshStale = async ({ maxAgeMs = 10 * 60 * 1000, now = Date.now() } = {}) => {
+    if (staleRun !== null) return staleRun
+    const due = doc.upstreams.filter((entry) => entry.enabled && entry.baseUrl !== ''
+      && entry.modelsSource === 'discovered'
+      && (entry.lastCheck === null || !(Number(entry.lastCheck?.at) > 0) || now - Number(entry.lastCheck.at) >= maxAgeMs))
+    if (due.length === 0) return { checked: 0, failed: 0 }
+    staleRun = (async () => {
+      let failed = 0
+      for (const entry of due) {
+        const answer = await refresh(entry.id)
+        if (answer?.check?.ok !== true) failed += 1
+      }
+      return { checked: due.length, failed }
+    })().finally(() => { staleRun = null })
+    return staleRun
+  }
+
   /** A one-line summary for the self-check panel and the tray. */
   const summary = () => {
     const total = doc.upstreams.length
@@ -430,5 +468,5 @@ export function createUpstreams(options = {}) {
   }
 
   load()
-  return { file, load, list, view: (id) => { const e = find(id); return e === null ? null : view(e) }, add, update, remove, setEnabled, refresh, check, discover, resolve, models, summary }
+  return { file, load, list, view: (id) => { const e = find(id); return e === null ? null : view(e) }, add, update, remove, setEnabled, refresh, refreshStale, check, discover, resolve, models, summary }
 }

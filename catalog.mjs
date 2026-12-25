@@ -18,6 +18,24 @@ const text = (value, max = 160) => String(value ?? '')
   .trim()
   .slice(0, max)
 
+/** Tag every catalogue row with whether its channel can answer today.
+ *
+ *  The catalogue keeps what XIOM measured, and it survives a logout on purpose (the latency and
+ *  "supports tools" facts are still true of the model). But a channel the user logged out must not
+ *  be presented as available, so each row gets `channelLive`: false when the pool knows the
+ *  channel (it is in the login roster) and no account row exists for it. Rows without a channel
+ *  prefix — direct upstream models written as `别名/模型` — are not pool channels and stay live. */
+export function withChannelState(models, { live, roster } = {}) {
+  const liveSet = live instanceof Set ? live : null
+  const rosterSet = roster instanceof Set && roster.size > 0 ? roster : null
+  return (Array.isArray(models) ? models : []).map((row) => {
+    const channel = String(row?.channel ?? '')
+    const known = rosterSet !== null && channel !== '' && rosterSet.has(channel)
+    const liveChannel = liveSet === null ? true : liveSet.has(channel)
+    return { ...row, channelLive: known ? liveChannel : true, loggedOut: known && !liveChannel }
+  })
+}
+
 export function channelOf(model) {
   const id = String(model ?? '')
   const cut = id.indexOf(':')
@@ -63,7 +81,15 @@ export function createCatalog({ file, log = () => {} } = {}) {
          doc.models and make every list() row lack an id. */
       if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
         && parsed.models !== null && typeof parsed.models === 'object' && !Array.isArray(parsed.models)) {
-        doc = { version: 1, models: parsed.models }
+        /* A model id is plain ASCII on every provider we talk to. A row whose id carries U+FFFD
+           came from a mangled request (a shell that re-encoded the body) and would otherwise sit
+           in the panel as "combo:???" for good. Drop it on read so it cannot come back. */
+        const rows = {}
+        for (const [id, entry] of Object.entries(parsed.models)) {
+          if (String(id).includes('\uFFFD')) continue
+          rows[id] = entry
+        }
+        doc = { version: 1, models: rows }
       }
     } catch {
       /* A truncated file must not take the catalogue down: keep it aside for inspection. */
@@ -204,6 +230,24 @@ export function createCatalog({ file, log = () => {} } = {}) {
       const out = []
       for (const entry of Object.values(doc.models)) if (Number(entry.coolingUntil) > now) out.push({ ...entry })
       return out
+    },
+
+    /** Delete every row that belongs to one of these channel prefixes.
+     *
+     *  A channel with no account cannot serve, and keeping its rows around is exactly what made
+     *  the model list look like those platforms were still logged in. Called by the account
+     *  watcher when a channel is logged out (or was never logged in on this machine). Returns
+     *  the removed model ids so the caller can say how many it cleaned up. */
+    pruneChannels(channels) {
+      const set = channels instanceof Set ? channels : new Set(Array.isArray(channels) ? channels : [])
+      const removed = []
+      if (set.size === 0) return removed
+      for (const [id, entry] of Object.entries(doc.models)) {
+        const channel = typeof entry?.channel === 'string' && entry.channel !== '' ? entry.channel : channelOf(id)
+        if (set.has(channel)) { delete doc.models[id]; removed.push(id) }
+      }
+      if (removed.length > 0) { schedule(); flush() }
+      return removed
     },
 
     patch(id, patch = {}) {

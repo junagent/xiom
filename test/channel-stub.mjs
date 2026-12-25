@@ -5,7 +5,9 @@ import { createServer } from 'node:http'
 
 const frame = (payload) => 'data: ' + JSON.stringify(payload) + '\n\n'
 
-export const MODELS = ['fine:chat', 'dead:one', 'dead:two', 'bad:only', 'hang:one', 'sdead:one']
+export const MODELS = ['fine:chat', 'dead:one', 'dead:two', 'bad:only', 'hang:one', 'sdead:one', 'reject:one', 'reject:two',
+  /* 瞬时故障：第一次 5xx，之后正常 —— 用来固化「客户端不该看见一次闪烁的 502」。 */
+  'flaky:one', 'sflaky:one']
 
 /* M2 扩展 + M5 044 补齐: script 按模型给可编程行为序列, 每调用消费一步,
    最后一步重复。step: {status, message, errorCode, errorType, headers,
@@ -88,6 +90,21 @@ export async function startChannelStub({ models = MODELS, script = {} } = {}) {
       if (channel === 'dead' || channel === 'bad' || channel === 'sdead') {
         const payload = JSON.stringify({ error: { error: { message: 'upstream boom on ' + channel } } })
         res.writeHead(500, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) })
+        return res.end(payload)
+      }
+      /* 瞬时故障渠道：脚本没写时也先坏一次，之后正常（重发测试用）。 */
+      if (channel === 'flaky' || channel === 'sflaky') {
+        if ((cursors['__flaky_' + channel] ?? 0) === 0) {
+          cursors['__flaky_' + channel] = 1
+          const payload = JSON.stringify({ error: { message: 'upstream hiccup on ' + channel, type: 'upstream_error' } })
+          res.writeHead(502, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) })
+          return res.end(payload)
+        }
+      }
+      /* 端点级拒绝：账号是好的，这层上游接口整片不服务（trae 的现场形态，48 字节 JSON）。 */
+      if (channel === 'reject') {
+        const payload = JSON.stringify({ code: 4011, message: 'access_rejected [U002]' })
+        res.writeHead(403, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(payload) })
         return res.end(payload)
       }
       /* 挂着不回的渠道：连响应头都不发，正是 loomy 那次的症状。 */

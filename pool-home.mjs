@@ -48,10 +48,14 @@ export function legacySources({ home = homedir(), legacyDshHome = join(home, '.d
 export function ensurePoolHome(options) {
   const {
     dataDir, home = homedir(),
-    legacyDshHome = process.env.DSH_HOME ?? join(home, '.dsh'),
     env = process.env, copy = cpSync, log = () => {},
   } = options
   const poolHome = poolHomeOf(dataDir)
+  /* The legacy home must never be XIOM's own pool folder. After the first launch DSH_HOME points
+     there, so taking it at face value would "migrate" the folder onto itself and report a copy
+     failure on every start of a machine where the marker file could not be written. */
+  const envHome = String(env.DSH_HOME ?? '')
+  const legacyDshHome = options.legacyDshHome ?? (envHome !== '' && envHome !== poolHome ? envHome : join(home, '.dsh'))
   try {
     mkdirSync(poolHome, { recursive: true })
   } catch (error) {

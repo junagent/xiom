@@ -16,11 +16,19 @@ import { join } from 'node:path'
 import { homedir } from 'node:os'
 import YAML from 'yaml'
 
+/* Prefixes must cover every login channel the pack knows. A channel missing here can still log
+   in, but its row is never rebuilt from the credential document — the boot check then reports it
+   as "credential without an account row" and the channel reads as logged out until the pool
+   rescans. Sorted longest-first below so *_INTL_ACCOUNT_ wins over its shorter neighbour. */
 const PREFIX_TO_PROVIDER = [
   ['CODEARTS', 'codearts'], ['BUDDY', 'buddy'], ['WORKBUDDY', 'workbuddy'],
   ['LOBSTERAI', 'lobsterai'], ['QODERCN', 'qodercn'], ['QODER', 'qoder'],
   ['TRAE', 'trae'], ['CLINE', 'cline'], ['LOOMY', 'loomy'], ['RACCOON', 'raccoon'],
   ['MINIMAX', 'minimax'], ['ZCODE', 'zcode'], ['OPENCODE', 'opencode'], ['GEMINI', 'gemini'],
+  ['DOUBAO', 'doubao'], ['BAIZHI', 'baizhi'], ['ACCIO', 'accio'], ['ASTUDIO', 'astudio'],
+  ['MARVIS', 'marvis'], ['MAGICREW_INTL', 'magicrew-intl'], ['MAGICREW', 'magicrew'],
+  ['MONKEYCODE_INTL', 'monkeycode-intl'], ['MONKEYCODE', 'monkeycode'],
+  ['AUTOCLAW_CN', 'autoclaw-cn'], ['AUTOCLAW', 'autoclaw'],
 ].sort((a, b) => b[0].length - a[0].length)
 
 const REF_SHAPE = /^[A-Z][A-Z0-9_]*_ACCOUNT_[0-9A-Fa-f]{6,}$/

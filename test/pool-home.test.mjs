@@ -103,3 +103,21 @@ test('旧位置清单只包含真的属于池子的东西', () => {
   const targets = list.map((x) => x.to)
   assert.deepEqual(targets, ['.xdpool', '.xdpool', 'channel-pack', '.credentials.yaml'])
 })
+
+test('DSH_HOME 已经指向新的 pool 目录时，不把它当旧目录再拷一遍', () => {
+  const root = temp()
+  try {
+    const home = join(root, 'home')
+    const dataDir = join(root, 'data')
+    const poolHome = poolHomeOf(dataDir)
+    const env = { DSH_HOME: poolHome }
+    const result = ensurePoolHome({ dataDir, home, env })
+    assert.equal(result.error, '', '不能把 pool 目录拷到自身')
+    assert.equal(result.home, poolHome)
+    rmSync(join(poolHome, MIGRATION_FILE), { force: true })
+    /* 标记文件丢了也不能自拷：旧位置退回 ~/.dsh。 */
+    const again = ensurePoolHome({ dataDir, home, env })
+    assert.equal(again.error, '')
+    assert.equal(env.DSH_HOME, poolHome)
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})

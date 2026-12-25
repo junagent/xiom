@@ -161,3 +161,34 @@ test('硬过滤：冷却/hidden/上下文不足/工具未验证', () => {
   assert.deepEqual(kept.map((c) => c.id), ['a:good'])
   assert.deepEqual(skipped.map((s) => s.reason), ['cooling', 'hidden', 'context_too_small', 'tools_unverified'])
 })
+
+test('护栏：只设日上限时不会把每个有价候选都判成 over_budget', () => {
+  const pool = [{ id: 'paid:m', channel: 'paid', riskTag: 'official_api', priceKnown: true, estimatedCost: 0.002 }]
+  const dayOnly = { allowPaidFallback: true, maxCostPerRequest: null, maxCostPerDay: 5 }
+  const kept = filterCandidates(pool, { guardrails: dayOnly })
+  assert.equal(kept.kept.length, 1, '没设单次上限就不该按单次上限拒绝')
+  const perRequest = { allowPaidFallback: true, maxCostPerRequest: 0.001, maxCostPerDay: 5 }
+  assert.equal(filterCandidates(pool, { guardrails: perRequest }).skipped[0].reason, 'over_budget')
+})
+
+test('价格陈旧分两种原因：没有核实日期 / 日期太旧', async () => {
+  const { priceStaleness, isStalePrice } = await import('../prices.mjs')
+  const now = Date.parse('2026-12-24T00:00:00Z')
+  const fresh = priceStaleness({ checkedAt: '2026-12-20' }, now)
+  assert.deepEqual([fresh.stale, fresh.reason], [false, ''])
+  const aged = priceStaleness({ checkedAt: '2026-06-01' }, now)
+  assert.equal(aged.stale, true)
+  assert.equal(aged.reason, 'aged')
+  assert.ok(aged.ageDays > 90)
+  const undated = priceStaleness({}, now)
+  assert.equal(undated.stale, true)
+  assert.equal(undated.reason, 'no-date', '没有日期的自填价不等于「很久以前核过」')
+  assert.equal(isStalePrice({ checkedAt: '2026-06-01' }, now), true)
+})
+
+test('已规范化的文档走热路径护栏：结果与整份规范化一致', async () => {
+  const { normalizeRoutingConfig, effectiveGuardrails, effectiveGuardrailsOf } = await import('../routing-config.mjs')
+  const raw = { guardrails: { global: { allowPaidFallback: true, maxCostPerRequest: 4 } }, aliases: { 'xiom/cheap': { maxCostPerRequest: 2 } } }
+  const cfg = normalizeRoutingConfig(raw)
+  assert.deepEqual(effectiveGuardrailsOf(cfg, { alias: 'cheap', keyId: 'k' }), effectiveGuardrails(raw, { alias: 'cheap', keyId: 'k' }))
+})

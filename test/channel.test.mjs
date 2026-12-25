@@ -17,7 +17,7 @@ import { request as httpRequest } from 'node:http'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { startChannelStub, MODELS } from './channel-stub.mjs'
+import { startChannelStub, MODELS, callsFor } from './channel-stub.mjs'
 
 process.env.XIOM_GATEWAY_NONSTREAM_MS = '1500'
 process.env.XIOM_GATEWAY_CHANNEL_FAILS = '3'
@@ -163,8 +163,48 @@ test('流式失败也会把模型记成 failing（此前只有一次性调用才
   assert.equal(xiom.state, 'failing')
 })
 
+test('上游端点级拒绝（access_rejected / 4011）当次就停整条渠道，并从 /v1/models 摘掉', async () => {
+  const first = await chat('reject:one')
+  assert.ok(first.status >= 400, 'a refused endpoint is an error, got ' + first.status)
+  /* 一次就够：不再等第二个模型各撞一次。 */
+  const sibling = await chat('reject:two')
+  assert.equal(sibling.status, 503)
+  assert.equal(sibling.json.error.type, 'channel_cooling_down')
+  assert.ok(sibling.ms < 700, 'a parked channel must answer in milliseconds, took ' + sibling.ms + 'ms')
+  const list = await send('/v1/models')
+  const ids = list.json.data.map((entry) => entry.id)
+  assert.ok(!ids.includes('reject:one'), 'a refused endpoint must not be advertised')
+  assert.ok(!ids.includes('reject:two'))
+  assert.deepEqual(list.json.xiom.rejectedProviders, ['reject'])
+  assert.equal(list.json.xiom.rejected, 2)
+  /* ?all=1 仍然看得到这两行，并带着原因，方便排查「模型怎么不见了」。 */
+  const all = await send('/v1/models?all=1')
+  const row = all.json.data.find((entry) => entry.id === 'reject:one')
+  assert.equal(row.xiom.rejected, true)
+})
+
+test('瞬时 5xx 自动重发一次，调用方拿到答案而不是错误', async () => {
+  const before = callsFor(stub.state, 'flaky:one')
+  const r = await chat('flaky:one')
+  assert.equal(r.status, 200)
+  assert.equal(r.json.choices[0].message.content, '好的')
+  assert.equal(callsFor(stub.state, 'flaky:one') - before, 2, 'one transient 502 must be retried exactly once')
+  const xiom = await modelState('flaky:one')
+  assert.equal(xiom.state, 'ok', 'a retried success must not leave the model marked failing')
+})
+
+test('流式请求遇到瞬时 5xx 也重发一次，首帧照常到达', async () => {
+  const before = callsFor(stub.state, 'sflaky:one')
+  const r = await send('/v1/chat/completions', { method: 'POST', body: { model: 'sflaky:one', stream: true, messages: [{ role: 'user', content: 'hi' }] } })
+  assert.equal(r.status, 200)
+  assert.match(r.text, /data: /)
+  assert.match(r.text, /好的/)
+  assert.equal(callsFor(stub.state, 'sflaky:one') - before, 2)
+})
+
 test('/v1/models 只列渠道真正能服务的模型（?healthy=1）', async () => {
-  const all = await send('/v1/models')
+  /* ?all=1 才是完整名单：默认视图已把过期凭据与端点被拒的渠道摘掉。 */
+  const all = await send('/v1/models?all=1')
   assert.equal(all.json.data.length, MODELS.length + 6) /* +6 意图别名 (014) */
   assert.equal(typeof all.json.xiom.channels.dead.coolingForMs, 'number')
   const healthy = await send('/v1/models?healthy=1')

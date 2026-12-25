@@ -7,9 +7,27 @@ import assert from 'node:assert/strict'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { createCatalog } from '../catalog.mjs'
+import { createCatalog, withChannelState } from '../catalog.mjs'
 
 const temp = () => mkdtempSync(join(tmpdir(), 'xiom-catalog-'))
+
+test('目录：被截断成乱码的模型 id（U+FFFD）读取时就丢掉，不再回到面板', () => {
+  const dir = temp()
+  const file = join(dir, 'catalog.json')
+  writeFileSync(file, JSON.stringify({
+    version: 1,
+    models: {
+      'combo:\uFFFD\uFFFD': { id: 'combo:\uFFFD\uFFFD', channel: 'combo' },
+      'buddy:m1': { id: 'buddy:m1' },
+    },
+  }))
+  const catalog = createCatalog({ file, log: () => {} })
+  assert.deepEqual(catalog.list().map((row) => row.id), ['buddy:m1'])
+  catalog.close()
+  const stored = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal('combo:\uFFFD\uFFFD' in stored.models, false, '乱码行落盘前就没了')
+  rmSync(dir, { recursive: true, force: true })
+})
 
 test('目录：磁盘上的字符串计数被当数字用，不会拼成 51', () => {
   const dir = temp()
@@ -66,6 +84,49 @@ test('目录：坏条目被补齐成完整模型行', () => {
   assert.equal(entry.ttfbMs, 50)
   assert.equal(entry.supportsTools, null)
   assert.equal(entry.favorite, false)
+  catalog.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('目录行标注渠道是否还在：登出的渠道不再当可用，直连上游的模型不受影响', () => {
+  const rows = [
+    { id: 'trae:m1', channel: 'trae' },
+    { id: 'qodercn:m2', channel: 'qodercn' },
+    { id: 'local/mock-small', channel: '' },
+    { id: 'combo:主力', channel: 'combo' },
+  ]
+  const tagged = withChannelState(rows, { live: new Set(['trae', 'buddy']), roster: new Set(['trae', 'qodercn', 'buddy']) })
+  assert.equal(tagged.find((row) => row.id === 'trae:m1').loggedOut, false, '有账号的渠道照旧可用')
+  assert.equal(tagged.find((row) => row.id === 'qodercn:m2').loggedOut, true, '在通道名单里但没有账号 = 已登出')
+  assert.equal(tagged.find((row) => row.id === 'qodercn:m2').channelLive, false)
+  assert.equal(tagged.find((row) => row.id === 'local/mock-small').loggedOut, false, '直连上游的别名/模型不是池子渠道')
+  assert.equal(tagged.find((row) => row.id === 'combo:主力').loggedOut, false, '名单之外的聚合前缀也不动')
+  /* 没有名单（池子刚启动、还没读到）时不敢下判断，一律当可用。 */
+  const blind = withChannelState(rows, { live: new Set(['trae']), roster: new Set() })
+  assert.equal(blind.some((row) => row.loggedOut === true), false)
+})
+
+test('目录清理：没有账号的渠道整批删掉并落盘，直连上游与其它渠道不动', () => {
+  const dir = temp()
+  const file = join(dir, 'catalog.json')
+  writeFileSync(file, JSON.stringify({
+    version: 1,
+    models: {
+      'qodercn:a': { id: 'qodercn:a', channel: 'qodercn' },
+      'qodercn:b': { id: 'qodercn:b', channel: 'qodercn' },
+      'trae:c': { id: 'trae:c', channel: 'trae' },
+      'local/mock-small': { id: 'local/mock-small', channel: '' },
+    },
+  }))
+  const catalog = createCatalog({ file, log: () => {} })
+  const removed = catalog.pruneChannels(new Set(['qodercn']))
+  assert.deepEqual(removed.sort(), ['qodercn:a', 'qodercn:b'])
+  assert.equal(catalog.get('qodercn:a'), null)
+  assert.ok(catalog.get('trae:c') !== null, '还有账号的渠道不能被删')
+  assert.ok(catalog.get('local/mock-small') !== null, '直连上游的别名/模型不受影响')
+  const stored = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal('qodercn:a' in stored.models, false, '删掉要落盘')
+  assert.equal(catalog.pruneChannels(new Set()).length, 0, '空集合什么都不删')
   catalog.close()
   rmSync(dir, { recursive: true, force: true })
 })

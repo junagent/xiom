@@ -421,6 +421,16 @@ export function createGateway(options) {
    * (credit, credentials, logged out), which is a fact about the account, not about a model.
    */
   const CHANNEL_WIDE = /(no usable credential|insufficient_balance|无权调用|余额|logged out|not logged in|credential (expired|dead)|token expired|unauthorized|forbidden)/i
+  /* An upstream can stop serving a whole surface while the accounts stay valid: Trae answers
+     `{"code":4011,"message":"access_rejected [U002]"}` to every model on its plaintext endpoint and
+     nothing reaches the model at all. Making the caller collect two such 403s before the channel is
+     parked is pure cost, and until then /v1/models keeps recommending it. A rejection like this
+     parks the channel on the spot. */
+  const ENDPOINT_REJECTED = /access_rejected|endpoint (?:rejected|refused)|"code"\s*:\s*4011\b/i
+  /* Terminal for the whole channel: no model it serves can answer until somebody logs in again
+     or the upstream starts serving this surface. Trae says it both ways — `access_rejected` on the
+     plaintext endpoint, `no usable credential; log in first` once the token has lapsed. */
+  const TERMINAL_CHANNEL = /access_rejected|endpoint (?:rejected|refused)|"code"\s*:\s*4011\b|no usable credential|not logged in|logged out|credential (?:expired|dead)|token expired/i
   const channelHealth = new Map()
   const channelOf = (model) => (typeof model === 'string' && model.includes(':') ? model.slice(0, model.indexOf(':')) : '')
   const channelEntry = (channel) => {
@@ -440,6 +450,7 @@ export function createGateway(options) {
   const channelWideReason = (status, reason) => {
     if (typeof status === 'number' && (status >= 500 || status === 429 || status === 408)) return true
     const text = String(reason ?? '')
+    if (ENDPOINT_REJECTED.test(text)) return true
     if (CHANNEL_WIDE.test(text)) return true
     return /(timeout|timed out|silent|no first byte|no answer|ECONNREFUSED|ECONNRESET|EPIPE|socket hang up|upstream idle)/i.test(text)
   }
@@ -450,6 +461,7 @@ export function createGateway(options) {
     h.until = 0
     h.err = ''
     h.at = Date.now()
+    h.rejected = false
     h.models.clear()
   }
   /* Closing a channel has to be visible everywhere a model is listed, not just in this
@@ -482,6 +494,12 @@ export function createGateway(options) {
     h.at = Date.now()
     h.err = String(reason ?? '').slice(0, 160)
     if (model !== '') h.models.add(model)
+    if (TERMINAL_CHANNEL.test(h.err)) {
+      h.rejected = true
+      h.until = Date.now() + CHANNEL_COOLDOWN_MS
+      closeChannel(channel, h.until)
+      return
+    }
     if (h.fails >= CHANNEL_FAIL_LIMIT && (h.models.size >= 2 || CHANNEL_WIDE.test(h.err))) {
       h.until = Date.now() + CHANNEL_COOLDOWN_MS
       closeChannel(channel, h.until)
@@ -873,6 +891,38 @@ export function createGateway(options) {
       try { res.end() } catch { try { res.destroy() } catch { /* already gone */ } }
     }
     let upstreamAnswer = null
+    /* 一次瞬时失败不该出现在调用方眼前：上游一秒内回 500/502、socket 被掐，都不是这个模型的
+       真实状态，而调用方只想要答案。客户端还没收到任何字节时，同一请求重发一次（250ms 后），
+       第二次仍失败才按原逻辑报错并把模型记账。只对「重发有意义」的形态生效：5xx/408，且不是
+       端点级拒绝或凭据类终态 —— 那两种重发只会再花一次超时。流式与非流式都适用：失败状态码
+       的响应体现在整段读完才写，因此两种形态都还有重发的机会。 */
+    let out = null
+    let attemptNo = 0
+    let attemptSeq = 0
+    const maxAttempts = 2
+    const scheduleAttempt = () => {
+      setTimeout(() => {
+        if (done || res.destroyed || res.writableEnded) return
+        try { upstreamAnswer?.destroy() } catch { /* already gone */ }
+        startAttempt()
+      }, 250)
+    }
+    const worthRetry = (status, text) => (status >= 500 || status === 408)
+      && payload !== undefined
+      && !ENDPOINT_REJECTED.test(String(text))
+      && !TERMINAL_CHANNEL.test(String(text))
+    const retryOrFail = (message, status = 502, type = 'upstream_error') => {
+      if (worthRetry(status, message) && attemptNo + 1 < maxAttempts
+        && !done && !res.headersSent && !res.destroyed && !res.writableEnded) {
+        attemptNo += 1
+        clearFirstByte()
+        clearAnswer()
+        firstByteMs = null
+        scheduleAttempt()
+        return
+      }
+      failNow(message, status, type)
+    }
     /* A caller that hits Esc (or whose app crashes) must not keep paying for tokens. Closing
        the client socket tears down the upstream leg as soon as the answer is still in flight. */
     const hangUp = () => {
@@ -886,10 +936,15 @@ export function createGateway(options) {
       try { upstreamAnswer?.destroy() } catch { /* already gone */ }
     }
     res.on('close', hangUp)
-    const out = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname + url.search, method: req.method, headers }, (up) => {
+    function startAttempt() {
+    const seq = ++attemptSeq
+    /* 重发之后，上一次上游的事件还会继续到达：seq 不同就一律忽略，否则一个被丢掉的上游
+       就能再来一次重发，把两次机会一次花光。 */
+    const alive = () => !done && seq === attemptSeq
+    out = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname + url.search, method: req.method, headers }, (up) => {
       upstreamAnswer = up
-      up.on('error', (e) => failNow(String(e?.message ?? e), 502, 'upstream_error'))
-      up.on('aborted', () => failNow('upstream aborted the answer', 502, 'upstream_aborted'))
+      up.on('error', (e) => retryOrFail(String(e?.message ?? e), 502, 'upstream_error'))
+      up.on('aborted', () => retryOrFail('upstream aborted the answer', 502, 'upstream_aborted'))
       const code = up.statusCode ?? 502
       const failed = code >= 400
       const parkable = code >= 500 || code === 429 || code === 408
@@ -919,9 +974,20 @@ export function createGateway(options) {
         delete streamHeaders['transfer-encoding']
         delete streamHeaders['connection']
         delete streamHeaders['keep-alive']
-        res.writeHead(code, streamHeaders)
+        /* A failed status is held back until the body is complete: only then is it known whether
+           this is a transient 5xx worth one more attempt, or the answer the caller must hear. */
+        if (!failed) res.writeHead(code, streamHeaders)
+        const errChunks = []
         up.on('data', (chunk) => {
-          if (done) return
+          if (!alive()) return
+          if (failed) {
+            errChunks.push(chunk)
+            if (Buffer.concat(errChunks).length > MAX_REPLY_BYTES) {
+              failNow('the upstream error body is larger than ' + Math.round(MAX_REPLY_BYTES / 1048576) + ' MiB', 502, 'upstream_error')
+              try { up.destroy(new Error('error body too large')) } catch { /* already gone */ }
+            }
+            return
+          }
           const raw = decoder.write(chunk)
           tailWindow = (tailWindow + raw).slice(-4096)
           const out1 = fold.push(raw)
@@ -937,7 +1003,34 @@ export function createGateway(options) {
           if (res.write(out1) === false) { up.pause(); res.once('drain', () => up.resume()) }
         })
         up.on('end', () => {
-          if (done) return
+          if (!alive()) return
+          if (failed) {
+            const raw = Buffer.concat(errChunks).toString('utf8')
+            const reason = reasonText(raw) || ('upstream answered ' + code)
+            traceOf(res).error = reason
+            /* The refusal can sit outside an OpenAI error envelope: Trae answers
+               {"code":4011,"message":"access_rejected [U002]"}, which reasonText cannot name. */
+            const rejectedHere = ENDPOINT_REJECTED.test(raw.slice(0, 4096))
+            if (!rejectedHere && worthRetry(code, raw) && attemptNo + 1 < maxAttempts && !res.destroyed) {
+              attemptNo += 1
+              clearFirstByte()
+              clearAnswer()
+              firstByteMs = null
+              scheduleAttempt()
+              return
+            }
+            const parked = parkable || rejectedHere || parkableAnswer(code, reason)
+            settle(!parked, rejectedHere ? 'access_rejected: ' + reason : reason, code)
+            if (!res.destroyed && !res.headersSent) {
+              const head = { ...up.headers }
+              delete head['transfer-encoding']
+              delete head['connection']
+              delete head['keep-alive']
+              res.writeHead(code, head)
+              res.end(raw)
+            }
+            return
+          }
           const last = decoder.end()
           if (last !== '') {
             tailWindow = (tailWindow + last).slice(-4096)
@@ -948,10 +1041,7 @@ export function createGateway(options) {
           if (tail !== '' && !res.destroyed) res.write(tail)
           if (!res.destroyed) res.end()
           applyUsage(traceOf(res), usageOf(tailWindow))
-          const reason = failed ? (reasonText(tailWindow) || 'upstream answered ' + code) : ''
-          if (failed) traceOf(res).error = reason
-          const parked = parkable || (failed && parkableAnswer(code, reason))
-          settle(!parked, reason, code)
+          settle(true, '', code)
         })
         return
       }
@@ -959,7 +1049,7 @@ export function createGateway(options) {
       const chunks = []
       let received = 0
       up.on('data', (chunk) => {
-        if (done) return
+        if (!alive()) return
         received += chunk.length
         if (received > MAX_REPLY_BYTES) {
           chunks.length = 0
@@ -971,12 +1061,24 @@ export function createGateway(options) {
         chunks.push(chunk)
       })
       up.on('end', () => {
-        if (done) return
+        if (!alive()) return
         let payload = Buffer.concat(chunks)
         const outHeaders = { ...up.headers }
+        const rawText = payload.toString('utf8')
+        /* Nothing has been written to the caller yet, so a transient 5xx can still be retried
+           once instead of being handed over as this model's answer. */
+        if (failed && worthRetry(code, rawText.slice(0, 4096)) && attemptNo + 1 < maxAttempts
+          && !res.destroyed && !res.headersSent) {
+          attemptNo += 1
+          clearFirstByte()
+          clearAnswer()
+          firstByteMs = null
+          scheduleAttempt()
+          return
+        }
         let reason = ''
         if (failed) {
-          reason = reasonText(payload.toString('utf8')).slice(0, 160)
+          reason = reasonText(rawText).slice(0, 160)
           /* Rewrite the one 400 a caller can act on, in the body it will actually read. */
           const readable = readableUpstream(reason, model)
           if (readable !== reason && readable !== '') {
@@ -1019,8 +1121,12 @@ export function createGateway(options) {
         /* A 400 that says the model is gone (logged out channel, lost entitlement, no balance)
            is as final as a 500, so those park too — while a 400 caused by the caller's own
            malformed body must not take a healthy model out of service. */
-        const parked = parkable || (failed && parkableAnswer(code, reason))
-        settle(!parked, reason !== '' ? reason : 'upstream answered ' + code, code)
+        /* See the streaming path: a refusal body outside the OpenAI envelope (`access_rejected`)
+           parks the channel at once, because the account is fine and the whole surface is gone. */
+        const rejected = failed && ENDPOINT_REJECTED.test(payload.toString('utf8').slice(0, 4096))
+        const parked = parkable || rejected || (failed && parkableAnswer(code, reason))
+        settle(!parked, rejected ? 'access_rejected: ' + (reason !== '' ? reason : 'the upstream refuses this endpoint')
+          : (reason !== '' ? reason : 'upstream answered ' + code), code)
       })
     })
     /* Streaming callers notice silence immediately, so bound the wait for the first byte. A
@@ -1028,14 +1134,14 @@ export function createGateway(options) {
        deadline of the same kind: the first byte is the whole answer there. */
     if (streaming) {
       firstByteTimer = setTimeout(() => {
-        if (firstByteMs !== null || done) return
+        if (firstByteMs !== null || !alive()) return
         const seconds = Math.round(FIRST_BYTE_TIMEOUT_MS / 1000)
         failNow('the channel for ' + (model === '' ? 'this request' : model) + ' did not start answering within ' + seconds + 's', 504, 'upstream_slow')
         out.destroy(new Error('first byte timeout'))
       }, FIRST_BYTE_TIMEOUT_MS)
     } else {
       answerTimer = setTimeout(() => {
-        if (firstByteMs !== null || done) return
+        if (firstByteMs !== null || !alive()) return
         const seconds = Math.round(NONSTREAM_TIMEOUT_MS / 1000)
         failNow('the channel for ' + (model === '' ? 'this request' : model) + ' sent nothing in '
           + seconds + 's, which means the channel is dead rather than slow; use another model or raise XIOM_GATEWAY_NONSTREAM_MS', 504, 'upstream_slow')
@@ -1043,18 +1149,19 @@ export function createGateway(options) {
       }, NONSTREAM_TIMEOUT_MS)
     }
     out.setTimeout(streaming ? STREAM_IDLE_TIMEOUT_MS : TOTAL_TIMEOUT_MS, () => {
-      if (done) return
+      if (!alive()) return
       const seconds = Math.round((streaming ? STREAM_IDLE_TIMEOUT_MS : TOTAL_TIMEOUT_MS) / 1000)
       failNow('the upstream channel did not answer within ' + seconds + 's', 504, 'upstream_timeout')
       out.destroy(new Error('upstream idle timeout'))
     })
     out.on('error', (e) => {
-      if (done) return
-      const message = String(e?.message ?? e)
-      failNow(message, 502, 'upstream_error')
+      if (!alive()) return
+      retryOrFail(String(e?.message ?? e), 502, 'upstream_error')
     })
     if (payload !== undefined) out.end(payload)
     else req.pipe(out)
+    }
+    startAttempt()
   }
 
   /**
@@ -2378,10 +2485,26 @@ export function createGateway(options) {
     if (only(['price_unknown'])) {
       return { code: 'price_unknown', message: '已拦截：xiom/' + alias + ' 的付费候选价格未知，按 fail-closed 不调用，未产生费用。可在 routing.json 自填价格，或显式放行 unknownPricePolicy。' }
     }
-    if (only(['risk_tag'])) {
-      return { code: 'risk_excluded', message: 'xiom/' + alias + ' 的候选都被风险标签默认排除，未调用。请在渠道设置中核实标签并手动开启自动路由，或改用显式模型名。' }
+    /* 退回码本身（risk_tag / hidden / cooling）对调用方毫无意义，尤其是把 503 直接甩给客户端程序
+       的人。下面把每一条换成一句话，并给出一个现在就能用的显式模型名。 */
+    const REASON_CN = {
+      risk_tag: '渠道还没核实风险标签', hidden: '模型被隐藏', cooling: '渠道/模型正在冷却',
+      unhealthy: '模型不可用', alias_pool: '类别不匹配', paid_fallback_disabled: '关闭了付费回退',
+      price_unknown: '价格未知（fail-closed）', over_budget: '超出预算上限',
+      context_too_small: '上下文窗口太小', tools_unverified: '工具调用能力未验证',
+      verification_expired: '渠道验证已过期',
     }
-    return { code: 'no_candidate', message: 'xiom/' + alias + ' 当前没有可用候选（' + (reasons.join(', ') || '未枚举到模型') + '）。请检查渠道登录/健康状态，或改用显式模型名。' }
+    const speak = (list) => list.map((r) => REASON_CN[r] ?? r).join('、')
+    const example = candidates.find((c) => typeof c?.id === 'string' && c.id !== '')?.id ?? ''
+    const hint = example !== '' ? '；现在就能用的是显式模型名 ' + example : ''
+    if (only(['risk_tag'])) {
+      const names = [...new Set(plan.skipped.map((s) => s.channel).filter(Boolean))].slice(0, 3).join('、')
+      return { code: 'risk_excluded', message: 'xiom/' + alias + ' 没有可用的自动路由候选：渠道 ' + (names || '（未枚举到模型）')
+        + ' 还没核实风险标签，按默认策略不进自动路由（risk_tag）。请检查「路由 → 渠道」并把它标成「订阅登录 / 官方 API」，或改用显式模型名' + (hint === '' ? '。' : '，这次可用 ' + example + '。') }
+    }
+    return { code: 'no_candidate', message: 'xiom/' + alias + ' 当前没有可用候选：' + (speak(reasons) || '未枚举到模型')
+      + (reasons.length > 0 ? '（' + reasons.join(', ') + '）' : '') + hint
+      + '。请检查渠道登录与健康状态，或在「路由」面板调整标签/护栏。' }
   }
   /* 单日预算作用域: global 数全部、perKey 数本密钥、perAlias/别名数本别名, 各自与各自上限比. */
   function dailyScopes(alias, keyId) {
@@ -2669,6 +2792,8 @@ export function createGateway(options) {
       const left = Math.max(coolingLeft(id), channelLeftMs)
       /* A closed channel outranks the model's own record: nothing it serves can answer. */
       const credentialDead = deadCredential.has(channel)
+      /* Endpoint-level refusal: the account is fine, this upstream surface is not. */
+      const endpointRejected = channel === '' ? false : channelHealth.get(channel)?.rejected === true
       const state = credentialDead ? 'dead' : (channelLeftMs > 0 ? 'cooling' : (coolingLeft(id) > 0 ? 'cooling' : (h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok'))))
       /* What we measured ourselves (catalog.mjs) outranks the bare pool listing: it knows the
          rolling first-byte time, whether the model ever answered, and whether the user hid it. */
@@ -2679,6 +2804,7 @@ export function createGateway(options) {
         channel,
         channelCoolingForMs: channelLeftMs,
         credential: credentialDead ? 'expired' : 'ok',
+        rejected: endpointRejected,
         lastTtfbMs: h?.ttfb ?? meta?.ttfbMs ?? null,
         failures: h?.fails ?? meta?.failCount ?? 0,
         alias: meta?.alias ?? '',
@@ -2690,12 +2816,26 @@ export function createGateway(options) {
         lastOkAt: meta?.lastOkAt ?? 0,
       } }
     })
+    /* The pool keeps its cached catalogue after a logout, so /v1/models used to keep advertising
+       a platform the user no longer has and to miss one they just logged in. A channel that is
+       in the pool's roster but has no account row is not servable here — drop those rows and
+       name the channels, so "models vanished" always comes with a reason. */
+    const liveChannels = options.liveProviders?.() ?? null
+    const roster = options.poolChannels?.() ?? null
+    const loggedOut = new Set()
+    const served = (liveChannels instanceof Set && roster instanceof Set && roster.size > 0)
+      ? annotated.filter((entry) => {
+          const channel = entry.xiom.channel
+          if (channel !== '' && roster.has(channel) && !liveChannels.has(channel)) { loggedOut.add(channel); return false }
+          return true
+        })
+      : annotated
     /* Direct upstreams list their models as `别名/模型`; their state is our own measurement. */
     for (const entry of directModels) {
       const id = typeof entry?.id === 'string' ? entry.id : ''
       const h = id === '' ? undefined : modelHealth.get(id)
       const meta = options.catalog?.get(id) ?? null
-      annotated.push({ ...entry, xiom: {
+      served.push({ ...entry, xiom: {
         state: h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok'),
         coolingForMs: coolingLeft(id), channel: '', channelCoolingForMs: 0, credential: 'ok',
         lastTtfbMs: h?.ttfb ?? meta?.ttfbMs ?? null, failures: h?.fails ?? meta?.failCount ?? 0,
@@ -2704,7 +2844,13 @@ export function createGateway(options) {
         lastOkAt: meta?.lastOkAt ?? 0, direct: true,
       } })
     }
-    const visible = showAll ? annotated : annotated.filter((e) => e.xiom.hidden !== true)
+    /* A channel whose credentials are all expired cannot answer, and the user asked for it to
+       leave the list instead of sitting there marked "dead". It still exists under ?all=1 (and
+       is named in xiom.deadProviders) so a client debugging "models vanished" gets the reason. */
+    /* A rejected surface is dropped like an expired credential: the caller cannot use it, and
+       leaving it on the list is what makes "the model list is wrong" look like the gateway's fault.
+       ?all=1 still shows the rows, with xiom.rejected on each one. */
+    const visible = showAll ? served : served.filter((e) => e.xiom.hidden !== true && e.xiom.credential !== 'expired' && e.xiom.rejected !== true)
     const explicitData = healthyOnly ? visible.filter((e) => e.xiom.state !== 'cooling' && e.xiom.state !== 'failing' && e.xiom.state !== 'dead') : visible
     /* 014: 六别名置顶, owned_by=xiom, 注明虚拟模型实际以账本/响应头为准; 开关关闭的别名不列. */
     const switches = aliasSwitches()
@@ -2717,15 +2863,20 @@ export function createGateway(options) {
       }))
     const data = [...aliasEntries, ...explicitData]
     return json(res, 200, { ...parsed, data, xiom: {
-      total: annotated.length + aliasEntries.length,
-      explicitTotal: annotated.length,
+      total: served.length + aliasEntries.length,
+      explicitTotal: served.length,
       aliases: aliasEntries.length,
       shown: data.length,
-      hidden: annotated.filter((e) => e.xiom.hidden === true).length,
-      cooling: annotated.filter((e) => e.xiom.state === 'cooling').length,
-      failing: annotated.filter((e) => e.xiom.state === 'failing').length,
-      dead: annotated.filter((e) => e.xiom.state === 'dead').length,
+      hidden: served.filter((e) => e.xiom.hidden === true).length,
+      cooling: served.filter((e) => e.xiom.state === 'cooling').length,
+      failing: served.filter((e) => e.xiom.state === 'failing').length,
+      dead: served.filter((e) => e.xiom.state === 'dead').length,
       deadProviders: [...deadCredential],
+      deadModels: served.filter((e) => e.xiom.credential === 'expired').length,
+      rejectedProviders: [...new Set(served.filter((e) => e.xiom.rejected === true).map((e) => e.xiom.channel))],
+      rejected: served.filter((e) => e.xiom.rejected === true).length,
+      loggedOut: [...loggedOut],
+      dropped: annotated.length - served.length,
       filter: healthyOnly ? 'healthy' : 'all',
       direct: directModels.length,
       channels: channelReport(),

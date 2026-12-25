@@ -43,13 +43,16 @@ function defaultRun(file, args) {
 /** The PID listening on `port`, or null. Read from netstat so nothing stays resident. */
 export function portPid(port, { run = defaultRun } = {}) {
   if (!WINDOWS) return null
-  const wanted = ':' + port
   for (const line of String(run('netstat', ['-ano', '-p', 'TCP'])).split('\n')) {
     const cols = line.trim().split(/\s+/)
     if (cols.length < 5) continue
     const [proto, local, , state, pid] = cols
     if (proto !== 'TCP' || state !== 'LISTENING') continue
-    if (!local.endsWith(wanted)) continue
+    /* Compare the local port as a number, not as a suffix: "endsWith(':326')" also matched
+       ":18326" and reported the wrong process as the owner of the port. */
+    const cut = local.lastIndexOf(':')
+    if (cut <= 0) continue
+    if (Number(local.slice(cut + 1)) !== port) continue
     const found = Number(pid)
     if (Number.isInteger(found) && found > 0) return found
   }

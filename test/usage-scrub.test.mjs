@@ -31,3 +31,9 @@ test('轨迹白名单：只留已知字段，尝试与跳过列表有上限', ()
   assert.equal('prompt' in trace, false)
   assert.equal('messages' in trace, false)
 })
+
+test('账本脱敏：长模型名不会被当成密钥抹掉，长密钥形状仍然抹', () => {
+  assert.equal(scrubLedgerText('model deepseek-v4.1-flash-1214-super-long-name failed'), 'model deepseek-v4.1-flash-1214-super-long-name failed')
+  assert.equal(scrubLedgerText('key AbCdEf0123456789AbCdEf0123456789'), 'key [redacted]')
+  assert.equal(scrubLedgerText('id meta-llama-3.3-70b-instruct-0123456789abcdef'), 'id meta-llama-3.3-70b-instruct-0123456789abcdef')
+})

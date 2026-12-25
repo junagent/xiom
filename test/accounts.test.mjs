@@ -180,6 +180,59 @@ test('凭据哨兵：文件缺失或坏 JSON 不抛异常，只报错', () => {
   rmSync(dir, { recursive: true, force: true })
 })
 
+test('账号集合指纹：登录 / 登出会让指纹变，不变的一分钟不会', () => {
+  const dir = temp()
+  const file = join(dir, 'state.json')
+  const now = Date.now()
+  writeState(file, [{ id: 'cred-a', provider: 'trae', expiresAt: now + 100 * HOUR }])
+  const accounts = createAccounts({ stateFile: file })
+  assert.deepEqual([...accounts.liveProviders()], ['trae'], '有账号的渠道算活着')
+  const before = accounts.signature()
+  assert.equal(accounts.signature(), before, '同一份文件指纹稳定')
+  writeState(file, [
+    { id: 'cred-a', provider: 'trae', expiresAt: now + 100 * HOUR },
+    { id: 'cred-b', provider: 'loomy', expiresAt: now + 100 * HOUR },
+  ])
+  accounts.snapshot(Date.now(), true)
+  assert.notEqual(accounts.signature(), before, '多了一个登录渠道，指纹必须变')
+  assert.equal(accounts.liveProviders().has('loomy'), true)
+  writeState(file, [{ id: 'cred-a', provider: 'trae', expiresAt: now + 100 * HOUR }])
+  accounts.snapshot(Date.now(), true)
+  assert.equal(accounts.liveProviders().has('loomy'), false, '登出后渠道不再算活着')
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('网关：没有账号的渠道不再出现在 /v1/models，池子缓存里的模型被摘掉', async () => {
+  const { createGateway } = await import('../gateway.mjs')
+  const { startStubRelay } = await import('./stub-relay.mjs')
+  const stub = await startStubRelay({ models: ['gone:chat', 'keep:chat'] })
+  const accounts = { liveProviders: () => new Set(['stub', 'keep']) }
+  const gateway = createGateway({
+    upstreamBase: 'http://127.0.0.1:' + stub.port,
+    upstreamKey: () => 'relay-secret',
+    getKey: () => '',
+    liveProviders: () => accounts.liveProviders(),
+    poolChannels: () => new Set(['stub', 'gone', 'keep']),
+    log: () => {},
+  })
+  await gateway.start({ host: '127.0.0.1', port: 0 })
+  gateway.setKey('accounts-master-key')
+  const base = 'http://127.0.0.1:' + gateway.state.port
+  try {
+    const models = await fetch(base + '/v1/models', { headers: { authorization: 'Bearer accounts-master-key' } }).then((r) => r.json())
+    const ids = models.data.map((row) => row.id)
+    assert.equal(ids.includes('gone:chat'), false, '没有登录的渠道不能继续出现在模型表里')
+    assert.equal(ids.includes('stub:chat'), true)
+    assert.equal(ids.includes('keep:chat'), true)
+    assert.deepEqual(models.xiom.loggedOut, ['gone'])
+    assert.equal(models.xiom.dropped, 1)
+    assert.equal(models.xiom.explicitTotal, models.data.filter((row) => row.xiom?.virtual !== true).length)
+  } finally {
+    await gateway.stop()
+    await stub.close()
+  }
+})
+
 test('网关：整渠道凭据过期时 /v1/models 把它标成 dead 并从 healthy 列表里摘掉', async () => {
   const { createGateway } = await import('../gateway.mjs')
   const { startStubRelay } = await import('./stub-relay.mjs')
@@ -203,10 +256,14 @@ test('网关：整渠道凭据过期时 /v1/models 把它标成 dead 并从 heal
   const base = 'http://127.0.0.1:' + gateway.state.port
   try {
     const models = await fetch(base + '/v1/models', { headers: { authorization: 'Bearer accounts-master-key' } }).then((r) => r.json())
-    const stubRow = models.data.find((row) => row.id.indexOf('stub:') === 0)
+    assert.equal(models.data.some((row) => row.id.indexOf('stub:') === 0), false, '凭据全过期的渠道默认不再列出')
+    assert.equal(models.xiom.deadProviders.includes('stub'), true)
+    assert.ok(models.xiom.deadModels >= 1, '摘掉多少行也要说清楚')
+    /* 排查「模型怎么不见了」时仍能看到它们和原因：?all=1。 */
+    const all = await fetch(base + '/v1/models?all=1', { headers: { authorization: 'Bearer accounts-master-key' } }).then((r) => r.json())
+    const stubRow = all.data.find((row) => row.id.indexOf('stub:') === 0)
     assert.equal(stubRow.xiom.state, 'dead')
     assert.equal(stubRow.xiom.credential, 'expired')
-    assert.equal(models.xiom.deadProviders.includes('stub'), true)
     const healthy = await fetch(base + '/v1/models?healthy=1', { headers: { authorization: 'Bearer accounts-master-key' } }).then((r) => r.json())
     assert.equal(healthy.data.some((row) => row.id.indexOf('stub:') === 0), false, '凭据过期的渠道不能出现在 healthy 列表里')
 
@@ -216,6 +273,7 @@ test('网关：整渠道凭据过期时 /v1/models 把它标成 dead 并从 heal
     accounts.snapshot(Date.now(), true)
     const after = await fetch(base + '/v1/models', { headers: { authorization: 'Bearer accounts-master-key' } }).then((r) => r.json())
     const afterRow = after.data.find((row) => row.id.indexOf('stub:') === 0)
+    assert.ok(afterRow !== undefined, '续上凭据后模型重新出现')
     assert.equal(afterRow.xiom.credential, 'ok')
     assert.notEqual(afterRow.xiom.state, 'dead', '续上凭据后不该再被当成死渠道')
   } finally {

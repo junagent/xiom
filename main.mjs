@@ -6,13 +6,13 @@ import { fileURLToPath } from 'node:url'
 import { randomBytes, createHash } from 'node:crypto'
 import { networkInterfaces } from 'node:os'
 import { request as httpRequest } from 'node:http'
-import { startBackend, enableRelay, readRelay } from './backend.mjs'
+import { startBackend, enableRelay, readRelay, readChannelRoster, refreshPoolCatalog, sharePoolModels } from './backend.mjs'
 import { ensureRelay as ensurePoolRelay, RELAY_RETRY_MS } from './relay-guard.mjs'
 import { portIsFree, findFreePort, portOwner, describeOwner } from './ports.mjs'
 import { createGateway } from './gateway.mjs'
 import { createSnapshots, defaultFiles } from './snapshot.mjs'
 import { createUsage } from './usage.mjs'
-import { createCatalog } from './catalog.mjs'
+import { createCatalog, withChannelState } from './catalog.mjs'
 import { createRoutingConfig, routingDiagnosticsSummary, INTENT_ALIASES, RISK_TAGS } from './routing-config.mjs'
 import { ALIAS_CARDS, auditToCsv, auditToMarkdown, autoEnableConfirmText, channelView, securityPosture, verifyDecision } from './channel-health.mjs'
 import { createAccounts, refreshOutcome, waitForExpiry } from './accounts.mjs'
@@ -79,7 +79,8 @@ const ICON_ICO = join(ASSETS, 'icon.ico')
 const CLIENT_JS = join(HERE, 'node_modules', 'dsh-xdpool', 'lib', 'client.js')
 /* 免费版的「规模化上限」：一个人自己用绰绰有余，够不到的才需要 Pro。
    这两个数只在 main.mjs 里判定，网关本身对密钥数量没有硬上限 —— 免费版也能一直用下去。 */
-const FREE_UPSTREAM_LIMIT = 3
+/* 免费版上游上限只有一个来源：pro.mjs 的 FREE_LIMITS，避免两处数字改一处漏一处。 */
+const FREE_UPSTREAM_LIMIT = FREE_LIMITS.upstreams
 const FREE_KEY_LIMIT = 3
 // The public port belongs to XIOM's own gateway; the pool relay moves behind it.
 const GATEWAY_PORT = Number(process.env.XIOM_GATEWAY_PORT ?? 8326)
@@ -209,6 +210,9 @@ let snapshotTimer = null
 let poolHome = ''
 /* 通用上游（直连）：用户自己登记的 OpenAI 兼容端点，让 XIOM 在没有账号池的情况下也能转发。 */
 let upstreams = null
+/* 池子的登录通道名单（/plugins/dsh-xdpool/channels 的缓存）。网关用它分清「登出了的渠道」
+   与「根本不是登录渠道的前缀」（聚合 combo、未知条目）。 */
+let poolChannels = new Set()
 /* ① the call ledger (per-day JSONL) and ② the model catalogue (learned capabilities). Both are
    sidecars in the XIOM data dir: the pool owns settings.json and rewrites it wholesale. */
 let usage = null
@@ -532,6 +536,14 @@ async function boot() {
     unseal: (b64) => safeStorage.decryptString(Buffer.from(b64, 'base64')),
     log: (line) => console.warn('[xiom] ' + line),
   })
+  /* 通用上游的模型列表不能是一次性的：端点（或端点背后的池子）换了模型，面板却还拿着
+     上次的清单。启动 20 秒后先重读一轮「从端点读回来的」清单，之后每 10 分钟一轮；
+     手工填的模型名永远不会被这一步覆盖。失败只记 lastCheck，旧列表留着。 */
+  const upstreamSweep = () => { void upstreams?.refreshStale?.().catch(() => {}) }
+  const upstreamSweepFirst = setTimeout(upstreamSweep, 20000)
+  if (typeof upstreamSweepFirst.unref === 'function') upstreamSweepFirst.unref()
+  const upstreamSweepTick = setInterval(upstreamSweep, 10 * 60 * 1000)
+  if (typeof upstreamSweepTick.unref === 'function') upstreamSweepTick.unref()
 
   // ---- ① 用量账本 + ② 模型能力目录 ------------------------------------------------------
   // The pool's 渠道明细 page keeps the last 2000 calls in memory and forgets them on restart, so it
@@ -550,6 +562,92 @@ async function boot() {
   accounts = createAccounts({ stateFile: join(poolHome, 'channel-pack', 'state.json'), log: (line) => console.log('[xiom] ' + line) })
   accounts.watch({ everyMs: 10 * 60 * 1000 })
   try { for (const line of accounts.lines()) console.log('[xiom] credential: ' + line) } catch (e) { console.warn('[xiom] accounts check failed', e?.message) }
+  /* 池子的模型目录是它自己缓存的一份：登录 / 登出之后它不会自己重读，而网关的 /v1/models
+     直接转发这份缓存 —— 于是「已经登出的平台还在，刚登录的平台不在」。盯住账号集合，一变就
+     让池子重读目录，并按最新的账号集合过滤没账号的渠道。 */
+  const poolSync = { signature: '' }
+  const syncPoolCatalog = async (why) => {
+    try { poolChannels = await readChannelRoster(backend.root) } catch (e) { console.warn('[xiom] 通道名单没读到：' + String(e?.message ?? e)) }
+    try {
+      /* 刚刷过（例如启动时那条链名单预热刚刷过）就跳过，日志也不写，免得看起来像刷了两次。 */
+      const refreshed = await refreshPoolCatalog(backend.root)
+      if (refreshed?.skipped !== true) {
+        console.log('[xiom] pool model catalog refreshed (' + why + ', ' + poolChannels.size + ' login channels)')
+      }
+    } catch (e) { console.warn('[xiom] 模型目录刷新失败 (' + why + ')：' + String(e?.message ?? e)) }
+    /* 没有账号的渠道：把它们的模型从 XIOM 自己的目录里删掉，而不是留着当幽灵。
+       只动 XIOM 的 catalog.json，不碰池子任何文件。 */
+    try {
+      let live = null
+      try { live = accounts.liveProviders() } catch { live = null }
+      /* 读不到账号时绝不能拿「空集合」当「所有渠道都没账号」：那会把整份目录删光。 */
+      const gone = live === null || live.size === 0
+        ? new Set()
+        : new Set([...poolChannels].filter((channel) => !live.has(channel)))
+      if (live !== null && live.size === 0) console.warn('[xiom] 没有读到任何账号，跳过目录清理')
+      const removed = gone.size === 0 ? [] : catalog.pruneChannels(gone)
+      if (removed.length > 0) {
+        console.log('[xiom] 已清理无账号渠道的模型 ' + removed.length + ' 个（' + [...gone].join('、') + '）')
+      }
+    } catch (e) { console.warn('[xiom] 清理无账号模型失败：' + String(e?.message ?? e)) }
+    /* 渠道的默认元数据是 terms_unverified，按策略不进自动路由 —— 于是 /v1/models 顶上那六个
+       xiom/* 别名一个候选都没有（实测 xiom/auto 恒 503 risk_excluded）。用户自己登录的池子账号
+       就是 subscription_login，第一次看到就补上标签；用户自己改过的标签原样不动。 */
+    try {
+      let live = null
+      try { live = accounts.liveProviders() } catch { live = null }
+      const known = live instanceof Set && live.size > 0 ? [...live] : [...poolChannels]
+      const tagged = routingConfig === null ? [] : routingConfig.ensureLoginTags(known)
+      if (tagged.length > 0) {
+        console.log('[xiom] 已按登录账号标记渠道风险标签：' + tagged.join('、') + '（可进自动路由）')
+      }
+    } catch (e) { console.warn('[xiom] 标记渠道风险标签失败：' + String(e?.message ?? e)) }
+    /* 池子的「网关共享清单」决定中继对外服务哪些模型：新登录的渠道不在清单里，中继就回
+       403 model_not_shared，XIOM 列出来也调不通（实测：buddy 有账号也充了值，43 个模型全是
+       这一条错误，而同一个渠道走 combo 却好使）。XIOM 是这条中继唯一的用户，所以按「有账号
+       且凭据没过期」把清单对齐；清单里 XIOM 不认识的条目原样保留，不是本机渠道的（直连、
+       聚合）一律不动。 */
+    try {
+      let live = null
+      try { live = accounts.liveProviders() } catch { live = null }
+      let dead = new Set()
+      try { dead = accounts.deadProviders() ?? new Set() } catch { dead = new Set() }
+      if (live === null || live.size === 0) { if (live !== null) console.warn('[xiom] 没有读到任何账号，跳过共享清单同步') }
+      else {
+        const relayDoc = await readRelay(backend.root)
+        const mode = typeof relayDoc?.modelsMode === 'string' ? relayDoc.modelsMode : ''
+        const shared = Array.isArray(relayDoc?.shared) ? relayDoc.shared : null
+        const usable = (id) => typeof id === 'string' && id !== '' && !id.includes('\uFFFD')
+        /* 已知渠道：没账号或凭据过期的一律不共享；XIOM 不认识的条目保持原样。 */
+        const keep = (shared ?? []).filter((id) => {
+          const cut = String(id ?? '').indexOf(':')
+          const channel = cut > 0 ? String(id).slice(0, cut) : ''
+          if (channel === '' || !poolChannels.has(channel)) return true
+          return live.has(channel) && !dead.has(channel)
+        }).filter(usable)
+        const fromCatalog = catalog.list()
+          .filter((row) => row.channel !== '' && live.has(row.channel) && !dead.has(row.channel) && usable(row.id))
+          .map((row) => row.id)
+        const answer = await sharePoolModels(backend.root, [...keep, ...fromCatalog], { mode, shared })
+        if (answer.changed === true) {
+          console.log('[xiom] 已同步池子共享模型清单：' + answer.count + ' 个（新增 ' +
+            (answer.added.length === 0 ? '无' : answer.added.join('、')) + '；移除 ' +
+            (answer.removed.length === 0 ? '无' : answer.removed.join('、')) + '）')
+        }
+      }
+    } catch (e) { console.warn('[xiom] 同步池子共享模型清单失败：' + String(e?.message ?? e)) }
+  }
+  try { poolSync.signature = accounts.signature() } catch { poolSync.signature = '' }
+  const firstPoolSync = setTimeout(() => { void syncPoolCatalog('boot') }, 8000)
+  if (typeof firstPoolSync.unref === 'function') firstPoolSync.unref()
+  const poolSyncTimer = setInterval(() => {
+    let now = ''
+    try { now = accounts.signature() } catch { return }
+    if (now === poolSync.signature) return
+    poolSync.signature = now
+    void syncPoolCatalog('账号集合变了')
+  }, 60000)
+  if (typeof poolSyncTimer.unref === 'function') poolSyncTimer.unref()
   /* 启动时的那次 prune 不在这里做 —— 授权还没读（在下面第 816 行附近），此刻窗口还是 30 天，
      跑一次就会把 Pro 用户 30 天以前的账本删掉，之后再放开窗口也找不回来。定时器没问题：
      六小时后窗口早已按授权设好。 */
@@ -806,7 +904,12 @@ async function boot() {
   ws.register({ kind: 'exact', path: '/xiom/upstreams', handler: async (req, res) => {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (upstreams === null) return json(res, 503, { error: '上游注册表还没就绪' })
-    if (req.method === 'GET') return json(res, 200, { ok: true, file: upstreams.file, summary: upstreams.summary(), upstreams: upstreams.list() })
+    if (req.method === 'GET') {
+      /* 打开面板顺带催一次：过期就后台重读，不卡住这次读取（面板拿到的仍是当前清单，
+         下一次打开或刷新就看到新结果）。 */
+      void upstreams.refreshStale().catch(() => {})
+      return json(res, 200, { ok: true, file: upstreams.file, summary: upstreams.summary(), upstreams: upstreams.list() })
+    }
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     const chunks = await uiChunks(req, res)
     if (chunks === null) return
@@ -855,13 +958,26 @@ async function boot() {
     const port = (relay && relay.port) || RELAY_PORT
     const headers = { accept: 'application/json' }
     if (relay && relay.key) headers.authorization = 'Bearer ' + relay.key
+    /* 自检不是下载器：中继的模型表再大也不该整段吃进内存。上限跟网关那边一致。 */
+    const MAX_SELFCHECK_BYTES = 8 * 1024 * 1024
     const answer = await new Promise((resolve) => {
       let call = null
       try {
         call = httpRequest({ hostname: '127.0.0.1', port, path: '/v1/models', method: 'GET', headers }, (up) => {
           const chunks = []
-          up.on('data', (c) => chunks.push(c))
-          up.on('end', () => resolve({ code: up.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8'), error: '' }))
+          let received = 0
+          up.on('data', (c) => {
+            if (received === -1) return
+            received += c.length
+            if (received > MAX_SELFCHECK_BYTES) {
+              received = -1
+              try { up.destroy(new Error('模型表超过 8 MiB')) } catch { /* gone */ }
+              resolve({ code: 0, text: '', error: '中继的模型表超过 8 MiB' })
+              return
+            }
+            chunks.push(c)
+          })
+          up.on('end', () => { if (received >= 0) resolve({ code: up.statusCode ?? 0, text: Buffer.concat(chunks).toString('utf8'), error: '' }) })
         })
       } catch (e) { resolve({ code: 0, text: '', error: String(e?.message ?? e) }); return }
       call.on('error', (e) => resolve({ code: 0, text: '', error: String(e?.message ?? e) }))
@@ -875,6 +991,9 @@ async function boot() {
     return { ok: true, note: '中继列出 ' + count + ' 个模型', count }
   }
   ws.register({ kind: 'exact', path: '/xiom/selfcheck', handler: async (req, res) => {
+    /* 自检会报出账号数、端口、密钥条数 —— 和 /xiom/models 同一级别的本机信息，
+       所以和其余控制路由一样只对本窗口发的那枚 token 开放。 */
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
     /* Look at the relay before trusting the rows built from it. 「账号池连通」 is the row that goes
        red when a shared document was rewritten underneath XIOM, and the repair is one HTTP call
@@ -1036,6 +1155,9 @@ async function boot() {
     /* Read-only view of the credential store: /v1/models marks a channel 'dead' when every one of
        its accounts is expired, which is both honest and stops ?healthy=1 recommending it. */
     deadProviders: () => accounts?.deadProviders() ?? new Set(),
+    /* 没有账号的渠道不是本机能服务的渠道：池子的缓存目录可能还留着它们，网关不再转发。 */
+    liveProviders: () => accounts?.liveProviders() ?? new Set(),
+    poolChannels: () => poolChannels,
     /* Direct upstreams: endpoints the user registered by hand (upstreams.mjs). A model is
        addressed as 别名/模型, so one gateway serves pool channels and hand-added APIs at once. */
     directUpstream: (model) => (upstreams === null ? null : upstreams.resolve(model)),
@@ -1780,7 +1902,15 @@ async function boot() {
   ws.register({ kind: 'exact', path: '/xiom/models', handler: async (req, res) => {
     if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method === 'GET') {
-      try { return json(res, 200, { ok: true, file: catalog.file, summary: catalog.summary(), models: catalog.list() }) }
+      try {
+        /* 目录里的模型不会因为登出而被删（测量数据仍然有用），但列表要标出「这个渠道已经没有
+           账号」，面板默认不把它们当可用模型列出来。 */
+        let live = new Set()
+        try { live = accounts?.liveProviders() ?? new Set() } catch { /* 读不到账号就当不知道 */ }
+        const models = withChannelState(catalog.list(), { live, roster: poolChannels })
+        const orphanChannels = [...new Set(models.filter((row) => row.loggedOut === true).map((row) => row.channel))]
+        return json(res, 200, { ok: true, file: catalog.file, summary: catalog.summary(), models, orphanChannels })
+      }
       catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
     }
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
@@ -1790,6 +1920,12 @@ async function boot() {
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     const id = String(patch.id ?? '').trim()
     if (id === '') return json(res, 400, { error: 'id is required' })
+    if (id.length > 200) return json(res, 400, { error: 'id is too long (max 200)' })
+    /* 这个接口只能改目录里已有的行。以前它会给任意 id 建一行，任何人（或误点）都能把
+       catalog.json 塞成一张不存在的模型表。 */
+    if (catalog.get(id) === null) {
+      return json(res, 404, { error: '目录里没有这个模型：' + id, hint: '先发一次请求或跑一次体检，目录记住它之后再改别名/收藏/隐藏' })
+    }
     try {
       const entry = catalog.patch(id, { alias: patch.alias, favorite: patch.favorite, hidden: patch.hidden })
       catalog.flush()

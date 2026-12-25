@@ -322,9 +322,8 @@ async function warmModelCatalog(root) {
   log('chain roster incomplete — re-discovering channel models')
   for (let round = 0; round < 3; round++) {
     try {
-      await fetch(base + '/plugins/dsh-xdpool/models/refresh', {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
-      })
+      /* 走同一个入口，这样「刚刷过就别再刷」对两条启动路径都生效。 */
+      await refreshPoolCatalog(root, { force: round > 0 })
     } catch (e) { warn('model discovery failed:', e?.message ?? e) }
     for (let i = 0; i < 15; i++) {
       await new Promise((r) => setTimeout(r, 3000))
@@ -368,4 +367,67 @@ export async function enableRelay(root, { port = 8331, host = '127.0.0.1', lan =
     throw error
   }
   return next
+}
+
+/** The pool's login-channel roster: which channel ids exist at all.
+ *
+ *  The gateway needs this to tell "this prefix is a channel the user logged out" from "this
+ *  prefix is not a pool channel at all" (a combo, an unknown relay entry). Read-only. */
+export async function readChannelRoster(root) {
+  const base = `http://127.0.0.1:${root.webServer.port}/plugins/dsh-xdpool/channels`
+  const answer = await fetch(base)
+  if (answer.ok !== true) throw new Error('通道名单回了 HTTP ' + answer.status)
+  const doc = await answer.json()
+  const list = Array.isArray(doc?.channels) ? doc.channels : []
+  return new Set(list.map((row) => String(row?.id ?? '')).filter((id) => id !== ''))
+}
+
+/** Ask the pool to re-discover its channel catalogues.
+ *
+ *  The pool caches the model list across logins and logouts, and /v1/models forwards that cache
+ *  as-is. Without this nudge a channel logged out an hour ago keeps its models on the list and a
+ *  channel just logged in has none. Returns the pool's own answer (not a promise of success). */
+/* A refresh is a full re-discovery of every channel's catalogue. Two callers run at boot (the
+   chain-roster warm-up and the account sync), and paying for the same scan twice is pure waste. */
+const POOL_CATALOG_MIN_GAP_MS = 60000
+let lastPoolCatalogRefreshAt = 0
+export const poolCatalogRefreshedAt = () => lastPoolCatalogRefreshAt
+
+/** Align the pool's shared-model list with what XIOM can actually serve.
+ *
+ *  The pool's relay serves only the ids on its Gateway picker (`relay.models`), and a model that is
+ *  logged in but missing from that list answers 403 `model_not_shared` — measured: a buddy account
+ *  with credits had 43 catalogue rows, none of them shared, so every buddy model failed while the
+ *  same channel served combos fine. XIOM is the only consumer of this relay, so the list it keeps
+ *  is "the models whose channel has a live account".
+ *
+ *  `mode` is the pool's own setting: 'pool' means "share everything" and already covers every
+ *  channel, so nothing is written then. Order-insensitive compare keeps a quiet minute quiet. */
+export async function sharePoolModels(root, ids, { mode = '', shared = null } = {}) {
+  if (mode === 'pool') return { changed: false, skipped: 'pool-shares-everything' }
+  const want = [...new Set((Array.isArray(ids) ? ids : []).map((id) => String(id ?? '')).filter((id) => id !== ''))]
+  const have = Array.isArray(shared) ? [...new Set(shared.map((id) => String(id ?? '')).filter((id) => id !== ''))] : null
+  if (have !== null && have.length === want.length && want.every((id) => have.includes(id))) {
+    return { changed: false, count: want.length, added: [], removed: [] }
+  }
+  const base = `http://127.0.0.1:${root.webServer.port}/plugins/dsh-xdpool/relay`
+  const answer = await fetch(base, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ models: want, modelsMode: 'custom' }),
+  })
+  if (answer.ok !== true) throw new Error('共享清单写回 HTTP ' + answer.status)
+  const added = have === null ? [] : want.filter((id) => !have.includes(id))
+  const removed = have === null ? [] : have.filter((id) => !want.includes(id))
+  return { changed: true, count: want.length, added, removed }
+}
+
+export async function refreshPoolCatalog(root, { force = false } = {}) {
+  if (!force && Date.now() - lastPoolCatalogRefreshAt < POOL_CATALOG_MIN_GAP_MS) return { skipped: true }
+  const base = `http://127.0.0.1:${root.webServer.port}/plugins/dsh-xdpool/models/refresh`
+  const answer = await fetch(base, {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+  })
+  if (answer.ok !== true) throw new Error('模型目录刷新回了 HTTP ' + answer.status)
+  lastPoolCatalogRefreshAt = Date.now()
+  try { return await answer.json() } catch { return null }
 }

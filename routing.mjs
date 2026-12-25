@@ -123,7 +123,12 @@ export function filterCandidates(candidates, opts = {}) {
     if (isPaid && !priceKnown && (alias === 'cheap' || capSet) && guardrails.unknownPricePolicy !== 'allow') {
       skip(c, SKIP.priceUnknown); continue
     }
-    if (capSet && priceKnown && Number(c.estimatedCost) > Number(guardrails.maxCostPerRequest)) {
+    /* Only a per-request cap may reject a candidate here. When the user sets just a daily cap,
+       maxCostPerRequest is null — Number(null) is 0, which used to skip every priced candidate
+       with "over_budget" even though nothing per-request was configured. */
+    const perRequestCap = guardrails.maxCostPerRequest
+    if (perRequestCap !== null && perRequestCap !== undefined && priceKnown
+      && Number(c.estimatedCost) > Number(perRequestCap)) {
       skip(c, SKIP.overBudget); continue
     }
 

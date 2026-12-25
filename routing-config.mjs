@@ -211,7 +211,16 @@ export function normalizeRoutingConfig(raw) {
  * paid fallback is off if any layer says off; money caps take the minimum set.
  */
 export function effectiveGuardrails(config, { alias = '', keyId = '' } = {}) {
-  const cfg = normalizeRoutingConfig(config)
+  /* 便捷入口：拿未规范化的文档调用（测试、一次性脚本）。每次都会整份规范化。 */
+  return effectiveGuardrailsOf(normalizeRoutingConfig(config), { alias, keyId })
+}
+
+/** Same merge over a document that is ALREADY normalized.
+ *
+ *  The gateway asks for guardrails on every alias request; re-normalizing the whole document
+ *  (aliases, channel metadata, the 500-entry audit, prices) per request was pure waste. The
+ *  stored document is normalized by load()/update(), so the hot path uses this one. */
+export function effectiveGuardrailsOf(cfg, { alias = '', keyId = '' } = {}) {
   const layers = [cfg.guardrails.global]
   if (keyId && cfg.guardrails.perKey[keyId]) layers.push(cfg.guardrails.perKey[keyId])
   const aliasKey = alias.startsWith('xiom/') ? alias : 'xiom/' + alias
@@ -377,6 +386,36 @@ export function createRoutingConfig({ file, dataDir, log = () => {} } = {}) {
       save()
       return doc.channelMeta[id]
     },
+    /**
+     * 池子里的渠道就是用户自己登录的账号 —— 它们属于 subscription_login，但默认元数据把它们
+     * 当 terms_unverified，于是 /v1/models 顶上那六个 xiom/* 别名一个候选都没有（实测
+     * xiom/auto 恒 503 risk_excluded）。渠道第一次被看到时补上标签；用户自己写过标签或自动
+     * 开关的渠道原样不动，返回本次新标记的渠道名。
+     */
+    ensureLoginTags(channels, { actor = 'system', basis = 'XIOM 自动标记：本机登录的池子账号' } = {}) {
+      const list = Array.isArray(channels) ? channels : []
+      const userTagged = new Set((doc.audit ?? [])
+        .filter((e) => e.field === 'riskTag' || e.field === 'allowAutoOverride')
+        .map((e) => String(e.channel ?? '')))
+      const nextMeta = { ...doc.channelMeta }
+      const entries = []
+      const tagged = []
+      for (const raw of list) {
+        const id = String(raw ?? '')
+        if (id === '' || userTagged.has(id)) continue
+        const before = nextMeta[id] ?? normalizeChannelMeta(null)
+        /* 已经有依据或已被标成别的可自动路由标签：不覆盖。 */
+        if (before.riskTag !== 'terms_unverified' || String(before.riskBasis ?? '') !== '') continue
+        const after = normalizeChannelMeta({ ...before, riskTag: 'subscription_login', riskBasis: basis })
+        nextMeta[id] = after
+        entries.push({ at: Date.now(), channel: id, field: 'riskTag', from: before.riskTag, to: after.riskTag, actor })
+        tagged.push(id)
+      }
+      if (tagged.length === 0) return []
+      doc = normalizeRoutingConfig({ ...doc, channelMeta: nextMeta, audit: [...doc.audit, ...entries].slice(-500) })
+      save()
+      return tagged
+    },
     auditLog: () => [...doc.audit],
     /**
      * 037/038: 记录一次验证/真实成功证据. 只更新能力与 lastVerifiedAt,
@@ -402,6 +441,7 @@ export function createRoutingConfig({ file, dataDir, log = () => {} } = {}) {
       save()
       return doc.channelMeta[id]
     },
-    effectiveGuardrails: (opts) => effectiveGuardrails(doc, opts),
+    /* doc 在 load()/update() 里已经规范化，热路径不再重复整份规范一次。 */
+    effectiveGuardrails: (opts) => effectiveGuardrailsOf(doc, opts),
   }
 }

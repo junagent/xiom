@@ -53,10 +53,19 @@ export function normalizePrice(raw, source = 'builtin') {
   }
 }
 
-export function isStalePrice(price, now = Date.now(), staleDays = PRICE_STALE_DAYS) {
+/** Why a price is stale: no verification date at all, or a date older than the window.
+ *  The two cases get different wording in the UI — "never verified" is not "verified long ago". */
+export function priceStaleness(price, now = Date.now(), staleDays = PRICE_STALE_DAYS) {
   const at = Date.parse(String(price?.checkedAt ?? ''))
-  if (!Number.isFinite(at)) return true
-  return now - at > staleDays * DAY
+  if (!Number.isFinite(at)) return { stale: true, reason: 'no-date', ageDays: null }
+  const ageDays = (now - at) / DAY
+  return ageDays > staleDays
+    ? { stale: true, reason: 'aged', ageDays }
+    : { stale: false, reason: '', ageDays }
+}
+
+export function isStalePrice(price, now = Date.now(), staleDays = PRICE_STALE_DAYS) {
+  return priceStaleness(price, now, staleDays).stale
 }
 
 const keyOf = (channel, model) => String(channel ?? '') + '\n' + String(model ?? '')
@@ -79,7 +88,8 @@ export function createPriceTable({ userPrices = [], builtin = BUILTIN_PRICES } =
     lookup(channel, model, now = Date.now()) {
       const hit = map.get(keyOf(channel, model)) ?? map.get(keyOf('', model)) ?? null
       if (hit === null) return null
-      return { ...hit, stale: isStalePrice(hit, now) }
+      const staleness = priceStaleness(hit, now)
+      return { ...hit, stale: staleness.stale, staleReason: staleness.reason, ageDays: staleness.ageDays === null ? null : Math.round(staleness.ageDays) }
     },
     list: () => [...map.values()],
     get size() { return map.size },
@@ -108,8 +118,9 @@ export function estimateCost({
     return { estimatedCost: null, currency: guardrailCurrency, costBasis: basis, priceSource: null, costUnknown: true, stale: false }
   }
   const p = normalizePrice(price, price.priceSource ?? 'builtin')
+  const staleness = priceStaleness(p, now)
   if (guardrailCurrency && p.currency !== guardrailCurrency) {
-    return { estimatedCost: null, currency: p.currency, costBasis: basis, priceSource: p.priceSource, costUnknown: true, stale: isStalePrice(p, now), currencyMismatch: true }
+    return { estimatedCost: null, currency: p.currency, costBasis: basis, priceSource: p.priceSource, costUnknown: true, stale: staleness.stale, staleReason: staleness.reason, currencyMismatch: true }
   }
   const out = maxOutputTokens !== null && Number.isFinite(Number(maxOutputTokens))
     ? Number(maxOutputTokens) : Number(defaultOutputTokens || 0)
@@ -119,7 +130,8 @@ export function estimateCost({
     costBasis: basis,
     priceSource: p.priceSource,
     costUnknown: false,
-    stale: isStalePrice(p, now),
+    stale: staleness.stale,
+    staleReason: staleness.reason,
     ...(basis !== 'paid' ? { estimated: true } : {}),
   }
 }
@@ -142,9 +154,10 @@ export function actualCost({ price = null, usage = null, estimatedCost = null, c
   const actual = costOf(p, input, output)
   const over = Number.isFinite(Number(estimatedCost)) && estimatedCost !== null
     && actual > 0 && actual > Number(estimatedCost) * 1.5
+  const staleness = priceStaleness(p, now)
   return {
     actualCost: actual, currency: p.currency, costBasis: basis, priceSource: p.priceSource,
-    costUnknown: false, overEstimate: over, stale: isStalePrice(p, now),
+    costUnknown: false, overEstimate: over, stale: staleness.stale, staleReason: staleness.reason,
     ...(basis !== 'paid' ? { estimated: true } : {}),
   }
 }

@@ -32,7 +32,9 @@ export function scrubLedgerText(value, max = 200, { keepEmail = false } = {}) {
   out = out.replace(/\b(?:sk|rk|pk|api|key|token|secret)[-_][A-Za-z0-9_\-]{8,}\b/gi, '[redacted]')
   out = out.replace(/\bBearer\s+[A-Za-z0-9._\-]{8,}/gi, 'Bearer [redacted]')
   out = out.replace(/\b(api[_-]?key|access[_-]?token|authorization|password|secret)\s*[:=]\s*[^\s,;]+/gi, '$1=[redacted]')
-  out = out.replace(/\b[A-Za-z0-9_\-]{32,}\b/g, '[redacted]')
+  /* Only dash-less runs are treated as keys. Including '-' used to eat long model ids
+     ("deepseek-v4.1-flash-1214-something") and write "模型 [redacted]" into the ledger. */
+  out = out.replace(/[A-Za-z0-9_+/=]{32,}/g, '[redacted]')
   if (!keepEmail) out = out.replace(/[\w.+-]+@[\w-]+\.[\w.]+/g, '[account]')
   /* Upstream errors can carry line breaks (an HTML error page, a multi-line message). The ledger
      is JSONL so the file survives, but the panel and the CSV do not need the break. */

@@ -160,13 +160,32 @@ export function createAccounts({ stateFile = '', soonMs = SOON_MS, staleMs = 300
   /** Single-account lookup, used to prove whether a refresh actually moved the expiry. */
   const accountOf = (id, now = Date.now()) => read(now).accounts.find((account) => account.id === String(id ?? '')) ?? null
 
+  /** Providers that still have an account row: the pool can serve these channels today.
+   *  A channel that was never logged in — or was logged out — is absent, which is what the
+   *  gateway needs to stop advertising its models. */
+  const liveProviders = () => {
+    try { return new Set(snapshot().providers.map((row) => row.provider).filter((provider) => provider !== '')) } catch { return new Set() }
+  }
+
+  /** Stable fingerprint of the account set (who, and whether the credential still works).
+   *  Compared across ticks it tells "the user logged a channel in or out" apart from a quiet
+   *  minute, which is when the pool's cached model list has to be re-read. */
+  const signature = () => {
+    try {
+      return snapshot().accounts
+        .map((account) => account.provider + '/' + account.id + '/' + account.state + '/' + (account.enabled ? '1' : '0'))
+        .sort()
+        .join('|')
+    } catch { return '' }
+  }
+
   function watch({ everyMs = 10 * 60 * 1000 } = {}) {
     const timer = setInterval(() => { try { snapshot() } catch { /* a broken file must not kill the tick */ } }, Math.max(60000, everyMs))
     if (typeof timer.unref === 'function') timer.unref()
     return () => clearInterval(timer)
   }
 
-  return { stateFile, soonMs, read, snapshot, lines, deadProviders, accountOf, watch }
+  return { stateFile, soonMs, read, snapshot, lines, deadProviders, liveProviders, signature, accountOf, watch }
 }
 
 /**

@@ -900,6 +900,8 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   let modelNote = ''
   let modelQuery = ''
   let modelShowHidden = false
+  /* 登出渠道的模型：默认不显示（它们已不可用），需要时手动展开。 */
+  let modelShowOrphans = false
   let modelFocus = false
   let modelLive = 0
   let modelTimer = null
@@ -935,8 +937,11 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     x.addEventListener('click', modelClose)
     head.appendChild(x)
     modelBox.appendChild(head)
+    const orphans = modelData === null ? [] : (Array.isArray(modelData.orphanChannels) ? modelData.orphanChannels : [])
+    const catalogRows = modelData === null ? 0 : (modelData.models || []).length
     modelBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:3px 0 8px',
-      '这里只列 XIOM 见过的模型（' + String(modelLive) + ' 个上游模型）。体检会用一句 ping 把上游全部模型量一遍：能出字才算可用，失败的直接进 10 分钟冷却。'))
+      '目录记录了 ' + String(catalogRows) + ' 个模型；上游此刻列出 ' + String(modelLive) + ' 个（已剔除过期/无账号的渠道）。体检会用一句 ping 把模型量一遍：能出字才算可用，失败的直接进 10 分钟冷却。' +
+      (orphans.length === 0 ? '' : '已登出的渠道（' + orphans.join('、') + '）的模型默认不列，可用下面的「含无账号」展开。')))
     if (modelNote !== '') modelBox.appendChild(snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line +
       ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif', modelNote))
     if (modelProbe !== null && (modelProbe.running === true || Number(modelProbe.finishedAt) > 0)) {
@@ -961,6 +966,8 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     chips.appendChild(usageChip('支持工具 ' + String(summary.toolsOk || 0)))
     chips.appendChild(usageChip('只推理 ' + String(summary.reasoningOnly || 0)))
     chips.appendChild(usageChip('已体检 ' + String(summary.probed || 0)))
+    const orphanRows = modelData === null ? [] : (modelData.models || []).filter((entry) => entry.loggedOut === true)
+    if (orphanRows.length > 0) chips.appendChild(usageChip('无账号 ' + String(orphanRows.length), c.dim))
     if (Number(summary.cooling) > 0) chips.appendChild(usageChip('冷却中 ' + String(summary.cooling), c.danger))
     modelBox.appendChild(chips)
     const finder = snapEl('div', 'display:flex;align-items:center;gap:6px;margin-bottom:7px')
@@ -974,10 +981,14 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     input.addEventListener('input', () => { modelQuery = input.value; modelFocus = true; modelShow() })
     finder.appendChild(input)
     finder.appendChild(usageSegment(modelShowHidden ? '含隐藏' : '不含隐藏', modelShowHidden, () => { modelShowHidden = !modelShowHidden; modelShow() }))
+    if ((modelData.models || []).some((entry) => entry.loggedOut === true)) {
+      finder.appendChild(usageSegment(modelShowOrphans ? '含无账号' : '不含无账号', modelShowOrphans, () => { modelShowOrphans = !modelShowOrphans; modelShow() }))
+    }
     modelBox.appendChild(finder)
     const needle = modelQuery.trim().toLowerCase()
     let rows = (modelData.models || []).filter((entry) => {
       if (modelShowHidden !== true && entry.hidden === true) return false
+      if (modelShowOrphans !== true && entry.loggedOut === true) return false
       if (needle === '') return true
       return String(entry.id).toLowerCase().indexOf(needle) !== -1 || String(entry.alias || '').toLowerCase().indexOf(needle) !== -1 ||
         String(entry.channel || '').toLowerCase().indexOf(needle) !== -1
@@ -1004,6 +1015,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       if (entry.supportsTools === true) line.appendChild(usageChip('工具', c.accent))
       if (entry.reasoningOnly === true) line.appendChild(usageChip('只推理', c.fg))
       if (entry.favorite === true) line.appendChild(usageChip('★'))
+      if (entry.loggedOut === true) line.appendChild(usageChip('无账号', c.danger))
       line.appendChild(snapEl('div', 'flex:1'))
       line.appendChild(snapButton(entry.favorite === true ? '取消收藏' : '收藏', false, () => modelPatch(entry.id, { favorite: entry.favorite !== true })))
       line.appendChild(snapButton(entry.hidden === true ? '取消隐藏' : '隐藏', false, () => modelPatch(entry.id, { hidden: entry.hidden !== true })))
@@ -1538,7 +1550,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     checkShow()
     fetch('/xiom/routing', { credentials: 'same-origin' }).then((r) => r.json())
       .then((d) => { if (d.ok === true) routingState = d.routing; checkShow() }).catch(() => {})
-    fetch('/xiom/selfcheck', { credentials: 'same-origin' }).then((r) => r.json())
+    fetch('/xiom/selfcheck', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json())
       .then((d) => { checkData = d; checkNote = ''; checkShow() })
       .catch((e) => { checkNote = '自检失败：' + String(e && e.message || e); checkShow() })
   }
@@ -1563,7 +1575,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     let welcomed = null
     try { welcomed = window.localStorage.getItem('xiom.welcome') } catch { welcomed = '1' }
     if (welcomed !== null) return
-    fetch('/xiom/selfcheck', { credentials: 'same-origin' }).then((r) => r.json()).then((d) => {
+    fetch('/xiom/selfcheck', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()).then((d) => {
       try { window.localStorage.setItem('xiom.welcome', '1') } catch {}
       const source = (d.checks ?? []).find((row) => row.id === 'source')
       if (source === undefined || source.ok === true) return

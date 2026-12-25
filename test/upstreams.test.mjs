@@ -140,3 +140,32 @@ test('跨重启保留：新实例从磁盘读回别名、模型与密钥', async
     assert.equal(second.resolve('mock/mock-small').key, 'sk-1')
   } finally { await mock.close(); rmSync(dir, { recursive: true, force: true }) }
 })
+
+test('定时刷新只动「从端点读回来的」清单，手填的模型名一个不动', async () => {
+  const mock = await startMock()
+  const dir = mkdtempSync(join(tmpdir(), 'xiom-up-'))
+  const file = join(dir, 'upstreams.json')
+  try {
+    const store = makeStore(file)
+    const discovered = await store.add({ name: 'Discovered', alias: 'auto1', baseUrl: 'http://127.0.0.1:' + mock.port + '/v1' })
+    const manual = await store.add({ name: 'Manual', alias: 'hand', baseUrl: 'http://127.0.0.1:' + mock.port + '/v1', models: ['hand-picked-model'] })
+    assert.equal(discovered.modelsSource, 'discovered')
+    assert.equal(manual.modelsSource, 'manual')
+    assert.equal(manual.lastCheck === null || manual.lastCheck.at === undefined, false)
+    const before = await store.refreshStale({ maxAgeMs: 0 })
+    assert.equal(before.checked, 1, '只有自动读回来的那一条该重读')
+    const after = store.list()
+    assert.deepEqual(after.find((u) => u.alias === 'auto1').models, ['mock-small', 'mock-large'])
+    assert.deepEqual(after.find((u) => u.alias === 'hand').models, ['hand-picked-model'], '手填清单不能被端点覆盖')
+    /* 刚刷过再叫一次，不到期就不做任何请求。 */
+    const second = await store.refreshStale({ maxAgeMs: 10 * 60 * 1000 })
+    assert.equal(second.checked, 0)
+    /* 用户手动点「刷新模型」等于同意跟随端点。 */
+    await store.refresh(manual.id)
+    assert.deepEqual(store.list().find((u) => u.alias === 'hand').models, ['mock-small', 'mock-large'])
+    assert.equal(store.list().find((u) => u.alias === 'hand').modelsSource, 'discovered')
+  } finally {
+    await mock.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
