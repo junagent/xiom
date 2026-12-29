@@ -261,6 +261,7 @@ export const ALIAS_CARDS = [
   { id: 'xiom/cheap', label: '省钱', desc: '以预估成本排序；价格未知默认不进候选（fail-closed）' },
   { id: 'xiom/subscription', label: '只用订阅', desc: '只走订阅登录渠道；额度用完直接报错，绝不落到付费 API' },
   { id: 'xiom/free', label: '只用免费', desc: '只走免费层渠道；绝不落到付费 API' },
+  { id: 'xiom/vision', label: '看图', desc: '只选在具体路由上真实成功处理过图片的模型；未知视觉能力不会自动猜测' },
 ]
 
 /* ---- 042 /health aggregate ------------------------------------------------ */

@@ -32,6 +32,22 @@ test('轨迹白名单：只留已知字段，尝试与跳过列表有上限', ()
   assert.equal('messages' in trace, false)
 })
 
+test('轨迹白名单保留安全重试诊断且继续丢弃请求内容', () => {
+  const trace = shapeRouteTrace({
+    errorClass: 'outcome_unknown', outcomeUnknown: true,
+    attempts: [{ model: 'one:chat', status: 504, ok: false, errorClass: 'outcome_unknown',
+      retryable: false, outcomeUnknown: true, retryAfterMs: 1250, error: 'private request body' }],
+    prompt: 'private request body',
+  })
+  assert.equal(trace.errorClass, 'outcome_unknown')
+  assert.equal(trace.outcomeUnknown, true)
+  assert.deepEqual(trace.attempts[0], {
+    model: 'one:chat', channel: '', status: 504, ok: false, ms: 0,
+    errorClass: 'outcome_unknown', retryable: false, outcomeUnknown: true, retryAfterMs: 1250,
+  })
+  assert.equal('prompt' in trace, false)
+})
+
 test('账本脱敏：长模型名不会被当成密钥抹掉，长密钥形状仍然抹', () => {
   assert.equal(scrubLedgerText('model deepseek-v4.1-flash-1214-super-long-name failed'), 'model deepseek-v4.1-flash-1214-super-long-name failed')
   assert.equal(scrubLedgerText('key AbCdEf0123456789AbCdEf0123456789'), 'key [redacted]')

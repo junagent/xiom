@@ -567,7 +567,7 @@ async function boot() {
      让池子重读目录，并按最新的账号集合过滤没账号的渠道。 */
   const poolSync = { signature: '' }
   let poolSyncRetryUsed = false
-  const syncPoolCatalog = async (why) => {
+  const syncPoolCatalogOnce = async (why) => {
     try { poolChannels = await readChannelRoster(backend.root) } catch (e) { console.warn('[xiom] 通道名单没读到：' + String(e?.message ?? e)) }
     try {
       /* 刚刷过（例如启动时那条链名单预热刚刷过）就跳过，日志也不写，免得看起来像刷了两次。 */
@@ -581,11 +581,9 @@ async function boot() {
     try {
       let live = null
       try { live = accounts.liveProviders() } catch { live = null }
-      /* 读不到账号时绝不能拿「空集合」当「所有渠道都没账号」：那会把整份目录删光。 */
-      const gone = live === null || live.size === 0
-        ? new Set()
-        : new Set([...poolChannels].filter((channel) => !live.has(channel)))
-      if (live !== null && live.size === 0) console.warn('[xiom] 没有读到任何账号，跳过目录清理')
+      /* 读盘失败是 unknown，跳过清理；成功读到空账号集合则是真正全登出，按 roster 清理。 */
+      const gone = live === null ? new Set() : new Set([...poolChannels].filter((channel) => !live.has(channel)))
+      if (live === null) console.warn('[xiom] 账号状态读取失败，跳过目录清理')
       const removed = gone.size === 0 ? [] : catalog.pruneChannels(gone)
       if (removed.length > 0) {
         console.log('[xiom] 已清理无账号渠道的模型 ' + removed.length + ' 个（' + [...gone].join('、') + '）')
@@ -597,7 +595,7 @@ async function boot() {
     try {
       let live = null
       try { live = accounts.liveProviders() } catch { live = null }
-      const known = live instanceof Set && live.size > 0 ? [...live] : [...poolChannels]
+      const known = live instanceof Set ? [...live] : []
       const tagged = routingConfig === null ? [] : routingConfig.ensureLoginTags(known)
       if (tagged.length > 0) {
         console.log('[xiom] 已按登录账号标记渠道风险标签：' + tagged.join('、') + '（可进自动路由）')
@@ -613,7 +611,7 @@ async function boot() {
       try { live = accounts.liveProviders() } catch { live = null }
       let dead = new Set()
       try { dead = accounts.deadProviders() ?? new Set() } catch { dead = new Set() }
-      if (live === null || live.size === 0) { if (live !== null) console.warn('[xiom] 没有读到任何账号，跳过共享清单同步') }
+      if (live === null) console.warn('[xiom] 账号状态读取失败，跳过共享清单同步')
       else {
         const relayDoc = await readRelay(backend.root)
         const mode = typeof relayDoc?.modelsMode === 'string' ? relayDoc.modelsMode : ''
@@ -653,6 +651,25 @@ async function boot() {
         }
       }
     } catch (e) { console.warn('[xiom] 同步池子共享模型清单失败：' + String(e?.message ?? e)) }
+  }
+  /* Refresh button, boot timer and account-watch timer share one serialized sync. If a new reason
+     arrives mid-flight, queue one follow-up pass so the last account state is not lost. */
+  let poolSyncRun = null
+  let poolSyncQueuedWhy = ''
+  const syncPoolCatalog = (why) => {
+    if (poolSyncRun !== null) {
+      poolSyncQueuedWhy = why
+      return poolSyncRun
+    }
+    poolSyncRun = (async () => {
+      let nextWhy = why
+      while (nextWhy !== '') {
+        poolSyncQueuedWhy = ''
+        await syncPoolCatalogOnce(nextWhy)
+        nextWhy = poolSyncQueuedWhy
+      }
+    })().finally(() => { poolSyncRun = null })
+    return poolSyncRun
   }
   try { poolSync.signature = accounts.signature() } catch { poolSync.signature = '' }
   const firstPoolSync = setTimeout(() => { void syncPoolCatalog('boot') }, 8000)
@@ -1181,7 +1198,7 @@ async function boot() {
        its accounts is expired, which is both honest and stops ?healthy=1 recommending it. */
     deadProviders: () => accounts?.deadProviders() ?? new Set(),
     /* 没有账号的渠道不是本机能服务的渠道：池子的缓存目录可能还留着它们，网关不再转发。 */
-    liveProviders: () => accounts?.liveProviders() ?? new Set(),
+    liveProviders: () => accounts?.liveProviders() ?? null,
     poolChannels: () => poolChannels,
     /* Direct upstreams: endpoints the user registered by hand (upstreams.mjs). A model is
        addressed as 别名/模型, so one gateway serves pool channels and hand-added APIs at once. */
@@ -1907,21 +1924,26 @@ async function boot() {
     }
     refreshJobs.set(jobKey, Date.now())
     try {
-      const before = accounts.accountOf(accountId)
+      const before = accounts.accountOf(provider, accountId)
       let answer = null
       try {
         answer = await packRpc('http://127.0.0.1:' + (ws?.port ?? 8325), 'account.refresh', { provider, accountId }, 20000)
       } catch (e) { answer = { error: String(e?.message ?? e) } }
       /* The pool may persist the new expiresAt a moment after it answers; poll briefly so a
          working refresh is not reported as a fake success. */
-      const after = await waitForExpiry((id) => accounts.accountOf(id), accountId, before)
+      const after = await waitForExpiry((id) => accounts.accountOf(provider, id), accountId, before)
       const outcome = refreshOutcome(before, after, answer)
+      const freshAccounts = accounts.snapshot(Date.now(), true)
+      if (outcome.refreshed) {
+        await syncPoolCatalog('账号刷新')
+        poolSync.signature = accounts.signature()
+      }
       return json(res, 200, { ok: true, refreshed: outcome.refreshed, provider, accountId,
         before: before === null ? null : { expiresAt: before.expiresAt, state: before.state, expiresInMs: before.expiresInMs },
         after: after === null ? null : { expiresAt: after.expiresAt, state: after.state, expiresInMs: after.expiresInMs },
         /* Fresh, not the 30s cache: the panel replaces its whole account list with this answer,
            so a cached snapshot would show the just-refreshed account as expired again. */
-        upstream: answer, note: outcome.note, accounts: accounts.snapshot(Date.now(), true) })
+        upstream: answer, note: outcome.note, accounts: freshAccounts })
     } finally { refreshJobs.delete(jobKey) }
   }})
 
@@ -1932,11 +1954,13 @@ async function boot() {
       try {
         /* 目录里的模型不会因为登出而被删（测量数据仍然有用），但列表要标出「这个渠道已经没有
            账号」，面板默认不把它们当可用模型列出来。 */
-        let live = new Set()
-        try { live = accounts?.liveProviders() ?? new Set() } catch { /* 读不到账号就当不知道 */ }
+        let live = null
+        try { live = accounts?.liveProviders() ?? null } catch { /* 读不到账号就当不知道 */ }
         const models = withChannelState(catalog.list(), { live, roster: poolChannels })
         const orphanChannels = [...new Set(models.filter((row) => row.loggedOut === true).map((row) => row.channel))]
-        return json(res, 200, { ok: true, file: catalog.file, summary: catalog.summary(), models, orphanChannels })
+        let taskCards = []
+        try { taskCards = await gateway.taskCardSummary() } catch { /* the catalogue stays usable while upstream discovery is unavailable */ }
+        return json(res, 200, { ok: true, file: catalog.file, summary: catalog.summary(), models, orphanChannels, taskCards })
       }
       catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
     }
@@ -1954,9 +1978,10 @@ async function boot() {
       return json(res, 404, { error: '目录里没有这个模型：' + id, hint: '先发一次请求或跑一次体检，目录记住它之后再改别名/收藏/隐藏' })
     }
     try {
-      const entry = catalog.patch(id, { alias: patch.alias, favorite: patch.favorite, hidden: patch.hidden })
+      catalog.patch(id, { alias: patch.alias, favorite: patch.favorite, hidden: patch.hidden })
+      if (typeof patch.canonicalId === 'string' || patch.canonicalId === null) catalog.setIdentity(id, patch.canonicalId)
       catalog.flush()
-      json(res, 200, { ok: true, model: entry, summary: catalog.summary() })
+      json(res, 200, { ok: true, model: catalog.get(id), summary: catalog.summary() })
     } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
   }})
 

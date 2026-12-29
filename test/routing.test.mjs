@@ -11,21 +11,34 @@ import { join } from 'node:path'
 import {
   createRoutingConfig, defaultRoutingConfig, effectiveGuardrails, normalizeRoutingConfig,
 } from '../routing-config.mjs'
-import { createCandidateCache, filterCandidates, isIntentAlias, resolveIntentAlias, validateUpstreamAlias } from '../routing.mjs'
+import { createCandidateCache, filterCandidates, isIntentAlias, resolveIntentAlias, requestProfileOf, validateUpstreamAlias } from '../routing.mjs'
 import { createSnapshots, defaultFiles } from '../snapshot.mjs'
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'xiom-routing-'))
 
-test('routing.json：默认值六别名齐全，subscription/free 付费 fallback 硬关', () => {
+test('routing.json：默认值七别名齐全，subscription/free 付费 fallback 硬关', () => {
   const cfg = defaultRoutingConfig()
   assert.deepEqual(Object.keys(cfg.aliases).sort(),
-    ['xiom/auto', 'xiom/cheap', 'xiom/coding', 'xiom/fast', 'xiom/free', 'xiom/subscription'])
+    ['xiom/auto', 'xiom/cheap', 'xiom/coding', 'xiom/fast', 'xiom/free', 'xiom/subscription', 'xiom/vision'])
   assert.equal(cfg.guardrails.global.allowPaidFallback, false)
   assert.equal(cfg.guardrails.global.unknownPricePolicy, 'fail_closed')
   const forced = normalizeRoutingConfig({ aliases: { 'xiom/free': { allowPaidFallback: true }, 'xiom/subscription': { allowPaidFallback: true } } })
   assert.equal(forced.aliases['xiom/free'].allowPaidFallback, false)
   assert.equal(forced.aliases['xiom/subscription'].allowPaidFallback, false)
   assert.ok(forced.aliases['xiom/coding'].downgradeMinTier > forced.aliases['xiom/auto'].downgradeMinTier)
+})
+
+test('RequestProfile 只从明确结构识别图片、工具与 JSON Schema，不看模型名猜能力', () => {
+  const image = requestProfileOf({ messages: [{ role: 'user', content: [
+    { type: 'text', text: '看这个' }, { type: 'image_url', image_url: { url: 'data:image/png;base64,abc' } },
+  ] }] }, { alias: 'auto' })
+  assert.equal(image.hasImageInput, true)
+  assert.equal(image.needsVision, true)
+  assert.equal(requestProfileOf({ model: 'some-vision-model', messages: [{ role: 'user', content: 'text only' }] }).needsVision, false)
+  assert.equal(requestProfileOf({ tools: [{ type: 'function' }] }).needsTools, true)
+  assert.equal(requestProfileOf({ response_format: { type: 'json_schema', json_schema: { name: 'shape' } } }).needsJsonSchema, true)
+  assert.equal(requestProfileOf({ response_format: { type: 'json_object' } }).needsJsonSchema, false)
+  assert.equal(requestProfileOf({ messages: [], stream: true }).streaming, true)
 })
 
 test('routing.json：原子写、未知字段保留、损坏文件留 .broken 并回默认', () => {
@@ -160,6 +173,23 @@ test('硬过滤：冷却/hidden/上下文不足/工具未验证', () => {
   })
   assert.deepEqual(kept.map((c) => c.id), ['a:good'])
   assert.deepEqual(skipped.map((s) => s.reason), ['cooling', 'hidden', 'context_too_small', 'tools_unverified'])
+})
+
+test('硬过滤：图片与 JSON Schema 只进入有正向 route evidence 的候选', () => {
+  const pool = [
+    { id: 'text:only', channel: 'text', riskTag: 'subscription_login' },
+    { id: 'vision:ready', channel: 'vision', riskTag: 'subscription_login', supportsVision: true },
+    { id: 'schema:ready', channel: 'schema', riskTag: 'subscription_login', supportsJsonSchema: true },
+    { id: 'both:ready', channel: 'both', riskTag: 'subscription_login', supportsVision: true, supportsJsonSchema: true },
+  ]
+  const image = filterCandidates(pool, { alias: 'auto', guardrails: {}, requestProfile: { needsVision: true } })
+  assert.deepEqual(image.kept.map((c) => c.id), ['vision:ready', 'both:ready'])
+  assert.deepEqual(image.skipped.map((s) => s.reason), ['vision_unverified', 'vision_unverified'])
+  const schema = filterCandidates(pool, { alias: 'auto', guardrails: {}, requestProfile: { needsJsonSchema: true } })
+  assert.deepEqual(schema.kept.map((c) => c.id), ['schema:ready', 'both:ready'])
+  assert.deepEqual(schema.skipped.map((s) => s.reason), ['json_schema_unverified', 'json_schema_unverified'])
+  assert.deepEqual(filterCandidates(pool, { alias: 'vision', guardrails: {} }).kept.map((c) => c.id),
+    ['vision:ready', 'both:ready'], 'vision alias 本身也要求视觉 evidence')
 })
 
 test('护栏：只设日上限时不会把每个有价候选都判成 over_budget', () => {

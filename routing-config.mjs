@@ -11,7 +11,7 @@ import { dirname, join } from 'node:path'
  * fails closed, subscription/free aliases never fall back to paid channels.
  */
 
-export const INTENT_ALIASES = ['auto', 'coding', 'fast', 'cheap', 'subscription', 'free']
+export const INTENT_ALIASES = ['auto', 'coding', 'fast', 'cheap', 'subscription', 'free', 'vision']
 export const RISK_TAGS = ['official_api', 'subscription_login', 'free_tier', 'terms_unverified', 'avoid_auto', 'manual_only']
 /* Tags that may enter automatic routing without a manual override (spec §9). */
 export const AUTO_SAFE_TAGS = ['official_api', 'subscription_login', 'free_tier']

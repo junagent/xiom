@@ -70,6 +70,9 @@ export function shapeRouteTrace(rt) {
     model: text(a?.model, 120), channel: text(a?.channel, 40),
     status: int(a?.status), ok: a?.ok === true, ms: int(a?.ms),
     errorClass: text(a?.errorClass ?? (a?.ok === true ? '' : (int(a?.status) > 0 ? 'http_' + int(a?.status) : 'network')), 40),
+    retryable: a?.retryable === true,
+    outcomeUnknown: a?.outcomeUnknown === true,
+    retryAfterMs: intOrNull(a?.retryAfterMs),
   }))
   const g = rt.guardrail && typeof rt.guardrail === 'object' ? rt.guardrail : {}
   const bd = rt.scoreBreakdown && typeof rt.scoreBreakdown === 'object' ? rt.scoreBreakdown : null
@@ -87,6 +90,8 @@ export function shapeRouteTrace(rt) {
     attempts,
     fallbackReason: rt.fallbackReason ? text(rt.fallbackReason, 60) : null,
     errorCode: rt.errorCode ? text(rt.errorCode, 60) : null,
+    errorClass: rt.errorClass ? text(rt.errorClass, 40) : null,
+    outcomeUnknown: rt.outcomeUnknown === true,
     estimatedCost: numOrNull(rt.estimatedCost),
     actualCost: numOrNull(rt.actualCost),
     currency: text(rt.currency, 8),

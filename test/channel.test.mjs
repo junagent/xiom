@@ -155,12 +155,12 @@ test('非流式请求不再等到 300s：一个字节都不回就 504', async ()
   assert.ok(xiom.failures >= 1)
 })
 
-test('流式失败也会把模型记成 failing（此前只有一次性调用才记账）', async () => {
+test('流式双次失败进入模型冷却（此前只有一次性调用才记账）', async () => {
   const r = await send('/v1/messages', { method: 'POST', body: { model: 'sdead:one', max_tokens: 16, stream: true, messages: [{ role: 'user', content: 'hi' }] } })
   assert.equal(r.status, 200)
   assert.match(r.text, /event: error/)
   const xiom = await modelState('sdead:one')
-  assert.equal(xiom.state, 'failing')
+  assert.equal(xiom.state, 'cooling')
 })
 
 test('上游端点级拒绝（access_rejected / 4011）当次就停整条渠道，并从 /v1/models 摘掉', async () => {
@@ -203,12 +203,18 @@ test('流式请求遇到瞬时 5xx 也重发一次，首帧照常到达', async 
 })
 
 test('/v1/models 只列渠道真正能服务的模型（?healthy=1）', async () => {
+  catalog.setIdentity('fine:chat', 'vendor/fine-chat')
+  catalog.setIdentity('dead:one', 'vendor/fine-chat')
   /* ?all=1 才是完整名单：默认视图已把过期凭据与端点被拒的渠道摘掉。 */
   const all = await send('/v1/models?all=1')
-  assert.equal(all.json.data.length, MODELS.length + 6) /* +6 意图别名 (014) */
+  assert.equal(all.json.data.length, MODELS.length + 7) /* +7 意图别名 (014 + vision) */
   assert.equal(typeof all.json.xiom.channels.dead.coolingForMs, 'number')
   const healthy = await send('/v1/models?healthy=1')
   const ids = healthy.json.data.map((entry) => entry.id)
   assert.ok(!ids.includes('dead:one'), 'a closed channel must not appear in the healthy list')
   assert.ok(ids.includes('fine:chat'))
+  const fine = healthy.json.data.find((entry) => entry.id === 'fine:chat')
+  assert.equal(fine.canonical_id, 'vendor/fine-chat')
+  assert.deepEqual(fine.legacy_ids.sort(), ['dead:one', 'fine:chat'])
+  assert.equal(fine.route_count, 2)
 })

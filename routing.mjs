@@ -74,7 +74,33 @@ const SKIP = {
   overBudget: 'over_budget',
   context: 'context_too_small',
   tools: 'tools_unverified',
+  vision: 'vision_unverified',
+  jsonSchema: 'json_schema_unverified',
   verifyExpired: 'verification_expired',
+}
+
+const IMAGE_PART_TYPES = new Set(['image', 'image_url', 'input_image'])
+
+function containsImagePart(value) {
+  if (Array.isArray(value)) return value.some(containsImagePart)
+  if (value === null || typeof value !== 'object') return false
+  if (IMAGE_PART_TYPES.has(String(value.type ?? '').toLowerCase())) return true
+  return ['messages', 'input', 'content'].some((key) => containsImagePart(value[key]))
+}
+
+/** Build explicit constraints from request structure, never from model-name guesses. */
+export function requestProfileOf(body, { alias = '' } = {}) {
+  const input = body !== null && typeof body === 'object' ? body : {}
+  const responseFormat = input.response_format ?? input.text?.format ?? null
+  const hasImageInput = containsImagePart(input.messages) || containsImagePart(input.input)
+  return {
+    alias: String(alias ?? ''),
+    hasImageInput,
+    needsVision: alias === 'vision' || hasImageInput,
+    needsTools: Array.isArray(input.tools) && input.tools.length > 0,
+    needsJsonSchema: responseFormat?.type === 'json_schema',
+    streaming: input.stream === true,
+  }
 }
 
 /**
@@ -90,9 +116,16 @@ export function filterCandidates(candidates, opts = {}) {
     alias = 'auto',
     guardrails = {},
     needsTools = false,
+    needsVision = false,
+    needsJsonSchema = false,
+    requestProfile = null,
     estimatedInputTokens = null,
     now = Date.now(),
   } = opts
+  const profile = requestProfile !== null && typeof requestProfile === 'object' ? requestProfile : {}
+  const toolsRequired = profile.needsTools === true || needsTools
+  const visionRequired = profile.needsVision === true || needsVision || alias === 'vision'
+  const jsonSchemaRequired = profile.needsJsonSchema === true || needsJsonSchema
   const kept = []
   const skipped = []
   const skip = (c, reason) => skipped.push({ id: c.id, channel: c.channel ?? '', reason })
@@ -137,7 +170,10 @@ export function filterCandidates(candidates, opts = {}) {
       skip(c, SKIP.context); continue
     }
     /* Unknown tool support is not support: tools requests need verified true. */
-    if (needsTools && c.supportsTools !== true) { skip(c, SKIP.tools); continue }
+    if (toolsRequired && c.supportsTools !== true) { skip(c, SKIP.tools); continue }
+    /* Image requests and the vision alias require a positive route-specific observation. */
+    if (visionRequired && c.supportsVision !== true) { skip(c, SKIP.vision); continue }
+    if (jsonSchemaRequired && c.supportsJsonSchema !== true) { skip(c, SKIP.jsonSchema); continue }
     /* 039: 验证超 30 天不进 coding 工具候选 (仍可显式指定, 不走别名计划).
        只对带 lastVerifiedAt 证据的候选生效; 无日期由 supportsTools 未验证门槛兜底. */
     if (alias === 'coding' && needsTools && Number(c.lastVerifiedAt) > 0
@@ -322,8 +358,9 @@ export function stickyKeyOf({ keyId = '', alias = '', user = '', previousRespons
  * 全低于门槛时保留并标 degraded (不静默假装同档).
  */
 export function planAliasCandidates(candidates, opts = {}) {
-  const { alias = 'auto', guardrails = {}, aliasConfig = {}, needsTools = false, estimatedInputTokens = null, now = Date.now(), stickyCandidateId = '' } = opts
-  const { kept, skipped } = filterCandidates(candidates, { alias, guardrails, needsTools, estimatedInputTokens, now })
+  const { alias = 'auto', guardrails = {}, aliasConfig = {}, needsTools = false, needsVision = false, needsJsonSchema = false, requestProfile = null,
+    estimatedInputTokens = null, now = Date.now(), stickyCandidateId = '' } = opts
+  const { kept, skipped } = filterCandidates(candidates, { alias, guardrails, needsTools, needsVision, needsJsonSchema, requestProfile, estimatedInputTokens, now })
   const tiered = kept.map((c) => ({ ...c, qualityTier: qualityTierOf(c) }))
   let pool = tiered
   const extraSkipped = []

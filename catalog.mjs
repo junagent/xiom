@@ -17,6 +17,28 @@ const text = (value, max = 160) => String(value ?? '')
   .replace(/[\u0000-\u001F\u007F-\u009F\u2028\u2029]+/g, ' ')
   .trim()
   .slice(0, max)
+const CAPABILITY_KEYS = ['tools', 'vision', 'jsonSchema', 'streaming']
+const CAPABILITY_TTL_MS = 30 * 24 * 60 * 60 * 1000
+
+function normalizeCapabilityEvidence(raw) {
+  const source = raw !== null && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
+  const out = {}
+  for (const key of CAPABILITY_KEYS) {
+    const item = source[key]
+    if (item === null || typeof item !== 'object' || Array.isArray(item)) continue
+    const at = Number(item.verifiedAt)
+    if (typeof item.value !== 'boolean' || !Number.isFinite(at) || at <= 0) continue
+    out[key] = {
+      value: item.value,
+      level: ['provider_declared', 'catalog_verified', 'probe_verified', 'live_call', 'user_confirmed'].includes(item.level)
+        ? item.level : 'unknown',
+      verifiedAt: at,
+      protocol: text(item.protocol, 80),
+      endpoint: text(item.endpoint, 120),
+    }
+  }
+  return out
+}
 
 /** Tag every catalogue row with whether its channel can answer today.
  *
@@ -66,7 +88,7 @@ const blank = (id) => ({
 
 export function createCatalog({ file, log = () => {} } = {}) {
   const path = String(file ?? '')
-  let doc = { version: 1, models: {} }
+  let doc = { version: 2, models: {}, identities: {} }
   let timer = null
   let flushing = false
 
@@ -89,7 +111,20 @@ export function createCatalog({ file, log = () => {} } = {}) {
           if (String(id).includes('\uFFFD')) continue
           rows[id] = entry
         }
-        doc = { version: 1, models: rows }
+        const identities = {}
+        const rawIdentities = parsed.identities !== null && typeof parsed.identities === 'object' && !Array.isArray(parsed.identities)
+          ? parsed.identities : {}
+        for (const [id, rawIdentity] of Object.entries(rawIdentities)) {
+          const canonicalId = text(rawIdentity?.canonicalId, 200)
+          if (id.includes('\uFFFD') || canonicalId === '' || !Object.hasOwn(rows, id)) continue
+          identities[id] = {
+            canonicalId,
+            source: rawIdentity?.source === 'user_confirmed' ? 'user_confirmed' : 'unknown',
+            level: rawIdentity?.level === 'manual_confirmation' ? 'manual_confirmation' : 'unknown',
+            verifiedAt: count(rawIdentity?.verifiedAt),
+          }
+        }
+        doc = { version: 2, models: rows, identities }
       }
     } catch {
       /* A truncated file must not take the catalogue down: keep it aside for inspection. */
@@ -101,7 +136,7 @@ export function createCatalog({ file, log = () => {} } = {}) {
   function flush() {
     if (path === '' || flushing) return
     flushing = true
-    const payload = JSON.stringify({ version: 1, updatedAt: Date.now(), models: doc.models })
+    const payload = JSON.stringify({ version: 2, updatedAt: Date.now(), models: doc.models, identities: doc.identities })
     try {
       mkdirSync(dirname(path), { recursive: true })
       const tmp = path + '.tmp'
@@ -160,17 +195,29 @@ export function createCatalog({ file, log = () => {} } = {}) {
       lastProbeMs: optInt(entry.lastProbeMs),
       lastError: text(entry.lastError),
       lastProbeNote: text(entry.lastProbeNote),
+      capabilityEvidence: normalizeCapabilityEvidence(entry.capabilityEvidence),
     }
     doc.models[key] = merged
     return merged
+  }
+
+  function decorate(entry) {
+    if (entry === null || entry === undefined) return null
+    const identity = doc.identities[entry.id] ?? null
+    return {
+      ...entry,
+      canonicalId: identity?.canonicalId ?? null,
+      canonicalEvidence: identity === null ? null : { source: identity.source, level: identity.level, verifiedAt: identity.verifiedAt },
+      routeGroupId: identity === null ? 'route:' + entry.id : 'identity:' + identity.canonicalId,
+    }
   }
 
   load()
 
   return {
     file: path,
-    get(id) { return doc.models[String(id ?? '')] ?? null },
-    list() { return Object.values(doc.models).map((entry) => ({ ...blank(entry.id), ...entry })) },
+    get(id) { return decorate(doc.models[String(id ?? '')] ?? null) },
+    list() { return Object.values(doc.models).map((entry) => decorate({ ...blank(entry.id), ...entry })) },
 
     /** Feed one observed call. Called on every success and every failure the gateway sees. */
     note({ model, ok, ms, error, reasoningOnly, toolCall } = {}) {
@@ -199,13 +246,34 @@ export function createCatalog({ file, log = () => {} } = {}) {
     /** Capability evidence without another traffic sample. Gateway calls markModelOk (which
      *  already feeds note) and then learns the tool/reasoning flags separately; routing those
      *  through note({ok:true,...}) counted one successful call twice. */
-    learn({ model, reasoningOnly, toolCall } = {}) {
+    learn({ model, reasoningOnly, toolCall, capabilities = {}, protocol = '', endpoint = '' } = {}) {
       const entry = entryOf(model)
       if (entry === null) return null
       if (toolCall === true) entry.supportsTools = true
       if (reasoningOnly === true) entry.reasoningOnly = true
+      const source = capabilities !== null && typeof capabilities === 'object' && !Array.isArray(capabilities) ? capabilities : {}
+      const observed = { ...source, ...(toolCall === true ? { tools: true } : {}) }
+      for (const key of CAPABILITY_KEYS) {
+        if (typeof observed[key] !== 'boolean') continue
+        entry.capabilityEvidence[key] = {
+          value: observed[key], level: 'live_call', verifiedAt: Date.now(),
+          protocol: text(protocol, 80), endpoint: text(endpoint, 120),
+        }
+      }
       schedule()
       return entry
+    },
+
+    capability(id, key, { protocol = '', endpoint = '', now = Date.now(), ttlMs = CAPABILITY_TTL_MS } = {}) {
+      if (!CAPABILITY_KEYS.includes(key)) return null
+      const entry = doc.models[String(id ?? '')]
+      const evidence = entry?.capabilityEvidence?.[key]
+      if (evidence === undefined) return null
+      if (protocol !== '' && evidence.protocol !== protocol) return null
+      if (endpoint !== '' && evidence.endpoint !== endpoint) return null
+      const age = Number(now) - Number(evidence.verifiedAt)
+      if (!Number.isFinite(age) || age < 0 || age > Number(ttlMs)) return { ...evidence, value: null, status: 'expired' }
+      return { ...evidence, status: evidence.value === true ? 'verified' : 'failed' }
     },
 
     /** A probe is a deliberate measurement of one model; keep it separate from live traffic. */
@@ -244,7 +312,7 @@ export function createCatalog({ file, log = () => {} } = {}) {
       if (set.size === 0) return removed
       for (const [id, entry] of Object.entries(doc.models)) {
         const channel = typeof entry?.channel === 'string' && entry.channel !== '' ? entry.channel : channelOf(id)
-        if (set.has(channel)) { delete doc.models[id]; removed.push(id) }
+        if (set.has(channel)) { delete doc.models[id]; delete doc.identities[id]; removed.push(id) }
       }
       if (removed.length > 0) { schedule(); flush() }
       return removed
@@ -270,6 +338,21 @@ export function createCatalog({ file, log = () => {} } = {}) {
       return added
     },
 
+    /** A canonical identity is never inferred from a raw ID. Only an explicit local user
+     *  confirmation creates a cross-route group; route keys and legacy IDs remain untouched. */
+    setIdentity(id, canonicalId, { now = Date.now() } = {}) {
+      const key = String(id ?? '')
+      const entry = doc.models[key]
+      if (entry === undefined) return null
+      const canonical = text(canonicalId, 200)
+      if (canonical === '') delete doc.identities[key]
+      else doc.identities[key] = {
+        canonicalId: canonical, source: 'user_confirmed', level: 'manual_confirmation', verifiedAt: count(now),
+      }
+      schedule()
+      return decorate(entry)
+    },
+
     patch(id, patch = {}) {
       const entry = entryOf(id)
       if (entry === null) return null
@@ -278,6 +361,15 @@ export function createCatalog({ file, log = () => {} } = {}) {
       if (typeof patch.hidden === 'boolean') entry.hidden = patch.hidden
       schedule()
       return entry
+    },
+
+    /** Persist a channel/model breaker deadline without exposing mutable rows from get(). */
+    setCooling(id, until) {
+      const entry = entryOf(id)
+      if (entry === null) return null
+      entry.coolingUntil = count(until)
+      schedule()
+      return decorate(entry)
     },
 
     healthOf(id, now = Date.now()) {

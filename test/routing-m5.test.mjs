@@ -64,6 +64,22 @@ async function setup({ script = {}, candidates = [], routingConfig = null, usage
 }
 const settle = () => new Promise((r) => setTimeout(r, 60))
 
+test('任务卡状态复用 alias 硬过滤并回报健康、路由数和最近成功', async () => {
+  const env = await setup({ candidates: [
+    cand('provider-a:vision', { supportsVision: true, supportsTools: false, lastOkAt: 1700000000000 }),
+    cand('provider-b:text', { supportsVision: false, supportsTools: false, lastOkAt: 1700000001000 }),
+  ] })
+  try {
+    const cards = await env.gateway.taskCardSummary()
+    const vision = cards.find((item) => item.alias === 'xiom/vision')
+    const coding = cards.find((item) => item.alias === 'xiom/coding')
+    assert.equal(vision.routeCount, 1, 'vision card only counts a route with positive vision evidence')
+    assert.equal(vision.health, 'healthy')
+    assert.equal(vision.lastSuccessAt, 1700000000000)
+    assert.equal(coding.routeCount, 0, 'coding card requires tool-capable candidates')
+  } finally { await env.close() }
+})
+
 /* ---- 044 stub 自测 ------------------------------------------------------- */
 
 test('044 channel-stub: 状态序列/延迟/usage:null/工具调用/计数负向断言', async () => {
@@ -139,7 +155,7 @@ test('044 场景 429 首块前换号 + attempts 完整落轨迹 (AC-11)', async 
   const usage = createUsage({ dir })
   const env = await setup({
     candidates: [cand('busy:opus-x', { qualityTier: 5 }), cand('good:chat', { qualityTier: 4 })],
-    script: { 'busy:opus-x': { status: 429 }, 'good:chat': { content: '换号成功' } },
+    script: { 'busy:opus-x': { status: 429, headers: { 'retry-after': '3' } }, 'good:chat': { content: '换号成功' } },
     usage,
   })
   try {
@@ -151,23 +167,36 @@ test('044 场景 429 首块前换号 + attempts 完整落轨迹 (AC-11)', async 
     assert.equal(row.routeTrace.attempts.length, 2)
     assert.deepEqual(row.routeTrace.attempts.map((a) => [a.model, a.status, a.ok]),
       [['busy:opus-x', 429, false], ['good:chat', 200, true]])
+    assert.equal(row.routeTrace.attempts[0].errorClass, 'rate_limited')
+    assert.equal(row.routeTrace.attempts[0].retryable, true)
+    assert.equal(row.routeTrace.attempts[0].retryAfterMs, 3000)
     assert.match(row.routeTrace.fallbackReason, /429/)
   } finally { await env.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('044 场景 超时(hang) 首选超时切次选, 不无限等', async () => {
+test('044 场景 上游已接收但超时为 outcome_unknown，不自动重放到次选', async () => {
+  const dir = tmp()
+  const usage = createUsage({ dir })
   const env = await setup({
     candidates: [cand('hang:opus-x', { qualityTier: 5 }), cand('good:chat', { qualityTier: 4 })],
     script: { 'hang:opus-x': { hang: true }, 'good:chat': { content: '超时后答复' } },
+    usage,
   })
   try {
     const started = Date.now()
     const r = await env.send('/v1/chat/completions', chat('xiom/auto'))
-    assert.equal(r.status, 200, r.text)
-    assert.equal(r.json.model, 'good:chat')
+    assert.equal(r.status, 502, r.text)
+    assert.match(r.text, /outcome_unknown/)
+    assert.match(r.text, /不会自动重放/)
     assert.ok(Date.now() - started < 4000)
     assert.equal(callsFor(env.stub.state, 'hang:opus-x'), 1)
-  } finally { await env.close() }
+    assert.deepEqual(noCalls(env.stub.state, ['good:chat']), [])
+    await settle()
+    const [row] = usage.recent(5)
+    assert.equal(row.routeTrace.errorClass, 'outcome_unknown')
+    assert.equal(row.routeTrace.outcomeUnknown, true)
+    assert.equal(row.routeTrace.attempts[0].retryable, false)
+  } finally { await env.close(); rmSync(dir, { recursive: true, force: true }) }
 })
 
 test('044 场景 断流: 首块后断开不切换且轨迹标中断 (AC-10)', async () => {

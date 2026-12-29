@@ -61,18 +61,20 @@ export function createAccounts({ stateFile = '', soonMs = SOON_MS, staleMs = 300
        into a multi-second parse. 5000 accounts is far past any real pool. */
     const list = Array.isArray(doc?.accounts) ? doc.accounts.slice(0, 5000) : []
     const accounts = []
-    /* Ids are the key the state log and accountOf use. A duplicate row would make the two
-       disagree with the counters, so the first row for an id wins. */
+    /* Account ids are only unique inside a provider. Keep the same provider/id pair once while
+       allowing two providers to legitimately reuse the same local id. */
     const seen = new Set()
     for (const entry of list) {
       if (entry === null || typeof entry !== 'object') continue
       const id = text(entry.id ?? entry.accountId, 80)
-      if (id === '' || seen.has(id)) continue
-      seen.add(id)
+      const provider = text(entry.provider, 40)
+      const accountKey = provider + '\u0000' + id
+      if (id === '' || seen.has(accountKey)) continue
+      seen.add(accountKey)
       const mark = classify(entry.expiresAt, now, soonMs)
       accounts.push({
         id,
-        provider: text(entry.provider, 40),
+        provider,
         nickname: text(entry.nickname ?? entry.login ?? '', 80),
         enabled: entry.enabled !== false,
         refreshable: entry.refreshable === true,
@@ -125,7 +127,8 @@ export function createAccounts({ stateFile = '', soonMs = SOON_MS, staleMs = 300
     if (!force && cache !== null && now >= cache.at && now - cache.at < staleMs) return cache
     const fresh = read(now)
     for (const account of fresh.accounts) {
-      const was = lastState.get(account.id)
+      const accountKey = account.provider + '\u0000' + account.id
+      const was = lastState.get(accountKey)
       if (was !== undefined && was !== account.state) {
         log('accounts: ' + (account.provider || '?') + '/' + account.id + ' ' + was + ' -> ' + account.state +
           (account.expiresInMs === null ? '' : ' (' + Math.round(account.expiresInMs / 3600000) + 'h left)'))
@@ -133,7 +136,7 @@ export function createAccounts({ stateFile = '', soonMs = SOON_MS, staleMs = 300
         log('accounts: ' + (account.provider || '?') + '/' + account.id + ' is ' + account.state +
           (account.expiresInMs === null ? '' : ' (' + Math.round(account.expiresInMs / 3600000) + 'h left)'))
       }
-      lastState.set(account.id, account.state)
+      lastState.set(accountKey, account.state)
     }
     cache = fresh
     return fresh
@@ -158,13 +161,28 @@ export function createAccounts({ stateFile = '', soonMs = SOON_MS, staleMs = 300
   }
 
   /** Single-account lookup, used to prove whether a refresh actually moved the expiry. */
-  const accountOf = (id, now = Date.now()) => read(now).accounts.find((account) => account.id === String(id ?? '')) ?? null
+  const accountOf = (...args) => {
+    const qualified = args.length >= 2 && typeof args[1] === 'string'
+    const provider = qualified ? text(args[0], 40) : null
+    const id = String(qualified ? args[1] : args[0] ?? '')
+    const now = Number(qualified ? (args[2] ?? Date.now()) : (args[1] ?? Date.now()))
+    const matches = read(Number.isFinite(now) ? now : Date.now()).accounts.filter((account) => account.id === id
+      && (provider === null || account.provider === provider))
+    /* Legacy one-argument lookup remains safe only when the id is unambiguous. */
+    return provider === null ? (matches.length === 1 ? matches[0] : null) : (matches[0] ?? null)
+  }
 
   /** Providers that still have an account row: the pool can serve these channels today.
    *  A channel that was never logged in — or was logged out — is absent, which is what the
    *  gateway needs to stop advertising its models. */
   const liveProviders = () => {
-    try { return new Set(snapshot().providers.map((row) => row.provider).filter((provider) => provider !== '')) } catch { return new Set() }
+    try {
+      const snap = snapshot()
+      if (snap.error !== '') return null
+      return new Set(snap.accounts.filter((account) => account.enabled === true
+        && (account.state === 'ok' || account.state === 'expiring'))
+        .map((account) => account.provider).filter((provider) => provider !== ''))
+    } catch { return null }
   }
 
   /** Stable fingerprint of the account set (who, and whether the credential still works).

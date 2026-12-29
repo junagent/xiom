@@ -105,17 +105,17 @@ test('013 Anthropic 别名: 实际模型回填, 成功/失败均 Anthropic 形�
   } finally { await env.close() }
 })
 
-test('014 /v1/models 六别名置顶 owned_by=xiom, 开关关则不列', async () => {
+test('014 /v1/models 七别名置顶 owned_by=xiom, 开关关则不列', async () => {
   const env = await setup({ candidates: [cand('sub:chat')], script: { 'sub:chat': { content: 'x' } } })
   try {
     const r = await env.send('/v1/models', undefined, 'GET')
     assert.equal(r.status, 200)
-    assert.deepEqual(r.json.data.slice(0, 6).map((e) => e.id),
-      ['xiom/auto', 'xiom/coding', 'xiom/fast', 'xiom/cheap', 'xiom/subscription', 'xiom/free'])
+    assert.deepEqual(r.json.data.slice(0, 7).map((e) => e.id),
+      ['xiom/auto', 'xiom/coding', 'xiom/fast', 'xiom/cheap', 'xiom/subscription', 'xiom/free', 'xiom/vision'])
     assert.equal(r.json.data[0].owned_by, 'xiom')
     assert.equal(r.json.data[0].xiom.virtual, true)
     assert.match(r.json.data[0].description, /虚拟模型/)
-    assert.equal(r.json.xiom.aliases, 6)
+    assert.equal(r.json.xiom.aliases, 7)
   } finally { await env.close() }
   const off = await setup({
     candidates: [cand('sub:chat')], script: { 'sub:chat': { content: 'x' } },

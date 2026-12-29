@@ -216,20 +216,67 @@ export function createUpstreams(options = {}) {
     const entry = find(id)
     if (entry === null) throw new Error('没有这个上游')
     const key = keyOf(entry)
-    const answer = await call('GET', entry.baseUrl + '/v1/models', headersFor(key))
-    if (answer.code === 0) throw new Error(answer.error || '连不上')
-    if (answer.code >= 400) {
-      let detail = ''
-      try { detail = String(JSON.parse(answer.text)?.error?.message ?? '').slice(0, 160) } catch {}
-      throw new Error('HTTP ' + answer.code + (detail === '' ? '' : '：' + detail))
+    const endpoint = new URL(entry.baseUrl + '/v1/models')
+    let next = new URL(endpoint)
+    let totalMs = 0
+    let pages = 0
+    const ids = new Set()
+    const seen = new Set()
+    while (true) {
+      if (seen.has(next.href)) throw new Error('模型列表分页游标重复，停止读取以避免死循环')
+      seen.add(next.href)
+      const answer = await call('GET', next.href, headersFor(key))
+      totalMs += answer.ms
+      if (answer.code === 0) throw new Error(answer.error || '连不上')
+      if (answer.code >= 400) {
+        let detail = ''
+        try { detail = String(JSON.parse(answer.text)?.error?.message ?? '').slice(0, 160) } catch {}
+        throw new Error('HTTP ' + answer.code + (detail === '' ? '' : '：' + detail))
+      }
+      let parsed = null
+      try { parsed = JSON.parse(answer.text) } catch { throw new Error('返回的不是 JSON') }
+      const remoteError = typeof parsed?.error === 'string' ? parsed.error : parsed?.error?.message
+      if (typeof remoteError === 'string' && remoteError !== '') throw new Error(text(remoteError, 160))
+      const rows = Array.isArray(parsed?.data) ? parsed.data : (Array.isArray(parsed) ? parsed : [])
+      for (const row of rows) {
+        const model = text(typeof row === 'string' ? row : row?.id, 200)
+        if (model !== '') ids.add(model)
+      }
+
+      const pageMeta = parsed?.pagination ?? parsed?.meta?.pagination ?? parsed?.meta ?? {}
+      const nextUrl = [parsed?.next_url, parsed?.next_page_url, pageMeta?.next_url, pageMeta?.next_page_url]
+        .find((value) => typeof value === 'string' && value !== '')
+      const nextPageToken = parsed?.next_page_token ?? pageMeta?.next_page_token
+      const nextCursor = parsed?.next_cursor ?? parsed?.nextCursor ?? pageMeta?.next_cursor ?? pageMeta?.nextCursor
+      const nextValue = parsed?.next ?? pageMeta?.next
+      const currentPage = Number(parsed?.current_page ?? parsed?.page ?? pageMeta?.current_page ?? pageMeta?.page)
+      const totalPages = Number(parsed?.total_pages ?? pageMeta?.total_pages)
+      const hasMore = parsed?.has_more === true || parsed?.hasMore === true || pageMeta?.has_more === true
+        || pageMeta?.hasMore === true || (Number.isFinite(currentPage) && Number.isFinite(totalPages) && currentPage < totalPages)
+        || typeof nextUrl === 'string' || typeof nextPageToken === 'string' || typeof nextCursor === 'string'
+        || typeof nextValue === 'string'
+      if (!hasMore) break
+      pages += 1
+      if (pages >= 100) throw new Error('模型列表超过 100 页，停止读取并保留现有目录')
+      if (typeof nextUrl === 'string') {
+        const proposed = new URL(nextUrl, endpoint)
+        if (proposed.origin !== endpoint.origin || proposed.pathname !== endpoint.pathname) {
+          throw new Error('模型列表分页地址必须与当前端点同源且路径一致')
+        }
+        next = proposed
+      } else {
+        next = new URL(endpoint)
+        if (typeof nextPageToken === 'string' && nextPageToken !== '') next.searchParams.set('page_token', nextPageToken)
+        else if (typeof nextCursor === 'string' && nextCursor !== '') next.searchParams.set('cursor', nextCursor)
+        else if (typeof nextValue === 'string' && nextValue !== '') next.searchParams.set('after', nextValue)
+        else if (parsed?.last_id || pageMeta?.last_id || rows.length > 0) {
+          next.searchParams.set('after', text(parsed?.last_id ?? pageMeta?.last_id ?? rows.at(-1)?.id, 200))
+        } else if (Number.isFinite(currentPage) && Number.isFinite(totalPages) && currentPage < totalPages) {
+          next.searchParams.set('page', String(currentPage + 1))
+        } else throw new Error('模型列表声明还有下一页，但没有可用分页游标')
+      }
     }
-    let parsed = null
-    try { parsed = JSON.parse(answer.text) } catch { throw new Error('返回的不是 JSON') }
-    const remoteError = typeof parsed?.error === 'string' ? parsed.error : parsed?.error?.message
-    if (typeof remoteError === 'string' && remoteError !== '') throw new Error(text(remoteError, 160))
-    const rows = Array.isArray(parsed?.data) ? parsed.data : (Array.isArray(parsed) ? parsed : [])
-    const ids = rows.map((row) => text(typeof row === 'string' ? row : row?.id, 200)).filter((m) => m !== '')
-    return { models: [...new Set(ids)], ms: answer.ms }
+    return { models: [...ids], ms: totalMs }
   }
 
   const test = async (id) => {
@@ -402,26 +449,37 @@ export function createUpstreams(options = {}) {
 
   const setEnabled = (id, on) => update(id, { enabled: on !== false })
 
-  /** Refresh the model list from the endpoint and remember the result. */
-  const refresh = async (id) => {
-    const entry = find(id)
-    if (entry === null) throw new Error('没有这个上游')
-    try {
-      const found = await discover(id)
-      entry.models = found.models
-      /* A manual refresh is the user asking for the endpoint's list, so from now on this row
-         follows the endpoint on the timer too. */
-      entry.modelsSource = 'discovered'
-      const checked = entry.models.length === 0 ? { ok: false, error: '端点没有列出任何模型' } : { ok: true, ms: found.ms, note: '读取到 ' + found.models.length + ' 个模型' }
-      stamp(entry, checked)
-      save()
-      return { upstream: view(entry), check: entry.lastCheck }
-    } catch (e) {
-      /* Same rule as test(): record the failure, keep the row, never blow up the whole request. */
-      stamp(entry, { ok: false, error: String(e?.message ?? e) })
-      save()
-      return { upstream: view(entry), check: entry.lastCheck }
-    }
+  /** Refresh the model list from the endpoint and merge concurrent requests for this upstream. */
+  const refreshJobs = new Map()
+  const refresh = (id) => {
+    if (refreshJobs.has(id)) return refreshJobs.get(id)
+    const job = (async () => {
+      const entry = find(id)
+      if (entry === null) throw new Error('没有这个上游')
+      try {
+        const found = await discover(id)
+        if (found.models.length === 0) {
+          /* An empty or transiently incomplete discovery is not evidence that every known model
+             disappeared. Keep last-known-good IDs; only an explicit successful list replaces them. */
+          stamp(entry, { ok: false, ms: found.ms, error: '端点没有列出任何模型；已保留上次模型列表' })
+        } else {
+          entry.models = found.models
+          /* A manual refresh is the user asking for the endpoint's list, so from now on this row
+             follows the endpoint on the timer too. */
+          entry.modelsSource = 'discovered'
+          stamp(entry, { ok: true, ms: found.ms, note: '读取到 ' + found.models.length + ' 个模型' })
+        }
+        save()
+        return { upstream: view(entry), check: entry.lastCheck }
+      } catch (e) {
+        /* Same rule as test(): record the failure, keep the row, never blow up the whole request. */
+        stamp(entry, { ok: false, error: String(e?.message ?? e) })
+        save()
+        return { upstream: view(entry), check: entry.lastCheck }
+      }
+    })().finally(() => { refreshJobs.delete(id) })
+    refreshJobs.set(id, job)
+    return job
   }
 
   const check = async (id) => {

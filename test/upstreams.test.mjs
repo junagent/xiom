@@ -8,10 +8,11 @@ import { createUpstreams, normaliseBase } from '../upstreams.mjs'
 
 /* A stand-in for any OpenAI-compatible endpoint: /v1/models lists two models, /v1/chat/completions
    echoes the model it was asked for, so we can prove the alias was stripped before forwarding. */
-const startMock = async () => {
+const startMock = async ({ onModels = null } = {}) => {
   const seen = []
   const server = createServer((req, res) => {
     if (req.url.startsWith('/v1/models')) {
+      if (typeof onModels === 'function') return onModels(req, res)
       res.writeHead(200, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ object: 'list', data: [{ id: 'mock-small' }, { id: 'mock-large' }] }))
       return
@@ -168,4 +169,69 @@ test('定时刷新只动「从端点读回来的」清单，手填的模型名�
     await mock.close()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('模型发现跟随同源游标分页，合并所有页并保留鉴权头', async () => {
+  const requests = []
+  const mock = await startMock({ onModels: (req, res) => {
+    requests.push({ url: req.url, auth: req.headers.authorization ?? '' })
+    const after = new URL(req.url, 'http://mock').searchParams.get('after')
+    const payload = after === null
+      ? { data: [{ id: 'page-one' }], has_more: true, last_id: 'page-one' }
+      : { data: [{ id: 'page-two' }], has_more: false, last_id: 'page-two' }
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify(payload))
+  } })
+  const dir = mkdtempSync(join(tmpdir(), 'xiom-up-'))
+  try {
+    const store = makeStore(join(dir, 'upstreams.json'))
+    const entry = await store.add({ alias: 'pages', baseUrl: 'http://127.0.0.1:' + mock.port, key: 'page-key' })
+    assert.deepEqual(entry.models, ['page-one', 'page-two'])
+    assert.equal(requests.length, 2)
+    assert.equal(requests[1].url, '/v1/models?after=page-one')
+    assert.deepEqual(requests.map((row) => row.auth), ['Bearer page-key', 'Bearer page-key'])
+  } finally { await mock.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('空模型响应标为发现失败但保留 last-known-good 清单', async () => {
+  let empty = false
+  const mock = await startMock({ onModels: (_req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({ data: empty ? [] : [{ id: 'known-model' }] }))
+  } })
+  const dir = mkdtempSync(join(tmpdir(), 'xiom-up-'))
+  try {
+    const store = makeStore(join(dir, 'upstreams.json'))
+    const entry = await store.add({ alias: 'stable', baseUrl: 'http://127.0.0.1:' + mock.port })
+    assert.deepEqual(entry.models, ['known-model'])
+    empty = true
+    const refreshed = await store.refresh(entry.id)
+    assert.equal(refreshed.check.ok, false)
+    assert.match(refreshed.check.error, /保留上次模型列表/)
+    assert.deepEqual(refreshed.upstream.models, ['known-model'])
+    assert.equal(refreshed.upstream.modelsSource, 'discovered')
+  } finally { await mock.close(); rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('手动刷新与 stale sweep 同上游并发时共用一次请求', async () => {
+  let calls = 0
+  const mock = await startMock({ onModels: (_req, res) => {
+    calls += 1
+    setTimeout(() => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ data: [{ id: 'single-flight' }] }))
+    }, 30)
+  } })
+  const dir = mkdtempSync(join(tmpdir(), 'xiom-up-'))
+  try {
+    const store = makeStore(join(dir, 'upstreams.json'))
+    const entry = await store.add({ alias: 'flight', baseUrl: 'http://127.0.0.1:' + mock.port })
+    calls = 0
+    const manual = store.refresh(entry.id)
+    const stale = store.refreshStale({ maxAgeMs: 0 })
+    const [refreshed, summary] = await Promise.all([manual, stale])
+    assert.equal(refreshed.check.ok, true)
+    assert.equal(summary.checked, 1)
+    assert.equal(calls, 1)
+  } finally { await mock.close(); rmSync(dir, { recursive: true, force: true }) }
 })

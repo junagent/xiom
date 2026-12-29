@@ -151,3 +151,94 @@ test('目录：池子里有、目录里没有的模型能补回空白行，已�
   catalog.close()
   rmSync(dir, { recursive: true, force: true })
 })
+
+test('identity sidecar：raw ID 不变；未知路由独立，只有人工确认才共享 canonical group', () => {
+  const dir = temp()
+  const file = join(dir, 'catalog.json')
+  const catalog = createCatalog({ file, log: () => {} })
+  const ids = ['provider-a:same-model', 'provider-b:same-model']
+  catalog.adopt(ids)
+  const before = catalog.list()
+  assert.deepEqual(before.map((row) => row.id).sort(), ids)
+  assert.equal(before[0].canonicalId, null)
+  assert.notEqual(before[0].routeGroupId, before[1].routeGroupId, '同名 raw ID 跨 provider 不自动合并')
+  catalog.setIdentity(ids[0], 'vendor/model-v1')
+  catalog.setIdentity(ids[1], 'vendor/model-v1')
+  const linked = catalog.list()
+  assert.equal(linked[0].routeGroupId, linked[1].routeGroupId)
+  assert.equal(linked[0].canonicalEvidence.level, 'manual_confirmation')
+  assert.deepEqual(linked.map((row) => row.id).sort(), ids, '公开旧模型 ID 仍保持原样')
+  catalog.close()
+  const reloaded = createCatalog({ file, log: () => {} })
+  assert.deepEqual(reloaded.list().map((row) => row.id).sort(), ids)
+  assert.equal(reloaded.get(ids[0]).canonicalId, 'vendor/model-v1')
+  const stored = JSON.parse(readFileSync(file, 'utf8'))
+  assert.equal(stored.version, 2)
+  assert.deepEqual(Object.keys(stored.models).sort(), ids, 'identity metadata 只放在旁路，不改 model keys')
+  assert.deepEqual(Object.keys(stored.identities).sort(), ids)
+  reloaded.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('identity sidecar：无对应 raw model 行的孤立身份加载时丢弃', () => {
+  const dir = temp()
+  const file = join(dir, 'catalog.json')
+  writeFileSync(file, JSON.stringify({ version: 2,
+    models: { 'provider-a:known': { id: 'provider-a:known' } },
+    identities: {
+      'provider-a:known': { canonicalId: 'vendor/known', source: 'user_confirmed', level: 'manual_confirmation', verifiedAt: Date.now() },
+      'provider-a:orphan': { canonicalId: 'vendor/possibly-stale', source: 'user_confirmed', level: 'manual_confirmation', verifiedAt: Date.now() },
+    },
+  }))
+  const catalog = createCatalog({ file, log: () => {} })
+  assert.equal(catalog.get('provider-a:known').canonicalId, 'vendor/known')
+  catalog.close()
+  const stored = JSON.parse(readFileSync(file, 'utf8'))
+  assert.deepEqual(Object.keys(stored.identities), ['provider-a:known'])
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('渠道熔断：setCooling 更新展示副本之外的目录状态并持久化', () => {
+  const dir = temp()
+  const file = join(dir, 'catalog.json')
+  const catalog = createCatalog({ file, log: () => {} })
+  catalog.adopt(['dead:one', 'dead:two'])
+  const until = Date.now() + 60000
+  catalog.setCooling('dead:one', until)
+  catalog.setCooling('dead:two', until)
+  assert.equal(catalog.get('dead:one').coolingUntil, until)
+  catalog.close()
+  const reloaded = createCatalog({ file, log: () => {} })
+  assert.equal(reloaded.get('dead:two').coolingUntil, until)
+  reloaded.close()
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('能力证据：保存 value/level/time/protocol/endpoint，跨端点不串用，过期 fail-closed', () => {
+  const dir = temp()
+  const file = join(dir, 'catalog.json')
+  const catalog = createCatalog({ file, log: () => {} })
+  catalog.adopt(['provider-a:vision-model'])
+  catalog.learn({ model: 'provider-a:vision-model', capabilities: { vision: true, jsonSchema: true },
+    protocol: 'openai.chat.completions', endpoint: 'provider-a' })
+  const now = Date.now()
+  const evidence = catalog.capability('provider-a:vision-model', 'vision', {
+    protocol: 'openai.chat.completions', endpoint: 'provider-a', now,
+  })
+  assert.equal(evidence.value, true)
+  assert.equal(evidence.level, 'live_call')
+  assert.equal(evidence.protocol, 'openai.chat.completions')
+  assert.equal(evidence.endpoint, 'provider-a')
+  assert.equal(catalog.capability('provider-a:vision-model', 'vision', { protocol: 'anthropic.messages', endpoint: 'provider-a' }), null)
+  assert.equal(catalog.capability('provider-a:vision-model', 'vision', { protocol: 'openai.chat.completions', endpoint: 'other' }), null)
+  const expired = catalog.capability('provider-a:vision-model', 'vision', {
+    protocol: 'openai.chat.completions', endpoint: 'provider-a', now: now + 31 * 24 * 60 * 60 * 1000,
+  })
+  assert.equal(expired.status, 'expired')
+  assert.equal(expired.value, null)
+  catalog.close()
+  const reloaded = createCatalog({ file, log: () => {} })
+  assert.equal(reloaded.get('provider-a:vision-model').capabilityEvidence.jsonSchema.value, true)
+  reloaded.close()
+  rmSync(dir, { recursive: true, force: true })
+})

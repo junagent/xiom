@@ -130,9 +130,9 @@ test('040 验证成本控制: 手动随时、自动默认关且每日至多一�
   assert.equal(verifyDecision({ trigger: 'auto', autoDaily: true, lastAutoVerifyAt: null, now: NOW }).allowed, true)
 })
 
-test('041 别名卡片六张 + 三层护栏取最严', () => {
+test('041 别名任务卡七张 + 三层护栏取最严', () => {
   assert.deepEqual(ALIAS_CARDS.map((c) => c.id),
-    ['xiom/auto', 'xiom/coding', 'xiom/fast', 'xiom/cheap', 'xiom/subscription', 'xiom/free'])
+    ['xiom/auto', 'xiom/coding', 'xiom/fast', 'xiom/cheap', 'xiom/subscription', 'xiom/free', 'xiom/vision'])
   const eff = effectiveGuardrails({
     guardrails: {
       global: { allowPaidFallback: true, maxCostPerRequest: 5, maxCostPerDay: 50 },
@@ -295,7 +295,7 @@ test('042 /health 旧字段不变 + routing 聚合增量, 无渠道明细/密钥
     assert.equal(body.ok, true)
     assert.equal(body.models, '/v1/models')
     assert.ok(body.timeouts && body.channels !== undefined && body.listen, '旧字段保留')
-    assert.equal(body.routing.aliasesAvailable, 6)
+    assert.equal(body.routing.aliasesAvailable, 7)
     assert.equal(body.routing.defaultSafeCandidates, 1)
     assert.equal(body.routing.guardrails.unknownPricePolicy, 'fail_closed')
     assert.equal(body.routing.quota, 'unknown')

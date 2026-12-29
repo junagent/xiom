@@ -908,12 +908,28 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   let modelProbe = null
   let modelNote = ''
   let modelQuery = ''
+  let modelView = 'tasks'
   let modelShowHidden = false
   /* 登出渠道的模型：默认不显示（它们已不可用），需要时手动展开。 */
   let modelShowOrphans = false
   let modelFocus = false
   let modelLive = 0
   let modelTimer = null
+  const MODEL_TASK_CARDS = [
+    { alias: 'xiom/auto', label: '通用问答', desc: '质量、健康、延迟与成本综合选择。' },
+    { alias: 'xiom/coding', label: '编程与工具', desc: '工具能力须已验证，过期验证不进工具候选。' },
+    { alias: 'xiom/fast', label: '快速响应', desc: '优先近期首 Token 快且健康的路由。' },
+    { alias: 'xiom/cheap', label: '低成本', desc: '价格未知的付费路由默认拦截。' },
+    { alias: 'xiom/subscription', label: '订阅渠道', desc: '订阅额度不足时不会回退到付费 API。' },
+    { alias: 'xiom/free', label: '免费渠道', desc: '只走免费层，不会回退到付费 API。' },
+    { alias: 'xiom/vision', label: '看图', desc: '只选择已有图片处理成功证据的具体路由。' },
+  ]
+  const modelCopy = (id) => {
+    const value = String(id ?? '')
+    if (value === '') return
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') return modelShow('模型名：' + value)
+    navigator.clipboard.writeText(value).then(() => modelShow('已复制：' + value)).catch(() => modelShow('模型名：' + value))
+  }
   const modelOnKey = (e) => { if (e.key === 'Escape') modelClose() }
   const modelClose = () => {
     if (modelTimer !== null) { clearTimeout(modelTimer); modelTimer = null }
@@ -967,6 +983,46 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       modelBox.appendChild(box)
     }
     if (modelData === null) return
+    const viewTabs = snapEl('div', 'display:flex;gap:6px;margin:7px 0 8px')
+    viewTabs.appendChild(usageSegment('任务选择', modelView === 'tasks', () => { modelView = 'tasks'; modelShow() }))
+    viewTabs.appendChild(usageSegment('高级 raw ID', modelView === 'raw', () => { modelView = 'raw'; modelShow() }))
+    modelBox.appendChild(viewTabs)
+    if (modelView === 'tasks') {
+      modelBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:0 0 8px',
+        '点「复制模型名」后填入客户端的 model 字段。候选可用性仍由当前账号、能力证据与预算护栏决定；不确定的能力不会猜。'))
+      const grid = snapEl('div', 'display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px')
+      for (const task of MODEL_TASK_CARDS) {
+        const routeStatus = (modelData.taskCards || []).find((item) => item.alias === task.alias)
+        const card = snapEl('div', 'border:1px solid ' + c.line + ';border-radius:9px;padding:8px;background:' + c.chip + ';min-width:0')
+        card.appendChild(snapEl('div', 'font:600 12px/1.5 system-ui,sans-serif', task.label))
+        card.appendChild(snapEl('div', 'color:' + c.dim + ';font:10.5px/1.5 system-ui,sans-serif;min-height:32px;margin:2px 0 5px', task.desc))
+        const healthLabel = routeStatus === undefined ? '状态未知'
+          : routeStatus.health === 'healthy' ? '健康' : routeStatus.health === 'degraded' ? '有失败记录'
+            : routeStatus.health === 'disabled' ? '已关闭' : routeStatus.health === 'unknown' ? '可用性待验证' : '暂无可用路由'
+        const successLabel = Number(routeStatus?.lastSuccessAt) > 0 ? snapWhen(routeStatus.lastSuccessAt) : '未知'
+        card.appendChild(snapEl('div', 'color:' + c.dim + ';font:10px/1.5 system-ui,sans-serif;margin:0 0 5px',
+          healthLabel + ' · 可用路由 ' + String(routeStatus?.routeCount ?? '—') + ' · 最近成功 ' + successLabel))
+        const action = snapButton('复制模型名', false, () => modelCopy(task.alias))
+        action.setAttribute('aria-label', '复制 ' + task.alias)
+        card.appendChild(action)
+        card.appendChild(snapEl('div', 'color:' + c.dim + ';font:10px/1.5 ui-monospace,Consolas,monospace;margin-top:3px', task.alias))
+        grid.appendChild(card)
+      }
+      modelBox.appendChild(grid)
+      const quick = (modelData.models || []).filter((entry) => entry.favorite === true || Number(entry.lastOkAt) > 0)
+        .sort((a, b) => (b.favorite === true ? 1 : 0) - (a.favorite === true ? 1 : 0) || Number(b.lastOkAt) - Number(a.lastOkAt)).slice(0, 6)
+      if (quick.length > 0) {
+        const recent = snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:9px;padding-top:7px')
+        recent.appendChild(snapEl('div', 'font:600 11px/1.5 system-ui,sans-serif;margin-bottom:4px', '最近成功 / 收藏'))
+        const recentRow = snapEl('div', 'display:flex;flex-wrap:wrap;gap:5px')
+        for (const entry of quick) recentRow.appendChild(snapButton(String(entry.id), false, () => modelCopy(entry.id)))
+        recent.appendChild(recentRow)
+        modelBox.appendChild(recent)
+      }
+      modelBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:8px;padding-top:6px;color:' + c.dim +
+        ';font:10px/1.5 ui-monospace,Consolas,monospace;word-break:break-all', String(modelData.file || '')))
+      return
+    }
     const summary = modelData.summary || {}
     const chips = snapEl('div', 'display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px')
     chips.appendChild(usageChip('已记录 ' + String(summary.tracked || 0)))
@@ -1012,19 +1068,37 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     const list = snapEl('div', 'border-top:1px solid ' + c.line + ';padding-top:4px')
     if (rows.length === 0) list.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;padding:3px 0',
       '没有匹配的模型。跑一次体检就能把上游的模型都记进来。'))
-    for (const entry of rows.slice(0, 60)) {
+    const visibleRows = rows.slice(0, 60)
+    const groups = new Map()
+    for (const entry of visibleRows) {
+      const rawId = String(entry.id ?? '')
+      const directAlias = rawId.includes('/') && !rawId.includes(':') ? rawId.slice(0, rawId.indexOf('/')) : ''
+      const provider = String(entry.channel || (directAlias === '' ? '直连 / 未分组' : '直连 · ' + directAlias))
+      if (!groups.has(provider)) groups.set(provider, [])
+      groups.get(provider).push(entry)
+    }
+    for (const [provider, providerRows] of groups) {
+      const group = snapEl('details', 'border:1px solid ' + c.line + ';border-radius:8px;margin:4px 0;padding:0 7px')
+      const groupHead = snapEl('summary', 'cursor:pointer;padding:4px 0;color:' + c.fg + ';font:600 11.5px/1.5 system-ui,sans-serif',
+        provider + ' · ' + String(providerRows.length) + ' 个 route')
+      group.appendChild(groupHead)
+      for (const entry of providerRows) {
       const box = snapEl('div', 'border-top:1px solid ' + c.line + ';padding:5px 0 3px')
       const line = snapEl('div', 'display:flex;align-items:center;gap:6px')
       const idNode = snapEl('div', 'font:11.5px/1.6 ui-monospace,Consolas,monospace;max-width:230px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap', String(entry.id))
       idNode.title = String(entry.id)
       line.appendChild(idNode)
+      line.appendChild(snapButton('复制', false, () => modelCopy(entry.id)))
       if (entry.alias) line.appendChild(usageChip(String(entry.alias), c.accent))
       const state = modelState(entry)
       line.appendChild(usageChip(state[0], state[1]))
       if (entry.supportsTools === true) line.appendChild(usageChip('工具', c.accent))
+      if (entry.capabilityEvidence && entry.capabilityEvidence.vision && entry.capabilityEvidence.vision.value === true) line.appendChild(usageChip('看图已验证', c.accent))
+      if (entry.capabilityEvidence && entry.capabilityEvidence.jsonSchema && entry.capabilityEvidence.jsonSchema.value === true) line.appendChild(usageChip('JSON Schema 已验证', c.accent))
       if (entry.reasoningOnly === true) line.appendChild(usageChip('只推理', c.fg))
       if (entry.favorite === true) line.appendChild(usageChip('★'))
       if (entry.loggedOut === true) line.appendChild(usageChip('无账号', c.danger))
+      if (entry.canonicalId) line.appendChild(usageChip('身份 ' + String(entry.canonicalId), c.accent))
       line.appendChild(snapEl('div', 'flex:1'))
       line.appendChild(snapButton(entry.favorite === true ? '取消收藏' : '收藏', false, () => modelPatch(entry.id, { favorite: entry.favorite !== true })))
       line.appendChild(snapButton(entry.hidden === true ? '取消隐藏' : '隐藏', false, () => modelPatch(entry.id, { hidden: entry.hidden !== true })))
@@ -1035,6 +1109,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       facts.push('成功 ' + String(entry.okCount || 0) + ' / 失败 ' + String(entry.failCount || 0))
       if (Number(entry.lastProbeAt) > 0) facts.push('体检于 ' + snapWhen(entry.lastProbeAt) + '（' + String(entry.lastProbeMs === null ? '—' : entry.lastProbeMs + ' ms') + '）')
       if (entry.lastError) facts.push('最后错误 ' + String(entry.lastError))
+      if (entry.canonicalEvidence && entry.canonicalEvidence.level) facts.push('身份依据：' + String(entry.canonicalEvidence.level))
       box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', facts.join('  ·  ')))
       const aliasRow = snapEl('div', 'display:flex;align-items:center;gap:5px;margin-top:3px')
       const aliasInput = snapEl('input', 'width:168px;height:21px;padding:0 6px;border-radius:6px;border:1px solid ' + c.line +
@@ -1045,7 +1120,18 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       aliasRow.appendChild(aliasInput)
       aliasRow.appendChild(snapButton('存别名', false, () => modelPatch(entry.id, { alias: aliasInput.value })))
       box.appendChild(aliasRow)
-      list.appendChild(box)
+      const identityRow = snapEl('div', 'display:flex;align-items:center;gap:5px;margin-top:3px')
+      const identityInput = snapEl('input', 'flex:1;height:21px;padding:0 6px;border-radius:6px;border:1px solid ' + c.line +
+        ';background:' + c.btn + ';color:' + c.fg + ';font:11px/1.5 ui-monospace,Consolas,monospace;box-sizing:border-box')
+      identityInput.type = 'text'
+      identityInput.placeholder = '逻辑身份（同模型才填；留空撤销）'
+      identityInput.value = String(entry.canonicalId || '')
+      identityRow.appendChild(identityInput)
+      identityRow.appendChild(snapButton('存身份', false, () => modelPatch(entry.id, { canonicalId: identityInput.value })))
+      box.appendChild(identityRow)
+      group.appendChild(box)
+      }
+      list.appendChild(group)
     }
     if (rows.length > 60) list.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;padding:3px 0',
       '另有 ' + String(rows.length - 60) + ' 个没显示，用上面的筛选找。'))
@@ -1595,7 +1681,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   /* 顶栏面板互斥：开了这个就把别的关掉。授权面板（license-panel.js）也要参与，
      否则两个浮层会叠在同一角上，谁也点不到。 */
   // ---- M4 意图别名/护栏/渠道风险与健康面板 (034-041) -------------------------
-  // 六别名卡片复制模型名、三层护栏、渠道风险标签(文字不只靠颜色)/健康/额度未知、
+  // 七张任务别名卡片复制模型名、三层护栏、渠道风险标签(文字不只靠颜色)/健康/额度未知、
   // 手动开启确认+审计、验证按钮。额度与重置时间无数据来源, 一律明示未知不估算。
   let aliasBox = null
   let aliasData = null
@@ -1666,8 +1752,8 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     if (aliasData === null) return
     const st = aliasData.settings
     const channels = aliasData.channels || []
-    // 六别名卡片 (041)
-    const cards = aliasSection(c, '六个别名（复制模型名到客户端）')
+    // 七张任务卡 (041 + vision hard filter)
+    const cards = aliasSection(c, '七个任务别名（复制模型名到客户端）')
     for (const card of st.cards || []) {
       const cfg = (st.aliases || {})[card.id] || {}
       const row = snapEl('div', 'display:flex;align-items:center;gap:7px;padding:5px 0;border-top:1px solid ' + c.line)

@@ -114,8 +114,8 @@ test('/health 报出六个协议入口、超时与限额', async () => {
 test('/v1/models 给每个模型打上健康标记', async () => {
   const all = await send('/v1/models')
   assert.equal(all.status, 200)
-  assert.equal(all.json.data.length, 12) /* 6 显式 + 6 意图别名置顶 (014) */
-  assert.equal(all.json.xiom.total, 12)
+  assert.equal(all.json.data.length, 13) /* 6 显式 + 7 意图别名置顶 (014 + vision) */
+  assert.equal(all.json.xiom.total, 13)
   assert.equal(all.json.xiom.explicitTotal, 6)
   for (const entry of all.json.data.slice(6)) assert.ok(['ok', 'unknown', 'failing', 'cooling'].includes(entry.xiom.state))
   const healthy = await send('/v1/models?healthy=1')

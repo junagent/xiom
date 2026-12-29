@@ -104,7 +104,7 @@ test('凭据哨兵：按渠道汇总、全过期才算死、缓存与变更节�
   rmSync(dir, { recursive: true, force: true })
 })
 
-test('凭据哨兵：昵称里的控制字符被摊平，重复 id 只算一次', () => {
+test('凭据哨兵：昵称控制字符被摊平，同 provider 重复 id 去重、跨 provider 同 id 保留', () => {
   const dir = temp()
   const file = join(dir, 'state.json')
   const now = Date.now()
@@ -112,14 +112,40 @@ test('凭据哨兵：昵称里的控制字符被摊平，重复 id 只算一次'
     /* A newline in a nickname used to split one log line into two and hide the next one. */
     { id: 'cred-a', provider: 'buddy', nickname: '主号\n[xiom] 伪装日志', expiresAt: now + 100 * HOUR },
     { id: 'cred-a', provider: 'buddy', nickname: '重复行', expiresAt: now - 100 * HOUR },
+    { id: 'cred-a', provider: 'loomy', nickname: '另一平台账号', expiresAt: now + 100 * HOUR },
     { id: 'cred-b', provider: 'trae\t', expiresAt: now + 100 * HOUR },
   ])
   const snap = createAccounts({ stateFile: file }).read(now)
-  assert.equal(snap.counts.total, 2, 'same id twice is one account, not two')
-  const a = snap.accounts.find((row) => row.id === 'cred-a')
+  assert.equal(snap.counts.total, 3, 'same provider/id is one account; the same id under another provider is distinct')
+  const accounts = createAccounts({ stateFile: file })
+  const a = accounts.accountOf('buddy', 'cred-a')
   assert.equal(a.nickname, '主号 [xiom] 伪装日志')
   assert.ok(!/[\u0000-\u001F]/.test(a.nickname))
+  assert.equal(accounts.accountOf('loomy', 'cred-a').nickname, '另一平台账号')
+  assert.equal(accounts.accountOf('cred-a'), null, 'legacy unqualified lookup fails closed when provider is ambiguous')
   assert.equal(snap.accounts.find((row) => row.id === 'cred-b').provider, 'trae')
+  rmSync(dir, { recursive: true, force: true })
+})
+
+test('live provider 只包含 enabled 且 ok/expiring 账号；可信空集合与读取失败有区别', () => {
+  const dir = temp()
+  const file = join(dir, 'state.json')
+  const now = Date.now()
+  writeState(file, [
+    { id: 'ok', provider: 'ok-provider', expiresAt: now + 100 * HOUR },
+    { id: 'soon', provider: 'soon-provider', expiresAt: now + HOUR },
+    { id: 'disabled', provider: 'disabled-provider', enabled: false, expiresAt: now + 100 * HOUR },
+    { id: 'unknown', provider: 'unknown-provider', expiresAt: 0 },
+    { id: 'expired', provider: 'expired-provider', expiresAt: now - HOUR },
+  ])
+  const accounts = createAccounts({ stateFile: file, staleMs: 0 })
+  assert.deepEqual([...accounts.liveProviders()].sort(), ['ok-provider', 'soon-provider'])
+  writeState(file, [])
+  assert.deepEqual([...accounts.liveProviders()], [], 'valid empty account file is a trusted empty set')
+  const missing = createAccounts({ stateFile: join(dir, 'missing.json') })
+  assert.equal(missing.liveProviders(), null, 'missing file means unknown, not an empty live set')
+  writeFileSync(file, '{ not json')
+  assert.equal(accounts.liveProviders(), null, 'invalid JSON means unknown, not an empty live set')
   rmSync(dir, { recursive: true, force: true })
 })
 

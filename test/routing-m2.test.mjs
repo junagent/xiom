@@ -212,17 +212,19 @@ test('011 禁止注册 xiom 直连别名', async () => {
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
-test('011 六别名各一请求均可解析', async () => {
+test('011 七别名各一请求均可解析，vision 只命中已验证 route', async () => {
   const env = await setup({
     candidates: [
       cand('sub:chat', { qualityTier: 4 }),
       cand('free:chat', { riskTag: 'free_tier', qualityTier: 3 }),
       cand('openai:gpt-5.5', { channel: 'openai', riskTag: 'official_api', qualityTier: 5 }),
+      cand('vision:chat', { supportsVision: true, qualityTier: 3 }),
     ],
     script: {
       'sub:chat': { content: '订阅答复' },
       'free:chat': { content: '免费答复' },
       'openai:gpt-5.5': { content: '付费答复' },
+      'vision:chat': { content: '看图答复' },
     },
     routingConfig: {
       guardrails: { global: { allowPaidFallback: true, currency: 'USD' } },
@@ -231,7 +233,7 @@ test('011 六别名各一请求均可解析', async () => {
     },
   })
   try {
-    for (const alias of ['auto', 'coding', 'fast', 'cheap', 'subscription', 'free']) {
+    for (const alias of ['auto', 'coding', 'fast', 'cheap', 'subscription', 'free', 'vision']) {
       const r = await env.send(chat('xiom/' + alias))
       assert.equal(r.status, 200, alias + ': ' + r.text)
       assert.ok(r.json.choices[0].message.content.endsWith('答复'), alias)

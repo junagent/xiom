@@ -17,10 +17,11 @@ import { StringDecoder } from 'node:string_decoder'
 import { randomUUID, createHash, timingSafeEqual } from 'node:crypto'
 import { createAnthropicTranslator } from './gateway-anthropic.mjs'
 import { createToolCallTracker, mergeFragment } from './tool-calls.mjs'
-import { createCandidateCache, isIntentAlias, planAliasCandidates, resolveIntentAlias, stickyKeyOf, coolingSummary } from './routing.mjs'
+import { createCandidateCache, isIntentAlias, planAliasCandidates, resolveIntentAlias, stickyKeyOf, coolingSummary, requestProfileOf } from './routing.mjs'
 import { effectiveGuardrails, guardrailSummary, normalizeChannelMeta, INTENT_ALIASES } from './routing-config.mjs'
 import { createPriceTable, estimateCost, actualCost } from './prices.mjs'
 import { VERIFY_LEVELS, capabilityKeyOfLevel, healthRoutingSummary } from './channel-health.mjs'
+import { classifyUpstreamFailure, retryAfterMs, retryDelayMs } from './retry-policy.mjs'
 
 const RESPONSES_PATHS = new Set(['/v1/responses', '/v1/responses/'])
 const PROXIED = new Set(['/v1/models', '/v1/chat/completions'])
@@ -479,9 +480,13 @@ export function createGateway(options) {
       for (const known of catalog.list()) {
         const id = String(known?.id ?? '')
         if (channelOf(id) !== channel) continue
-        const entry = catalog.get(id)
-        if (entry === null || entry === undefined || Number(entry.coolingUntil ?? 0) >= until) continue
-        entry.coolingUntil = until
+        if (Number(known?.coolingUntil ?? 0) >= until) continue
+        if (typeof catalog.setCooling === 'function') catalog.setCooling(id, until)
+        else {
+          const entry = catalog.get(id)
+          if (entry === null || entry === undefined) continue
+          entry.coolingUntil = until
+        }
         touched = true
       }
       if (touched) catalog.flush?.()
@@ -1107,7 +1112,16 @@ export function createGateway(options) {
               if (message !== undefined && message !== null) {
                 const calledTool = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
                 const thinkingOnly = typeof message.content !== 'string' && typeof message.reasoning_content === 'string'
-                if (calledTool || thinkingOnly) options.catalog.learn?.({ model, toolCall: calledTool, reasoningOnly: thinkingOnly })
+                const profile = requestProfileOf(parsedBody)
+                const capabilities = {
+                  ...(profile.hasImageInput ? { vision: true } : {}),
+                  ...(profile.needsJsonSchema ? { jsonSchema: true } : {}),
+                  ...(streaming ? { streaming: true } : {}),
+                }
+                if (calledTool || thinkingOnly || Object.keys(capabilities).length > 0) {
+                  options.catalog.learn?.({ model, toolCall: calledTool, reasoningOnly: thinkingOnly, capabilities,
+                    protocol: 'openai.chat.completions', endpoint: route.alias || (model.includes(':') ? model.slice(0, model.indexOf(':')) : '') })
+                }
               }
             } catch { /* a body we cannot parse teaches us nothing */ }
           }
@@ -1432,7 +1446,7 @@ export function createGateway(options) {
    * streams from upstream. So this folds an SSE body into one completion instead of assuming
    * JSON, which is what made the first non-streaming /v1/responses attempt answer 500.
    */
-  function chatOnce(rawBody, clientRes) {
+  function chatOnceAttempt(rawBody, clientRes) {
     const body = flattenToolHistory(rawBody)
     return new Promise((resolve, reject) => {
       /* Same contract as proxy(): if the caller hangs up, stop the upstream generation. */
@@ -1440,6 +1454,7 @@ export function createGateway(options) {
       let upstreamAnswer = null
       let hungUp = false
       let settled = false
+      let requestSent = false
       let sawByte = false
       let answerTimer = null
       const hangUp = () => {
@@ -1485,8 +1500,14 @@ export function createGateway(options) {
           if (onceModel !== '' && message !== undefined && message !== null && options.catalog !== undefined) {
             const calledTool = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
             const thinkingOnly = typeof message.content !== 'string' && typeof message.reasoning_content === 'string'
-            if (calledTool || thinkingOnly) {
-              options.catalog.learn?.({ model: onceModel, toolCall: calledTool, reasoningOnly: thinkingOnly })
+            const profile = requestProfileOf(body)
+            const capabilities = {
+              ...(profile.hasImageInput ? { vision: true } : {}),
+              ...(profile.needsJsonSchema ? { jsonSchema: true } : {}),
+            }
+            if (calledTool || thinkingOnly || Object.keys(capabilities).length > 0) {
+              options.catalog.learn?.({ model: onceModel, toolCall: calledTool, reasoningOnly: thinkingOnly, capabilities,
+                protocol: 'openai.chat.completions', endpoint: onceRoute.alias || (onceModel.includes(':') ? onceModel.slice(0, onceModel.indexOf(':')) : '') })
             }
           }
           resolve(value)
@@ -1548,6 +1569,8 @@ export function createGateway(options) {
           if ((up.statusCode ?? 500) >= 400) {
             const failure = new Error(readableUpstream(upstreamErrorText(text), onceModel))
             failure.upstreamStatus = up.statusCode ?? 500
+            failure.responseReceived = true
+            failure.retryAfterMs = retryAfterMs(up.headers?.['retry-after'])
             return finish(false, failure)
           }
           const trimmed = text.trimStart()
@@ -1592,6 +1615,7 @@ export function createGateway(options) {
         })
       })
       request = req
+      req.once('finish', () => { requestSent = true })
       answerTimer = setTimeout(() => {
         if (settled || sawByte) return
         const seconds = Math.round(NONSTREAM_TIMEOUT_MS / 1000)
@@ -1599,6 +1623,7 @@ export function createGateway(options) {
           + seconds + 's, which means the channel is dead rather than slow; use another model or raise XIOM_GATEWAY_NONSTREAM_MS')
         failure.xiomStatus = 504
         failure.xiomType = 'upstream_slow'
+        failure.requestSent = requestSent
         finish(false, failure)
         try { request?.destroy(failure) } catch { /* already gone */ }
         try { upstreamAnswer?.destroy() } catch { /* already gone */ }
@@ -1608,11 +1633,13 @@ export function createGateway(options) {
         const failure = new Error('upstream idle for ' + Math.round(TOTAL_TIMEOUT_MS / 1000) + 's')
         failure.xiomStatus = 504
         failure.xiomType = 'upstream_timeout'
+        failure.requestSent = requestSent
         finish(false, failure)
         req.destroy(failure)
       })
       req.on('error', (error) => {
         const message = String(error?.message ?? error)
+        error.requestSent = requestSent
         if (message !== '' && error?.code !== undefined) state.error = message
         if (!Number.isInteger(error?.xiomStatus) && !Number.isInteger(error?.upstreamStatus)
           && !/client disconnected|timeout|timed out|idle/i.test(message)) {
@@ -1624,8 +1651,55 @@ export function createGateway(options) {
       req.end(payload)
     })
   }
+
+  /** Direct chat paths share the same bounded retry decision as alias attempts. */
+  async function chatOnce(rawBody, clientRes) {
+    const trace = clientRes === undefined ? null : traceOf(clientRes)
+    const attempts = []
+    if (trace !== null) trace.attempts = attempts
+    for (let index = 0; index < 2; index += 1) {
+      const started = Date.now()
+      try {
+        const result = await chatOnceAttempt(rawBody, clientRes)
+        if (trace !== null) {
+          trace.error = ''
+          trace.outcomeUnknown = false
+          if (attempts.length > 0) trace.fallbackReason = 'transient_' + attempts[attempts.length - 1].errorClass
+          attempts.push({ model: String(rawBody?.model ?? ''), channel: trace.channel ?? '', status: 200, ok: true, ms: Date.now() - started, errorClass: '' })
+        }
+        return result
+      } catch (error) {
+        const decision = classifyUpstreamFailure({
+          status: error?.upstreamStatus,
+          code: error?.code,
+          message: error?.message ?? error,
+          retryAfter: error?.retryAfterMs,
+          responseReceived: error?.responseReceived === true,
+          requestSent: error?.requestSent === true,
+          clientCancelled: /client disconnected/i.test(String(error?.message ?? error)),
+        })
+        attempts.push({ model: String(rawBody?.model ?? ''), channel: trace?.channel ?? '', status: Number(error?.upstreamStatus ?? error?.xiomStatus ?? 0), ok: false,
+          ms: Date.now() - started, errorClass: decision.class, retryable: decision.retryable,
+          outcomeUnknown: decision.outcomeUnknown, retryAfterMs: decision.retryAfterMs })
+        if (trace !== null) {
+          trace.errorClass = decision.class
+          trace.outcomeUnknown = decision.outcomeUnknown
+        }
+        const delay = decision.retryable && index === 0 ? retryDelayMs({ attempt: index, retryAfter: decision.retryAfterMs }) : null
+        if (delay === null) {
+          if (decision.retryAfterMs !== null && decision.retryAfterMs !== undefined && clientRes && !clientRes.headersSent) {
+            clientRes.setHeader('retry-after', String(Math.ceil(decision.retryAfterMs / 1000)))
+          }
+          throw error
+        }
+        if (clientRes?.destroyed || clientRes?.writableEnded) throw error
+        await new Promise((resolve) => setTimeout(resolve, delay))
+      }
+    }
+    throw new Error('upstream retry budget exhausted')
+  }
   /** Open a streaming chat/completions call and hand back parsed SSE deltas. */
-  function chatStream(rawBody, onEvent, onDone, onError, clientRes) {
+  function chatStreamAttempt(rawBody, onEvent, onDone, onError, clientRes) {
     const body = flattenToolHistory(rawBody)
     const trace = clientRes === undefined ? null : traceOf(clientRes)
     const streamStarted = Date.now()
@@ -1635,6 +1709,7 @@ export function createGateway(options) {
     let streamSettled = false
     let finished = false
     let clientGone = false
+    let requestSent = false
     let firstByteSeen = false
     let firstByteTimer = null
     let upstreamAnswer = null
@@ -1649,13 +1724,24 @@ export function createGateway(options) {
       if (finished) return
       finished = true
       clearFirstByte()
+      if (clientRes) clientRes.off('close', onClientClose)
       streamOk()
+      if (streamModel !== '' && options.catalog !== undefined) {
+        const profile = requestProfileOf(body)
+        options.catalog.learn?.({ model: streamModel, capabilities: {
+          streaming: true,
+          ...(profile.hasImageInput ? { vision: true } : {}),
+          ...(profile.needsJsonSchema ? { jsonSchema: true } : {}),
+        }, protocol: 'openai.chat.completions',
+        endpoint: streamRoute.alias || (streamModel.includes(':') ? streamModel.slice(0, streamModel.indexOf(':')) : '') })
+      }
       onDone()
     }
     const finishFail = (error, status = undefined) => {
       if (finished) return
       finished = true
       clearFirstByte()
+      if (clientRes) clientRes.off('close', onClientClose)
       const message = String(error?.message ?? error)
       const callerLeft = clientGone || /client disconnected/.test(message)
       if (trace !== null && trace.error === '' && !callerLeft) trace.error = message
@@ -1681,16 +1767,15 @@ export function createGateway(options) {
     const payload = Buffer.from(JSON.stringify({ ...body, ...(streamRoute.alias !== '' && streamRoute.model !== streamModel ? { model: streamRoute.model } : {}), stream: true }))
     const headers = { 'content-type': 'application/json', 'content-length': payload.length, accept: 'text/event-stream' }
     if (streamRoute.key !== '') headers.authorization = 'Bearer ' + streamRoute.key
-    if (clientRes) {
-      clientRes.on('close', () => {
+    const onClientClose = () => {
         if (clientRes.writableEnded) return
         clientGone = true
         state.stats.aborted += 1
         if (trace !== null) trace.aborted = true
         try { req.destroy(new Error('client disconnected')) } catch { /* already gone */ }
         try { upstreamAnswer?.destroy() } catch { /* already gone */ }
-      })
     }
+    if (clientRes) clientRes.on('close', onClientClose)
     const req = httpRequest({ hostname: url.hostname, port: url.port, path: url.pathname, method: 'POST', headers }, (up) => {
       upstreamAnswer = up
       up.on('error', (error) => finishFail(error))
@@ -1707,7 +1792,11 @@ export function createGateway(options) {
           const rawReason = upstreamErrorText(detail)
           const reason = readableUpstream(rawReason, streamModel)
           if (trace !== null) trace.error = reason
-          finishFail(new Error((reason === rawReason ? detail.slice(0, 400) : reason).slice(0, 600)), up.statusCode ?? 500)
+          const failure = new Error((reason === rawReason ? detail.slice(0, 400) : reason).slice(0, 600))
+          failure.upstreamStatus = up.statusCode ?? 500
+          failure.responseReceived = true
+          failure.retryAfterMs = retryAfterMs(up.headers?.['retry-after'])
+          finishFail(failure, up.statusCode ?? 500)
         })
         return
       }
@@ -1748,11 +1837,13 @@ export function createGateway(options) {
       })
       up.on('end', () => finishOk())
     })
+    req.once('finish', () => { requestSent = true })
     firstByteTimer = setTimeout(() => {
       if (firstByteSeen || finished) return
       const seconds = Math.round(FIRST_BYTE_TIMEOUT_MS / 1000)
       const error = new Error('the channel for ' + (streamModel === '' ? 'this request' : streamModel) + ' did not start answering within ' + seconds + 's')
       error.xiomStatus = 504
+      error.requestSent = requestSent
       finishFail(error, 504)
       try { req.destroy(error) } catch { /* already gone */ }
       try { upstreamAnswer?.destroy() } catch { /* already gone */ }
@@ -1761,13 +1852,61 @@ export function createGateway(options) {
       if (finished) return
       const error = new Error('upstream idle for ' + Math.round(STREAM_IDLE_TIMEOUT_MS / 1000) + 's')
       error.xiomStatus = 504
+      error.requestSent = requestSent
       finishFail(error, 504)
       req.destroy(error)
     })
     req.on('error', (error) => {
+      error.requestSent = requestSent
       finishFail(error, /timeout|idle/i.test(String(error?.message ?? error)) ? 504 : undefined)
     })
     req.end(payload)
+  }
+
+  /** Direct streaming retries only a received transient HTTP error before the first event. */
+  function chatStream(rawBody, onEvent, onDone, onError, clientRes) {
+    const trace = clientRes === undefined ? null : traceOf(clientRes)
+    const attempts = []
+    if (trace !== null) trace.attempts = attempts
+    let index = 0
+    let committed = false
+    const run = () => {
+      const started = Date.now()
+      index += 1
+      chatStreamAttempt(rawBody, (event) => { committed = true; onEvent(event) }, () => {
+        if (trace !== null) {
+          attempts.push({ model: String(rawBody?.model ?? ''), channel: trace.channel ?? '', status: 200, ok: true, ms: Date.now() - started, errorClass: '' })
+          trace.error = ''
+          trace.outcomeUnknown = false
+        }
+        onDone()
+      }, (error) => {
+        const decision = classifyUpstreamFailure({
+          status: error?.upstreamStatus,
+          code: error?.code,
+          message: error?.message ?? error,
+          retryAfter: error?.retryAfterMs,
+          responseReceived: error?.responseReceived === true,
+          requestSent: error?.requestSent === true,
+          committed,
+          clientCancelled: /client disconnected/i.test(String(error?.message ?? error)),
+        })
+        attempts.push({ model: String(rawBody?.model ?? ''), channel: trace?.channel ?? '', status: Number(error?.upstreamStatus ?? error?.xiomStatus ?? 0), ok: false,
+          ms: Date.now() - started, errorClass: decision.class, retryable: decision.retryable,
+          outcomeUnknown: decision.outcomeUnknown, retryAfterMs: decision.retryAfterMs })
+        if (trace !== null) { trace.errorClass = decision.class; trace.outcomeUnknown = decision.outcomeUnknown }
+        const delay = decision.retryable && index < 2 ? retryDelayMs({ attempt: index - 1, retryAfter: decision.retryAfterMs }) : null
+        if (delay !== null && !committed && !clientRes?.destroyed && !clientRes?.writableEnded) {
+          setTimeout(run, delay)
+          return
+        }
+        if (decision.retryAfterMs !== null && decision.retryAfterMs !== undefined && clientRes && !clientRes.headersSent) {
+          clientRes.setHeader('retry-after', String(Math.ceil(decision.retryAfterMs / 1000)))
+        }
+        onError(error)
+      }, clientRes)
+    }
+    run()
   }
 
   // ---- Responses ⇄ chat conversions -------------------------------------------------
@@ -2172,8 +2311,16 @@ export function createGateway(options) {
           verifyMethod: cm.verifyMethod ?? [],
           qualityTier: cm.qualityTier,
           supportsTools: meta?.supportsTools ?? null,
+          supportsVision: options.catalog?.capability?.(id, 'vision', {
+            protocol: 'openai.chat.completions', endpoint: channel,
+          })?.value === true,
+          supportsJsonSchema: options.catalog?.capability?.(id, 'jsonSchema', {
+            protocol: 'openai.chat.completions', endpoint: channel,
+          })?.value === true,
+          capabilityEvidence: meta?.capabilityEvidence ?? {},
           ttfbMs: h?.ttfb ?? meta?.ttfbMs ?? null,
           okCount: meta?.okCount ?? 0, failCount: meta?.failCount ?? 0,
+          lastOkAt: Number(meta?.lastOkAt ?? 0),
           successRate: samples > 0 ? Number(meta?.okCount || 0) / samples : null,
           contextWindow: windowFor(id) || null,
         }
@@ -2212,8 +2359,6 @@ export function createGateway(options) {
     })
   }
 
-  const retryableStatus = (status) => status === 429 || status === 408 || status >= 500
-
   /* One upstream attempt. Resolves {ok:true,...} only once the answer is
      committed (non-stream: full body; stream: first SSE frame flushed).
      Before commit, failure resolves {ok:false, retryable} and nothing has
@@ -2229,6 +2374,7 @@ export function createGateway(options) {
       const started = Date.now()
       let settled = false
       let committed = false
+      let requestSent = false
       let firstByteMs = null
       const budgetMs = Math.max(1, Math.min(
         Number(options.aliasAttemptTimeoutMs ?? (streaming ? FIRST_BYTE_TIMEOUT_MS : NONSTREAM_TIMEOUT_MS)),
@@ -2236,22 +2382,42 @@ export function createGateway(options) {
       const finish = (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
       /* 044/AC-10/11: 本 attempt 的占位行已在 trace.attempts 里 (executeAlias
          预推), 响应结束前就地更新, 账本 finish 写入时 attempts 才完整。 */
-      const markAttempt = (status, ok, error = '') => {
+      const markAttempt = (status, ok, error = '', decision = null) => {
         const rows = traceOf(res).attempts
         const row = Array.isArray(rows) ? rows[rows.length - 1] : null
         if (row && row.model === candidate.id) {
           row.status = status; row.ok = ok; row.ms = Date.now() - started
           if (error !== '') row.error = String(error).slice(0, 160)
+          if (decision !== null) {
+            row.errorClass = decision.class
+            row.retryable = decision.retryable
+            row.outcomeUnknown = decision.outcomeUnknown
+            row.retryAfterMs = decision.retryAfterMs
+          }
         }
       }
-      const fail = (message, status = 502, retryable = true) => {
+      const fail = (message, status = 502, retryableOverride = true, meta = {}) => {
+        const decision = classifyUpstreamFailure({
+          status: meta.responseReceived === true ? (meta.upstreamStatus ?? status) : null,
+          code: meta.code,
+          message,
+          retryAfter: meta.retryAfterMs,
+          responseReceived: meta.responseReceived === true,
+          requestSent,
+          committed,
+          clientCancelled: /client disconnected/i.test(String(message)),
+        })
+        const retryable = retryableOverride !== false && decision.retryable
+        traceOf(res).errorClass = decision.class
+        traceOf(res).outcomeUnknown = decision.outcomeUnknown
         markModelFail(candidate.id, message, false, status)
-        if (!committed) return finish({ ok: false, status, message, retryable, ms: Date.now() - started })
+        if (!committed) return finish({ ok: false, status, message, retryable, errorClass: decision.class,
+          outcomeUnknown: decision.outcomeUnknown, retryAfterMs: decision.retryAfterMs, ms: Date.now() - started })
         /* After the first frame the channel is fixed: mark interrupted, end
            the client stream, never switch (019). */
         traceOf(res).streamInterrupted = true
         traceOf(res).error = String(message).slice(0, 200)
-        markAttempt(status, false, message)
+        markAttempt(status, false, message, decision)
         state.stats.failed += 1
         if (sink.collect === true) return finish({ ok: true, interrupted: true, status, message, ms: Date.now() - started })
         if (!res.destroyed && !res.writableEnded) {
@@ -2276,18 +2442,19 @@ export function createGateway(options) {
             if (received > MAX_REPLY_BYTES) {
               chunks.length = 0
               fail('the upstream answer is larger than ' + Math.round(MAX_REPLY_BYTES / 1048576)
-                + ' MiB; raise XIOM_GATEWAY_MAX_REPLY_MB only if the channel really answers that big', 502, true)
+                + ' MiB; raise XIOM_GATEWAY_MAX_REPLY_MB only if the channel really answers that big', 502, true, { responseReceived: true, upstreamStatus: code })
               try { up.destroy(new Error('reply too large')) } catch { /* already gone */ }
               return
             }
             chunks.push(c)
           })
-          up.on('error', (e) => fail(String(e?.message ?? e), 502, true))
-          up.on('aborted', () => fail('upstream aborted the answer', 502, true))
+          up.on('error', (e) => fail(String(e?.message ?? e), 502, true, { responseReceived: true, upstreamStatus: code }))
+          up.on('aborted', () => fail('upstream aborted the answer', 502, true, { responseReceived: true, upstreamStatus: code }))
           up.on('end', () => {
             if (settled) return
             const text = Buffer.concat(chunks).toString('utf8')
-            if (code >= 400) return fail(readableUpstream(upstreamErrorText(text), candidate.id) || 'upstream answered ' + code, code, retryableStatus(code))
+            if (code >= 400) return fail(readableUpstream(upstreamErrorText(text), candidate.id) || 'upstream answered ' + code, code, true,
+              { responseReceived: true, upstreamStatus: code, retryAfterMs: retryAfterMs(up.headers?.['retry-after']) })
             committed = true
             markModelOk(candidate.id, firstByteMs)
             applyUsage(traceOf(res), usageOf(text))
@@ -2302,12 +2469,20 @@ export function createGateway(options) {
               if (message && options.catalog !== undefined) {
                 const calledTool = Array.isArray(message.tool_calls) && message.tool_calls.length > 0
                 const thinkingOnly = typeof message.content !== 'string' && typeof message.reasoning_content === 'string'
-                if (calledTool || thinkingOnly) options.catalog.learn?.({ model: candidate.id, toolCall: calledTool, reasoningOnly: thinkingOnly })
+                const profile = requestProfileOf(body)
+                const capabilities = {
+                  ...(profile.hasImageInput ? { vision: true } : {}),
+                  ...(profile.needsJsonSchema ? { jsonSchema: true } : {}),
+                }
+                if (calledTool || thinkingOnly || Object.keys(capabilities).length > 0) {
+                  options.catalog.learn?.({ model: candidate.id, toolCall: calledTool, reasoningOnly: thinkingOnly, capabilities,
+                    protocol: 'openai.chat.completions', endpoint: candidate.channel ?? '' })
+                }
               }
               outText = JSON.stringify(parsed)
             } catch { /* forward as-is */ }
             if (sink.collect === true) {
-              if (completion === null) return fail('upstream answered non-JSON', 502, true)
+              if (completion === null) return fail('upstream answered non-JSON', 502, true, { responseReceived: true, upstreamStatus: code })
               return finish({ ok: true, status: 200, completion, ms: Date.now() - started })
             }
             setAliasHeaders(res, candidate)
@@ -2353,7 +2528,7 @@ export function createGateway(options) {
             if (buffered.length > MAX_SSE_BUFFER) {
               buffered = ''
               fail('the upstream stream sent more than ' + Math.round(MAX_SSE_BUFFER / 1048576)
-                + ' MiB without a single SSE frame; the channel is not speaking event-stream', 502, true)
+                + ' MiB without a single SSE frame; the channel is not speaking event-stream', 502, true, { responseReceived: true, upstreamStatus: code })
               try { up.destroy(new Error('unframed stream')) } catch { /* already gone */ }
               return
             }
@@ -2385,8 +2560,8 @@ export function createGateway(options) {
           const folded = fold.push(raw)
           if (folded !== '' && !res.destroyed && res.write(folded) === false) { up.pause(); res.once('drain', () => up.resume()) }
         })
-        up.on('error', (e) => fail(String(e?.message ?? e), 502, true))
-        up.on('aborted', () => fail('upstream aborted the answer', 502, true))
+        up.on('error', (e) => fail(String(e?.message ?? e), 502, true, { responseReceived: true, upstreamStatus: code }))
+        up.on('aborted', () => fail('upstream aborted the answer', 502, true, { responseReceived: true, upstreamStatus: code }))
         up.on('end', () => {
           if (settled) return
           const rest = decoder.end()
@@ -2400,7 +2575,16 @@ export function createGateway(options) {
               if (extra !== '' && !res.destroyed) res.write(extra)
             }
           }
-          if (code >= 400) return fail(readableUpstream(upstreamErrorText(buffered), candidate.id) || 'upstream answered ' + code, code, retryableStatus(code))
+          if (code >= 400) return fail(readableUpstream(upstreamErrorText(buffered), candidate.id) || 'upstream answered ' + code, code, true,
+            { responseReceived: true, upstreamStatus: code, retryAfterMs: retryAfterMs(up.headers?.['retry-after']) })
+          if (committed && options.catalog !== undefined) {
+            const profile = requestProfileOf(body)
+            options.catalog.learn?.({ model: candidate.id, capabilities: {
+              streaming: true,
+              ...(profile.hasImageInput ? { vision: true } : {}),
+              ...(profile.needsJsonSchema ? { jsonSchema: true } : {}),
+            }, protocol: 'openai.chat.completions', endpoint: candidate.channel ?? '' })
+          }
           if (!committed) {
             /* Stream ended with no frame: treat a JSON body as the answer,
                anything else as a pre-first-frame failure worth switching. */
@@ -2428,7 +2612,7 @@ export function createGateway(options) {
               }
               return finish({ ok: true, status: 200, ms: Date.now() - started })
             }
-            return fail('upstream stream ended before the first frame', 502, true)
+            return fail('upstream stream ended before the first frame', 502, true, { responseReceived: true, upstreamStatus: code })
           }
           if (sink.collect === true) emitEvents(eventBuffer + '\n\n')
           const tail = fold.flush()
@@ -2440,7 +2624,8 @@ export function createGateway(options) {
           finish({ ok: true, status: 200, ms: Date.now() - started })
         })
       })
-      out.on('error', (e) => { if (!settled) fail(String(e?.message ?? e), 502, true) })
+      out.once('finish', () => { requestSent = true })
+      out.on('error', (e) => { if (!settled) fail(String(e?.message ?? e), 502, true, { code: e?.code }) })
       res.once('close', () => { if (!settled && !res.writableEnded) { try { out.destroy(new Error('client disconnected')) } catch { /* gone */ } finish({ ok: false, status: 499, message: 'client disconnected', retryable: false, ms: Date.now() - started }) } })
       out.end(payload)
     })
@@ -2517,6 +2702,7 @@ export function createGateway(options) {
       unhealthy: '模型不可用', alias_pool: '类别不匹配', paid_fallback_disabled: '关闭了付费回退',
       price_unknown: '价格未知（fail-closed）', over_budget: '超出预算上限',
       context_too_small: '上下文窗口太小', tools_unverified: '工具调用能力未验证',
+      vision_unverified: '视觉能力未验证', json_schema_unverified: 'JSON Schema 能力未验证',
       verification_expired: '渠道验证已过期',
     }
     const speak = (list) => list.map((r) => REASON_CN[r] ?? r).join('、')
@@ -2619,6 +2805,7 @@ export function createGateway(options) {
       : Array.isArray(switches.doc?.preferredModels) ? switches.doc.preferredModels : []
     const candidates = priceCandidates(await enumerateCandidates(), body, effective)
       .map((c) => preferred.includes(c.id) ? { ...c, chainOrder: preferred.indexOf(c.id), preferred: preferred.indexOf(c.id) === 0 } : c)
+    const requestProfile = requestProfileOf(body, { alias })
     const stickyKey = stickyKeyOf({ keyId: identity?.id ?? '', alias, user: session.user ?? body.user ?? '', previousResponseId: session.previousResponseId ?? '' })
     let stickyCandidateId = ''
     if (session.previousResponseId && stickyByResponse.has(session.previousResponseId)) stickyCandidateId = stickyByResponse.get(session.previousResponseId)
@@ -2629,7 +2816,7 @@ export function createGateway(options) {
     }
     const plan = planAliasCandidates(candidates, {
       alias, guardrails: effective, aliasConfig: aliasCfg,
-      needsTools: Array.isArray(body.tools) && body.tools.length > 0,
+      requestProfile,
       estimatedInputTokens: estimateTokens(body), stickyCandidateId,
     })
     trace.candidateCount = plan.candidateCount
@@ -2682,7 +2869,8 @@ export function createGateway(options) {
         ? { day: dayKeyOf(), currency: guardrails.currency, keyId: identity?.id ?? '', alias, amount: Number(candidate.estimatedCost) }
         : null
       if (reservation) dailyReservations.push(reservation)
-      const attemptRow = { model: candidate.id, channel: candidate.channel ?? '', status: 0, ok: false, ms: 0 }
+      const attemptRow = { model: candidate.id, channel: candidate.channel ?? '', status: 0, ok: false, ms: 0,
+        errorClass: '', retryable: false, outcomeUnknown: false, retryAfterMs: null }
       attempts.push(attemptRow)
       let outcome
       let actualRecorded = false
@@ -2718,6 +2906,8 @@ export function createGateway(options) {
         slot?.release?.()
       }
       Object.assign(attemptRow, { status: outcome.status, ok: outcome.ok, ms: outcome.ms,
+        errorClass: outcome.errorClass ?? '', retryable: outcome.retryable === true,
+        outcomeUnknown: outcome.outcomeUnknown === true, retryAfterMs: outcome.retryAfterMs ?? null,
         ...(outcome.ok && !outcome.interrupted ? {} : { error: String(outcome.message ?? '').slice(0, 160) }) })
       trace.attempts = attempts
       if (outcome.ok) {
@@ -2735,12 +2925,18 @@ export function createGateway(options) {
       if (!outcome.retryable) break
     }
     state.stats.failed += 1
-    trace.errorCode = last?.status === 429 ? 'rate_limit_exceeded' : 'upstream_error'
+    const errorCode = last?.errorClass ?? (last?.status === 429 ? 'rate_limit_exceeded' : 'upstream_error')
+    trace.errorCode = errorCode
+    trace.errorClass = errorCode
+    trace.outcomeUnknown = last?.outcomeUnknown === true
     if (attempts.length > 1) trace.fallbackReason = 'all_attempts_failed'
     if (stickyKey && stickyCandidateId && attempts.some((a) => a.model === stickyCandidateId && !a.ok)) stickyStore.delete(stickyKey)
-    const status = last?.status === 429 ? 429 : 502
-    return { ok: false, attempts, error: { code: status === 429 ? 'rate_limit_exceeded' : 'upstream_error', status,
-      message: 'xiom/' + alias + ' 已尝试 ' + attempts.length + ' 个候选仍失败：' + String(last?.message ?? '全部尝试失败') + '。请稍后重试，或改用显式模型名。' } }
+    const status = Number.isInteger(last?.status) && [400, 401, 403, 404, 408, 413, 422, 429].includes(last.status)
+      ? last.status : 502
+    return { ok: false, attempts, error: { code: errorCode, status, errorClass: errorCode,
+      outcomeUnknown: last?.outcomeUnknown === true, retryAfterMs: last?.retryAfterMs ?? null,
+      message: 'xiom/' + alias + ' 已尝试 ' + attempts.length + ' 个候选仍失败：' + String(last?.message ?? '全部尝试失败')
+        + (last?.outcomeUnknown === true ? '；上游可能已接受请求，本次不会自动重放。' : '。请检查错误类别并选择合适的模型或稍后重试。') } }
   }
 
   async function handleAliasChat(req, res, body, alias, identity) {
@@ -2748,6 +2944,9 @@ export function createGateway(options) {
     if (outcome.ok) return
     if (!res.headersSent && !res.destroyed) {
       if (ALIAS_ERROR_META[outcome.error.code]) return aliasError(res, 'openai', outcome.error.code, outcome.error.message)
+      if (outcome.error.retryAfterMs !== null && outcome.error.retryAfterMs !== undefined) {
+        res.setHeader('retry-after', String(Math.ceil(outcome.error.retryAfterMs / 1000)))
+      }
       const requestId = requestIdOf(res)
       return openaiError(res, outcome.error.status, outcome.error.message + (requestId ? '（requestId: ' + requestId + '）' : ''), outcome.error.code, outcome.error.code)
     }
@@ -2809,6 +3008,20 @@ export function createGateway(options) {
        models for a while. Saying so here is what turns "models vanished" into "this one is logged
        out" — and it keeps ?healthy=1 from recommending a channel that cannot work. */
     const deadCredential = options.deadProviders?.() ?? new Set()
+    const identityRows = typeof options.catalog?.list === 'function' ? options.catalog.list() : []
+    const identityById = new Map(identityRows.map((row) => [String(row?.id ?? ''), row]))
+    const identityGroups = new Map()
+    for (const row of identityRows) {
+      const canonical = String(row?.canonicalId ?? '')
+      if (canonical === '') continue
+      if (!identityGroups.has(canonical)) identityGroups.set(canonical, [])
+      identityGroups.get(canonical).push(String(row.id))
+    }
+    const identityFields = (id) => {
+      const row = identityById.get(String(id ?? ''))
+      const ids = row?.canonicalId ? identityGroups.get(String(row.canonicalId)) ?? [String(id ?? '')] : [String(id ?? '')]
+      return { canonical_id: row?.canonicalId ?? null, legacy_ids: [...ids], route_count: ids[0] === '' ? 0 : ids.length }
+    }
     const annotated = list.map((entry) => {
       const id = typeof entry?.id === 'string' ? entry.id : ''
       const h = id === '' ? undefined : modelHealth.get(id)
@@ -2823,7 +3036,7 @@ export function createGateway(options) {
       /* What we measured ourselves (catalog.mjs) outranks the bare pool listing: it knows the
          rolling first-byte time, whether the model ever answered, and whether the user hid it. */
       const meta = options.catalog?.get(id) ?? null
-      return { ...entry, xiom: {
+      return { ...entry, ...identityFields(id), xiom: {
         state,
         coolingForMs: left,
         channel,
@@ -2860,7 +3073,7 @@ export function createGateway(options) {
       const id = typeof entry?.id === 'string' ? entry.id : ''
       const h = id === '' ? undefined : modelHealth.get(id)
       const meta = options.catalog?.get(id) ?? null
-      served.push({ ...entry, xiom: {
+      served.push({ ...entry, ...identityFields(id), xiom: {
         state: h === undefined ? 'unknown' : (h.fails > 0 ? 'failing' : 'ok'),
         coolingForMs: coolingLeft(id), channel: '', channelCoolingForMs: 0, credential: 'ok',
         lastTtfbMs: h?.ttfb ?? meta?.ttfbMs ?? null, failures: h?.fails ?? meta?.failCount ?? 0,
@@ -3196,6 +3409,8 @@ export function createGateway(options) {
               attempts: trace.attempts ?? [{ model: trace.model ?? '', channel: trace.channel ?? '', status: res.statusCode, ok: res.statusCode < 400, ms: Date.now() - startedAt }],
               fallbackReason: trace.fallbackReason ?? null,
               errorCode: trace.errorCode ?? null,
+              errorClass: trace.errorClass ?? null,
+              outcomeUnknown: trace.outcomeUnknown === true,
               estimatedCost: trace.estimatedCost ?? null,
               actualCost: trace.actualCost ?? null,
               currency: trace.currency ?? '',
@@ -3396,6 +3611,30 @@ export function createGateway(options) {
     state,
     probe,
     listModels,
+    /** Advisory UI summary only: the same hard filters and budget guardrails as live alias routing. */
+    async taskCardSummary() {
+      const doc = routingDoc() ?? {}
+      const globallyEnabled = doc.features?.intentAliases !== false
+      const candidates = await enumerateCandidates()
+      return INTENT_ALIASES.map((alias) => {
+        const aliasId = 'xiom/' + alias
+        const config = doc.aliases?.[aliasId] ?? {}
+        if (!globallyEnabled || config.enabled === false) {
+          return { alias: aliasId, enabled: false, routeCount: 0, health: 'disabled', lastSuccessAt: null }
+        }
+        const plan = planAliasCandidates(candidates, {
+          alias, guardrails: guardrailsFor(alias, ''), aliasConfig: config,
+          needsTools: alias === 'coding', needsVision: alias === 'vision',
+        })
+        const ranked = plan.ranked
+        const successes = ranked.map((candidate) => Number(candidate.lastOkAt ?? 0)).filter((at) => Number.isFinite(at) && at > 0)
+        const health = ranked.length === 0 ? 'unavailable'
+          : ranked.some((candidate) => candidate.healthState === 'ok') ? 'healthy'
+            : ranked.some((candidate) => candidate.healthState === 'failing') ? 'degraded' : 'unknown'
+        return { alias: aliasId, enabled: true, routeCount: ranked.length, health,
+          lastSuccessAt: successes.length > 0 ? Math.max(...successes) : null }
+      })
+    },
     /* Nothing is claimed until the kernel agrees. The old order recorded the requested host and
        port *before* listening, so a refused port left the host believing it owned 8326: the card
        printed a dead endpoint, a retry on "the same port" was skipped as a no-op, and the reason
