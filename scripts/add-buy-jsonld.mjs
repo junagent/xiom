@@ -32,7 +32,7 @@ const ld = {
     {
       '@type': 'Product',
       name: 'XIOM Pro',
-      alternateName: 'XIOM 桌面基本地大模型路由 · Pro 授权',
+      alternateName: 'XIOM 桌面端本地大模型路由 · Pro 授权',
       description:
         'XIOM 是 Windows 上的本地 AI 网关，把本机已登录账号与自备 API Key 汇成一个 OpenAI / Anthropic 兼容端点。' +
         'Pro 解锁团队与规模化能力：路由链条数不限、上游与并发密钥不限、局域网共享、账本长期保留、渠道预热、自动报表、优先支持。' +
