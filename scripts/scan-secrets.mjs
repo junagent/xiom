@@ -6,30 +6,50 @@ import { readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const showWarnings = process.argv.includes("--all");
-
 /* Anything that looks like a credential we own. Each pattern deliberately requires real entropy:
    a documentation placeholder such as <你的网关密钥> must not trip the scan. */
-const SECRETS = [
+export const SECRETS = [
   ["Windows DPAPI blob", /dpapi:v1:[A-Za-z0-9+/=]{20,}/],
-  ["XIOM gateway key (ours, 43 chars)", /\bMfOs[A-Za-z0-9_-]{20,}/],
+  ["XIOM gateway key", /\bMfOs[A-Za-z0-9_-]{20,}/],
   ["OpenAI-style key", /\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}/],
   ["Anthropic key", /\bsk-ant-[A-Za-z0-9_-]{20,}/],
+  ["Google API key", /\bAIza[0-9A-Za-z_-]{30,}/],
   ["GitHub token", /\bgh[pousr]_[A-Za-z0-9]{20,}/],
+  ["GitLab token", /\bglpat-[A-Za-z0-9_-]{20,}/],
   ["AWS access key id", /\bAKIA[0-9A-Z]{16}\b/],
   ["Slack token", /\bxox[baprs]-[A-Za-z0-9-]{10,}/],
+  ["Stripe secret key", /\bsk_(?:live|test)_[A-Za-z0-9]{20,}/],
+  ["SendGrid API key", /\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/],
+  ["Twilio API key", /\bSK[0-9a-f]{32}\b/i],
+  ["npm access token", /\bnpm_[A-Za-z0-9]{30,}/],
+  ["PyPI API token", /\bpypi-[A-Za-z0-9_-]{20,}/],
+  ["Hugging Face token", /\bhf_[A-Za-z0-9]{20,}/],
+  ["Replicate API token", /\br8_[A-Za-z0-9]{20,}/],
+  ["Vercel token", /\bvercel_[A-Za-z0-9]{20,}/],
   ["private key block", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
   ["bearer token literal", /["']Bearer\s+(?!<|\$|\{|xxx|test)[A-Za-z0-9_\-.]{24,}["']/],
-  ["x-api-key literal", /x-api-key["'\s:]+(?!<|\$|\{|xxx|test)[A-Za-z0-9_-]{20,}/],
+  ["x-api-key literal", /x-api-key["'\s:]+(?!<|\$|\{|xxx|test)[A-Za-z0-9_-]{20,}/i],
 ];
 
 /* Not secrets, but a repository that hard-codes one machine's profile is a smell. Reported only. */
-const SMELLS = [
+export const SMELLS = [
   ["absolute path into a personal profile", /C:[\\/]+Users[\\/]+[A-Za-z0-9._-]+[\\/]+(?!xiom)/i],
   ["personal e-mail address", /[A-Za-z0-9._%+-]+@(?:gmail|qq|outlook|hotmail|163|126)\.com/i],
 ];
 
+export function scanText(text) {
+  const secrets = [];
+  const smells = [];
+  for (const [name, re] of SECRETS) if (re.test(text)) secrets.push({ name });
+  for (const [name, re] of SMELLS) if (re.test(text)) smells.push({ name });
+  return { secrets, smells };
+}
+
+const isCli = process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isCli) {
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const showWarnings = process.argv.includes("--all");
 const listed = execFileSync("git", ["ls-files", "-co", "--exclude-standard"], { cwd: root, encoding: "utf8" })
   .split("\n").map((l) => l.trim()).filter((l) => l !== "");
 
@@ -48,8 +68,9 @@ for (const rel of listed) {
   if (text.includes("\u0000")) continue;
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i++) {
-    for (const [name, re] of SECRETS) if (re.test(lines[i])) secrets.push({ rel, line: i + 1, name, text: lines[i].trim().slice(0, 120) });
-    if (smellable) for (const [name, re] of SMELLS) if (re.test(lines[i])) smells.push({ rel, line: i + 1, name, text: lines[i].trim().slice(0, 120) });
+    const found = scanText(lines[i]);
+    for (const { name } of found.secrets) secrets.push({ rel, line: i + 1, name, text: lines[i].trim().slice(0, 120) });
+    if (smellable) for (const { name } of found.smells) smells.push({ rel, line: i + 1, name, text: lines[i].trim().slice(0, 120) });
   }
 }
 
@@ -68,3 +89,4 @@ if (showWarnings) {
   }
 }
 process.exit(secrets.length === 0 ? 0 : 1);
+}

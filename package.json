@@ -31,6 +31,7 @@
     "notices": "node scripts/make-notices.mjs",
     "patch:dashboard": "node scripts/patch-rename-dashboard.mjs && node scripts/verify-community-clean.mjs",
     "scan": "node scripts/scan-secrets.mjs",
+    "audit:high": "npm audit --audit-level=high",
     "lint": "node scripts/check-source.mjs",
     "verify": "npm run lint && npm test && npm run scan",
     "verify:clean": "node scripts/verify-community-clean.mjs",
@@ -69,6 +70,9 @@
     "electron": "45.6.0",
     "electron-builder": "26.18.0",
     "esbuild": "^0.25.5"
+  },
+  "overrides": {
+    "tar": "8.0.2"
   },
   "build": {
     "appId": "com.xiom.app",

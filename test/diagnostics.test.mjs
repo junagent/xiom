@@ -57,12 +57,31 @@ test('日志里的密钥前缀不会跟着诊断包出去', () => {
   assert.equal(scrubText('已登记上游 openai/gpt-4o'), '已登记上游 openai/gpt-4o', '正常内容不许动')
 })
 
-test('本机用户名不出包', () => {
+test('本机用户名不出包：Windows、Linux、macOS 都脱敏', () => {
   /* Built from parts on purpose: a literal personal-profile path in a test file trips the
      secret scanner's smell check, and nobody needs a fake user name in the repository. */
   const profile = ['C:', 'Users', 'somebody', 'AppData', 'Roaming', 'XIOM', 'xiom', 'settings.json'].join('\\')
   assert.equal(shortenPath(profile), '<home>\\AppData\\Roaming\\XIOM\\xiom\\settings.json')
+  assert.equal(shortenPath(['', 'home', 'somebody', 'Library', 'Application Support', 'XIOM'].join('/')), '<home>/Library/Application Support/XIOM')
+  assert.equal(shortenPath(['', 'Users', 'somebody', 'Library', 'Application Support', 'XIOM'].join('/')), '<home>/Library/Application Support/XIOM')
+  assert.equal(shortenPath('/var/lib/somebody/xiom'), '/var/lib/somebody/xiom', '普通路径中的用户名不许动')
+  assert.equal(shortenPath('somebody 的配置已加载'), 'somebody 的配置已加载', '普通文本中的用户名不许动')
   assert.equal(shortenPath('没有路径的句子'), '没有路径的句子')
+})
+
+test('JSON 和日志收集都脱敏 Linux/macOS 路径', () => {
+  const profile = ['', 'home', 'somebody', 'Library', 'Application Support', 'XIOM'].join('/')
+  const json = jsonEntry('settings.json', { path: profile }, { mask: false })
+  assert.match(json.text, /<home>\/Library\/Application Support\/XIOM/)
+  assert.doesNotMatch(json.text, /somebody/)
+
+  mkdirSync(join(root, 'path-logs'), { recursive: true })
+  const logPath = ['', 'Users', 'somebody', 'Library', 'Logs', 'XIOM'].join('/')
+  writeFileSync(join(root, 'path-logs', 'xiom-path.log'), `loaded ${logPath}\n`)
+  const rows = collectLogs(join(root, 'path-logs'), { maxFiles: 1 })
+  assert.equal(rows.length, 1)
+  assert.match(rows[0].text, /loaded <home>\/Library\/Logs\/XIOM/)
+  assert.doesNotMatch(rows[0].text, /somebody/)
 })
 
 test('日志只留尾部，并在截断处说清楚', async () => {

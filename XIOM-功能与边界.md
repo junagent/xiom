@@ -333,7 +333,7 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 | `gateway-anthropic.mjs`（约 286 行） | Anthropic Messages 的全部翻译（请求体、工具、stop_reason、流式事件、reasoning 兜底），通过 `createAnthropicTranslator(deps)` 显式注入依赖 |
 | `logging.mjs`（约 100 行） | 按天日志、7 天保留、`registerSecret` + 脱敏 |
 
-拆分原则：**只拆能显式注入依赖的层**。`/v1/responses` 与 `responseStore`、`chatStream`、`trace` 互相咬合，硬拆会把共享状态复制成两份 bug，所以留在原处。`npm test` 的 307 条用例（含四协议形状/流式/工具/错误面/授权与额度/账本窗口与报表）是拆分的验收标准。
+拆分原则：**只拆能显式注入依赖的层**。`/v1/responses` 与 `responseStore`、`chatStream`、`trace` 互相咬合，硬拆会把共享状态复制成两份 bug，所以留在原处。`npm test` 当前测试集合（含四协议形状/流式/工具/错误面/授权与额度/账本窗口与报表）是拆分的验收标准；测试文件由 Node 自动收集，不在文档中固定条数。
 
 ### 6.17 授权与 Pro（1.2.0 起，1.3.0 补实闸门）
 

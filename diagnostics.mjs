@@ -136,7 +136,7 @@ export function maskDeep(value, depth = 0) {
 
 /* Absolute paths leak the account name; the bundle keeps the tail so it is still navigable. */
 export function shortenPath(value) {
-  return String(value ?? '').replace(/[A-Za-z]:[\\/]+Users[\\/]+[^\\/"']+/g, '<home>')
+  return String(value ?? '').replace(/(^|["'\s(=:])(?:[A-Za-z]:[\\/]+Users[\\/]+|[\\/](?:Users|home)[\\/]+)[^\\/"']+/g, '$1<home>')
 }
 /* --- collectors ------------------------------------------------------------------------ */
 /** The tail of every log file kept on disk, newest first, capped so a bundle stays mailable. */

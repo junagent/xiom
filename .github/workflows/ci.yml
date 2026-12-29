@@ -26,5 +26,8 @@ jobs:
         run: npm run build:renderer
       - name: no secrets in the tree
         run: node scripts/scan-secrets.mjs
+      - name: dependency audit (high and critical gate)
+        run: npm run audit:high
+        # Keep this gate strict: an unresolved high/critical advisory must fail CI.
       - name: tests
         run: npm test

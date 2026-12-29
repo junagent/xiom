@@ -672,15 +672,18 @@ async function boot() {
   if (typeof ledgerTimer.unref === 'function') ledgerTimer.unref()
   const snapshotPayload = () => ({ dir: snapshots.dir, keep: snapshots.keep, files: snapshots.status(), snapshots: snapshots.list().slice(0, 240) })
   ws.register({ kind: 'exact', path: '/xiom/snapshots', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (snapshots === null) return json(res, 503, { error: 'snapshots not ready' })
     try { json(res, 200, snapshotPayload()) } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
   }})
   ws.register({ kind: 'exact', path: '/xiom/snapshots/create', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (snapshots === null) return json(res, 503, { error: 'snapshots not ready' })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     try { json(res, 200, { ok: true, created: snapshots.create('manual'), ...snapshotPayload() }) } catch (e) { json(res, 500, { error: String(e?.message ?? e) }) }
   }})
   ws.register({ kind: 'exact', path: '/xiom/snapshots/restore', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (snapshots === null) return json(res, 503, { error: 'snapshots not ready' })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     const chunks = await uiChunks(req, res)
@@ -695,6 +698,7 @@ async function boot() {
     } catch (e) { json(res, 400, { error: String(e?.message ?? e) }) }
   }})
   ws.register({ kind: 'exact', path: '/xiom/relaunch', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     json(res, 200, { ok: true, relaunching: true })
     setTimeout(() => {
@@ -706,6 +710,7 @@ async function boot() {
     }, 300)
   }})
   ws.register({ kind: 'exact', path: '/xiom/settings', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method === 'GET') return json(res, 200, backend.root.settings.store.xdpool ?? {})
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     const chunks = await uiChunks(req, res)
@@ -716,7 +721,9 @@ async function boot() {
       json(res, 200, backend.root.settings.store.xdpool ?? {})
     } catch (e) { json(res, 400, { error: String(e?.message ?? e) }) }
   }})
-  /* Provenance and licence, in one place a user (or an issue report) can quote. No secrets here. */
+  /* Provenance and licence, in one place a user (or an issue report) can quote. This is the
+     deliberate anonymous read-only exception: it contains version/license/provenance only and
+     no settings, account data, gateway key, or other local secret. */
   ws.register({ kind: 'exact', path: '/xiom/about', handler: async (req, res) => {
     json(res, 200, {
       ok: true, product: 'XIOM', version: app.getVersion(), license: 'MIT',
@@ -730,8 +737,8 @@ async function boot() {
     })
   }})
   ws.register({ kind: 'exact', path: '/xiom/info', handler: async (req, res) => {
-    /* Readable by any local process, so the key never leaves in the clear here; the logs
-       directory is advertised because that is where the evidence of a failure lives. */
+    /* Deliberate anonymous read-only exception: this is a coarse health/about summary. The key
+       is always masked and no account, settings, or credential contents leave this endpoint. */
     json(res, 200, {
       version: app.getVersion(), gateway: gatewayStatus({ reveal: false }),
       shim: backend.status?.shim ?? null, dataDir, logDir: logDir(), warnings: backend.warnings ?? [],
@@ -894,6 +901,7 @@ async function boot() {
   // The client's theme toggle (护眼绿) recolours the page; the caption strip and the three native
   // window buttons live outside the web content, so they have to be told separately.
   ws.register({ kind: 'exact', path: '/xiom/caption', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method === 'GET') return json(res, 200, { theme: captionLight ? 'light' : 'dark', overlay: captionOverlay(), window: !!(win && !win.isDestroyed()) })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     const chunks = await uiChunks(req, res)
@@ -1393,9 +1401,9 @@ async function boot() {
   /* 025 功能开关: 别名总开关/单别名/响应头, 写 routing.json 立即生效. */
   ws.register({ kind: 'exact', path: '/xiom/routing', handler: async (req, res) => {
     if (routingConfig === null) return json(res, 503, { error: 'routing config is not ready' })
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method === 'GET') return json(res, 200, { ok: true, routing: routingDiagnosticsSummary(routingConfig.get()) })
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
-    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     const chunks = await uiChunks(req, res)
     if (chunks === null) return
     let patch = {}
@@ -1622,6 +1630,7 @@ async function boot() {
     stats: gateway.state.stats,
   })
   ws.register({ kind: 'exact', path: '/xiom/gateway', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     if (req.method === 'GET') return json(res, 200, gatewayStatus({ reveal: uiTokenOk(req) }))
     if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
     const chunks = await uiChunks(req, res)
@@ -1665,6 +1674,7 @@ async function boot() {
 
   // Same-origin model list for the card's 网关 page (the gateway itself is cross-origin).
   ws.register({ kind: 'exact', path: '/xiom/gateway/models', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
     try {
       const base = 'http://' + gateway.state.host + ':' + gateway.state.port + '/v1/models'
       const upstream = await fetch(base, { headers: { authorization: 'Bearer ' + gatewayKey } })

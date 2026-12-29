@@ -54,6 +54,15 @@
    comes in through a meta tag that main.mjs fills in on every launch. */
 const uiToken = () => (document.querySelector('meta[name="xiom-ui-token"]')?.content ?? '')
 const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
+  const withUiToken = (input, init) => {
+    let target
+    try { target = new URL(typeof input === 'string' ? input : input.url, location.href) } catch { return init }
+    if (target.origin !== location.origin || !/^\/xiom(?:\/|$)/.test(target.pathname)) return init
+    const headers = new Headers(input && typeof input === 'object' && input.headers ? input.headers : undefined)
+    for (const [key, value] of new Headers(init?.headers ?? {}).entries()) headers.set(key, value)
+    headers.set('x-xiom-ui', uiToken())
+    return { ...(init ?? {}), headers }
+  }
   const relayDocument = async (st, realDoc) => {
     // The card renders 'endpoint + /v1', so hand it the origin — XIOM's public gateway owns the
     // port/key the user copies, while the pool relay (private, 127.0.0.1) is what actually shares
@@ -120,7 +129,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
         }), { status: 402, headers: { 'content-type': 'application/json' } })
       }
     }
-    const response = await rawFetch(input, init)
+    const response = await rawFetch(input, withUiToken(input, init))
     if (/\/plugins\/dsh-xdpool\/update(\?|$)/.test(url) && response.ok) {
       return new Response(JSON.stringify({ current: XIOM_VERSION, newer: false, checkedAt: new Date().toISOString() }),
         { status: 200, headers: { 'content-type': 'application/json' } })

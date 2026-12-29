@@ -37,14 +37,14 @@ function replaceOnce(from, to, label) {
 // 1) export: give the backend the password, so it can seal the payload before we ever see it
 replaceOnce('callPack("backup.export", {})', 'callPack("backup.export", { password })', 'export request carries the password');
 
-// 2) export: the answer now carries an envelope, not a payload — and that is success, not empty
-replaceOnce('if (value?.payload === void 0) {', 'if (value?.payload === void 0 && value?.envelope === void 0) {', 'export empty-check accepts an envelope');
+// 2) export: only a backend-sealed envelope is accepted. Never fall back to plaintext in the page.
+replaceOnce('if (value?.payload === void 0) {', 'if (value?.envelope === void 0) {', 'export requires a backend-sealed envelope');
+replaceOnce('setError("渠道包没有返回内容。");', 'setError("备份加密失败，未导出明文数据。");', 'export explains missing sealed envelope');
 
-// 3) export: use the sealed envelope; keep the old in-page path as a fallback for a backend
-//    that could not seal (older build, or an unavailable crypto module)
+// 3) export: use only the envelope returned by the backend.
 replaceOnce('const envelope = await encryptBackup(JSON.stringify(value.payload), password);',
-  'const envelope = value?.envelope ?? await encryptBackup(JSON.stringify(value?.payload), password); /* xdpoolBackupSeal */',
-  'export uses the sealed envelope');
+  'const envelope = value.envelope; /* xdpoolBackupSeal */',
+  'export never encrypts plaintext in the renderer');
 
 // 4) import: hand the envelope over instead of decrypting it in the page
 {
@@ -67,7 +67,11 @@ replaceOnce('const envelope = await encryptBackup(JSON.stringify(value.payload),
   }
 }
 
-if (!s.includes('xdpoolBackupSeal')) log.push('WARNING: no marker in the result — anchors may have drifted');
+if (!s.includes('if (value?.envelope === void 0)')
+  || !s.includes('const envelope = value.envelope; /* xdpoolBackupSeal */')
+  || s.includes('value?.envelope ?? await encryptBackup')) {
+  throw new Error('backup export patch did not produce a fail-closed renderer path');
+}
 const backupFile = TARGET + '.orig-backup-seal';
 if (!fs.existsSync(backupFile)) fs.writeFileSync(backupFile, original);
 const changed = s !== original;

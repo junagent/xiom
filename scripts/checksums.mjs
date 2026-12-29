@@ -29,11 +29,12 @@ const write = !argv.includes('--no-write')
 function sha256File(file) {
   return createHash('sha256').update(readFileSync(file)).digest('hex')
 }
-// GitHub rewrites spaces in release asset names to dots ("XIOM Setup 1.1.4.exe" is
-// served as "XIOM.Setup.1.1.4.exe"), so the sums file must carry the download name -
-// otherwise "shasum -c SHA256SUMS.txt" complains about a missing file.
-function assetName(file) {
-  return file.split(' ').join('.')
+// The checksum utilities accept spaces in names.  For the remaining characters
+// with special meaning in their checksum format, use the escaping emitted by
+// sha256sum itself rather than changing the published filename.
+function checksumName(file) {
+  const escaped = file.replaceAll('\\', '\\\\').replaceAll('\n', '\\n')
+  return escaped === file ? file : '\\' + escaped
 }
 function hex(buf) {
   return createHash('sha256').update(buf).digest('hex')
@@ -102,10 +103,8 @@ const sumsText = [
   '# generated ' + stamp + ' by scripts/checksums.mjs',
   '# Windows:     certutil -hashfile "XIOM Setup ' + version + '.exe" SHA256',
   '# macOS/Linux: shasum -a 256 -c SHA256SUMS.txt',
-  '# names below are the GitHub download names (spaces become dots in release assets)',
-  '',
-  ...artifacts.map((a) => a.sha256 + '  ' + assetName(a.name)),
-  '',
+  '# names below are the exact published download names (spaces are preserved)',
+  ...artifacts.map((a) => a.sha256 + '  ' + checksumName(a.name)),
 ].join('\n')
 
 const manifestText = manifest

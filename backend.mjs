@@ -66,6 +66,32 @@ function sendJsonResponse(res, code, body) {
   res.end(text)
 }
 
+function backupSealFailure(rpcId) {
+  return Buffer.from(JSON.stringify({
+    type: 'server-response', rpcId,
+    result: { ok: false, error: { message: '备份加密失败，请重试。' } },
+  }))
+}
+
+/** Seal a backup.export answer without ever returning its plaintext on failure. */
+export function sealBackupExportResponse(buf, password) {
+  let parsed
+  try {
+    parsed = JSON.parse(buf.toString('utf8'))
+    const value = parsed?.result?.value
+    if (parsed?.result?.ok === false || !value || typeof value !== 'object' || value.payload === undefined) {
+      return { sealed: false, body: backupSealFailure(parsed?.rpcId) }
+    }
+    parsed.result.value = {
+      envelope: encryptBackupPayload(JSON.stringify(value.payload), password),
+      warnings: Array.isArray(value.warnings) ? value.warnings : [],
+    }
+    return { sealed: true, body: Buffer.from(JSON.stringify(parsed)) }
+  } catch {
+    return { sealed: false, body: backupSealFailure(parsed?.rpcId) }
+  }
+}
+
 export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPassword, poolHome }) {
   // The plugin reads every path from DSH_HOME, so XIOM points that variable at its own pool
   // folder (<dataDir>/pool) before the plugin loads. pool-home.mjs copies the old files there
@@ -204,24 +230,12 @@ export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPa
         const buf = Buffer.from(await response.arrayBuffer())
         // Backup sealing, response side: swap the plaintext payload for its envelope.
         if (sealPassword !== '') {
-          let sealed
-          try {
-            const parsed = JSON.parse(buf.toString('utf8'))
-            const value = parsed?.result?.value
-            if (parsed?.result?.ok !== false && value && value.payload !== undefined) {
-              parsed.result.value = {
-                envelope: encryptBackupPayload(JSON.stringify(value.payload), sealPassword),
-                warnings: Array.isArray(value.warnings) ? value.warnings : [],
-              }
-              sealed = Buffer.from(JSON.stringify(parsed))
-            }
-          } catch (e) { warn('backup seal failed, returning the pack answer unsealed:', e?.message ?? e) }
-          if (sealed !== undefined) {
-            res.setHeader('content-type', 'application/json')
-            res.setHeader('content-length', String(sealed.length))
-            res.end(sealed)
-            return
-          }
+          const sealed = sealBackupExportResponse(buf, sealPassword)
+          if (!sealed.sealed) warn('backup seal failed; refusing to return the pack answer unsealed')
+          res.setHeader('content-type', 'application/json')
+          res.setHeader('content-length', String(sealed.body.length))
+          res.end(sealed.body)
+          return
         }
         res.setHeader('content-length', String(buf.length))
         res.end(buf)

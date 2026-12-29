@@ -8,9 +8,11 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { componentPackagePaths, normalizeAsarPath } from '../scripts/make-notices.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const pkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'))
@@ -42,4 +44,31 @@ test('build.files 覆盖 main.mjs 可达的每一个本地模块', () => {
 test('main.mjs 与所有被 import 的模块都在仓库里', () => {
   assert.equal(existsSync(join(ROOT, 'main.mjs')), true)
   for (const file of listed) assert.equal(existsSync(join(ROOT, file)), true, file + ' 在清单里，但文件不存在')
+})
+
+test('SHA256SUMS.txt 保留含空格的 artifact 文件名且可由 sha256sum/shasum 校验', () => {
+  const dir = mkdtempSync(join(ROOT, '.test-checksums-'))
+  try {
+    const artifact = 'XIOM Setup 9.9.9.exe'
+    writeFileSync(join(dir, artifact), 'artifact with spaces\n')
+    execFileSync(process.execPath, [join(ROOT, 'scripts', 'checksums.mjs'), '--version', '9.9.9', '--dir', dir], { stdio: 'pipe' })
+    const sums = readFileSync(join(dir, 'SHA256SUMS.txt'), 'utf8')
+    assert.match(sums, new RegExp('  ' + artifact.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '$', 'mu'))
+    assert.match(execFileSync('sha256sum', ['-c', 'SHA256SUMS.txt'], { cwd: dir, encoding: 'utf8' }), /OK/u)
+    assert.match(execFileSync('shasum', ['-a', '256', '-c', 'SHA256SUMS.txt'], { cwd: dir, encoding: 'utf8' }), /OK/u)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('声明脚本识别 POSIX/Windows asar 路径并拒绝空组件清单', () => {
+  assert.equal(normalizeAsarPath('\\node_modules\\left-pad\\package.json'), 'node_modules/left-pad/package.json')
+  assert.deepEqual(componentPackagePaths([
+    '\\node_modules\\left-pad\\package.json',
+    'node_modules/@scope/pkg/package.json',
+  ]), ['@scope/pkg', 'left-pad'])
+  assert.throws(
+    () => componentPackagePaths(['node_modules\\left-pad\\index.js']),
+    /node_modules but no component package\.json/u,
+  )
 })

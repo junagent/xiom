@@ -108,7 +108,7 @@ function costOf(price, inputTokens, outputTokens) {
  */
 export function estimateCost({
   price = null, inputTokens = 0, maxOutputTokens = null, defaultOutputTokens = 4096,
-  costBasis = 'paid', countSubscriptionAsCost = false, guardrailCurrency = null, now = Date.now(),
+  costBasis = 'paid', countSubscriptionAsCost = false, guardrailCurrency = null, now = Date.now(), allowStale = false,
 } = {}) {
   const basis = ['paid', 'subscription', 'free'].includes(costBasis) ? costBasis : 'paid'
   if (basis !== 'paid' && countSubscriptionAsCost !== true) {
@@ -119,6 +119,9 @@ export function estimateCost({
   }
   const p = normalizePrice(price, price.priceSource ?? 'builtin')
   const staleness = priceStaleness(p, now)
+  if (staleness.stale && allowStale !== true) {
+    return { estimatedCost: null, currency: p.currency, costBasis: basis, priceSource: p.priceSource, costUnknown: true, stale: true, staleReason: staleness.reason, ageDays: staleness.ageDays === null ? null : Math.round(staleness.ageDays) }
+  }
   if (guardrailCurrency && p.currency !== guardrailCurrency) {
     return { estimatedCost: null, currency: p.currency, costBasis: basis, priceSource: p.priceSource, costUnknown: true, stale: staleness.stale, staleReason: staleness.reason, currencyMismatch: true }
   }
@@ -140,7 +143,7 @@ export function estimateCost({
  * 响应后实际成本: 按上游 usage 算; 无 usage 标 costUnknown,
  * 不用预估冒充实际。偏差 >50% 且金额非零标 overEstimate (规格 §6)。
  */
-export function actualCost({ price = null, usage = null, estimatedCost = null, costBasis = 'paid', countSubscriptionAsCost = false, now = Date.now() } = {}) {
+export function actualCost({ price = null, usage = null, estimatedCost = null, costBasis = 'paid', countSubscriptionAsCost = false, now = Date.now(), allowStale = false } = {}) {
   const basis = ['paid', 'subscription', 'free'].includes(costBasis) ? costBasis : 'paid'
   if (basis !== 'paid' && countSubscriptionAsCost !== true) {
     return { actualCost: 0, currency: price?.currency ?? null, costBasis: basis, priceSource: null, costUnknown: false, overEstimate: false }
@@ -151,10 +154,13 @@ export function actualCost({ price = null, usage = null, estimatedCost = null, c
   if (p === null || input === null || output === null) {
     return { actualCost: null, currency: p?.currency ?? null, costBasis: basis, priceSource: p?.priceSource ?? null, costUnknown: true, overEstimate: false }
   }
+  const staleness = priceStaleness(p, now)
+  if (staleness.stale && allowStale !== true) {
+    return { actualCost: null, currency: p.currency, costBasis: basis, priceSource: p.priceSource, costUnknown: true, overEstimate: false, stale: true, staleReason: staleness.reason, ageDays: staleness.ageDays === null ? null : Math.round(staleness.ageDays) }
+  }
   const actual = costOf(p, input, output)
   const over = Number.isFinite(Number(estimatedCost)) && estimatedCost !== null
     && actual > 0 && actual > Number(estimatedCost) * 1.5
-  const staleness = priceStaleness(p, now)
   return {
     actualCost: actual, currency: p.currency, costBasis: basis, priceSource: p.priceSource,
     costUnknown: false, overEstimate: over, stale: staleness.stale, staleReason: staleness.reason,

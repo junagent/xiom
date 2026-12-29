@@ -1805,7 +1805,12 @@ export function createGateway(options) {
         if (typeof item === 'string') { messages.push({ role: 'user', content: item }); continue }
         const role = item?.role ?? (item?.type === 'message' ? 'user' : undefined)
         if (role === undefined) {
-          if (item?.type === 'function_call_output') messages.push({ role: 'tool', tool_call_id: item.call_id, content: String(item.output ?? '') })
+          if (item?.type === 'function_call_output') {
+            const output = item.output
+            const content = output === undefined || output === null
+              ? '' : typeof output === 'string' ? output : JSON.stringify(output)
+            messages.push({ role: 'tool', tool_call_id: item.call_id, content })
+          }
           if (item?.type === 'function_call') {
             // A follow-up round: replay the assistant's earlier tool call so the model sees its own
             // request next to the tool result.
@@ -2263,7 +2268,20 @@ export function createGateway(options) {
         const code = up.statusCode ?? 502
         if (!streaming) {
           const chunks = []
-          up.on('data', (c) => { if (firstByteMs === null) firstByteMs = Date.now() - started; chunks.push(c) })
+          let received = 0
+          up.on('data', (c) => {
+            if (settled) return
+            if (firstByteMs === null) firstByteMs = Date.now() - started
+            received += c.length
+            if (received > MAX_REPLY_BYTES) {
+              chunks.length = 0
+              fail('the upstream answer is larger than ' + Math.round(MAX_REPLY_BYTES / 1048576)
+                + ' MiB; raise XIOM_GATEWAY_MAX_REPLY_MB only if the channel really answers that big', 502, true)
+              try { up.destroy(new Error('reply too large')) } catch { /* already gone */ }
+              return
+            }
+            chunks.push(c)
+          })
           up.on('error', (e) => fail(String(e?.message ?? e), 502, true))
           up.on('aborted', () => fail('upstream aborted the answer', 502, true))
           up.on('end', () => {
@@ -2332,6 +2350,13 @@ export function createGateway(options) {
           if (code >= 400) { buffered += raw; return }
           if (!committed) {
             buffered += raw
+            if (buffered.length > MAX_SSE_BUFFER) {
+              buffered = ''
+              fail('the upstream stream sent more than ' + Math.round(MAX_SSE_BUFFER / 1048576)
+                + ' MiB without a single SSE frame; the channel is not speaking event-stream', 502, true)
+              try { up.destroy(new Error('unframed stream')) } catch { /* already gone */ }
+              return
+            }
             if (!buffered.includes('\n\n')) return
             committed = true
             clearTimeout(timer)

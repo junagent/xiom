@@ -179,7 +179,7 @@ npm install --legacy-peer-deps
 npm run build:renderer   # 打包 react 到 renderer/vendor.js
 npm start                # 开发运行
 npm run lint             # 源码门禁：所有 .mjs 可解析、打包清单完整、文档版本一致
-npm test                 # 307 条测试（CI 实测约 9 秒，不联网、不碰账号池）
+npm test                 # 运行当前 test/*.test.mjs 集合（不联网、不碰账号池）
 npm run dist             # 安装版 → release/XIOM Setup <版本>.exe
 npm run dist:portable    # 便携版（免安装，单 exe）
 ```
