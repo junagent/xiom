@@ -1,16 +1,16 @@
 # XIOM 功能与边界说明书
 
-版本 1.4.7 · 生成于 2026-12-25 · 本文件描述**实际运行行为**，与装好版实测一致（不是愿望清单）。
+版本 1.4.7 · 生成于 2026-12-25 · 本文件描述主干代码（tag `v1.4.7`）的**实际运行行为**（不是愿望清单）；截至 2026-12-29，GitHub Releases 最新已发布安装包仍为 `v1.4.0`（`v1.4.7` 尚未构建并上传 Release exe）。
 
 ## 1. 这是什么
 
-XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿主 + 内嵌**未做侵入式修改**的上游插件 `dsh-xdpool` 3.0.7（通过构建期补丁脚本注入行为，源码保留原样、可回滚）。它把账号池里的多个渠道（TRAE、CodeArts、WorkBuddy、Qoder、Loomy、Raccoon、MiniMax、豆包…）聚合成一个 OpenAI 兼容网关，你也可以在自己的程序里直接调它。
+XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿主 + 上游插件 `dsh-xdpool` 3.0.7（原始依赖不变，构建期通过补丁脚本生成修改版运行时，可回滚）。它把账号池里的多个渠道（TRAE、CodeArts、WorkBuddy、Qoder、Loomy、Raccoon、MiniMax、豆包…）聚合成一个 OpenAI 兼容网关，你也可以在自己的程序里直接调它。
 
 | 项 | 值 |
 | --- | --- |
-| 安装目录 | `C:\Users\16400\AppData\Local\Programs\XIOM\XIOM.exe` |
-| 安装包 | `release\XIOM Setup 1.4.7.exe`（NSIS，可选安装目录；字节数与 SHA256 见发布页 `SHA256SUMS.txt`） |
-| 便携包 | `release\XIOM-Portable-1.4.7.exe`（`npm run dist:portable` 产出，单文件免安装） |
+| 安装目录 | `%LOCALAPPDATA%\Programs\XIOM\XIOM.exe` |
+| 安装包 | `release\XIOM Setup 1.4.7.exe`（NSIS，可选安装目录；需本地构建，当前 GitHub Releases 最新已发布为 `v1.4.0`） |
+| 便携包 | `release\XIOM-Portable-1.4.7.exe`（`npm run dist:portable` 产出，单文件免安装；当前 GitHub Releases 最新已发布为 `v1.4.0`） |
 | 界面端口 | `http://127.0.0.1:8325`（默认；被占则顺延，见 §6.15） |
 | 网关端口 | `127.0.0.1:8326`（OpenAI 兼容；被占则自动换端口并在面板与自检里说明，见 §6.15） |
 | 池子内部 relay | `127.0.0.1:8331`（由宿主分配，仅本进程内部使用，不要对外暴露） |
@@ -158,7 +158,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 流式调用只学到 token 与延迟；「支持工具 / 只推理」这两个能力标记来自**非流式**答复（上游每帧会重复发完整工具名，流式解析故意保守，不去猜）。
 - 体检失败**一次**即进 10 分钟冷却（真实调用要连续失败两次才冷却）：体检是一次刻意的测量，不该等第二次证据。
 - 思考挡位在**不受支持时会静默退化**：上游对不认识的 `reasoning_effort` 不报错，只回落到它自己的默认值（实测 `zzz-nonsense` 与不传几乎一致）。所以 XIOM 只转发有依据的挡位，不去猜。
-- 账本按天一个文件、保留 30 天；模型目录与账本都是本机明文文件，不加密（里面没有凭据）。
+- 账本按天一个文件、保留 30 天（Pro 保留 10 年）；模型目录与账本都是本机明文文件，不加密（里面没有凭据）。
 - 请求体上限 **32 MiB**（`XIOM_GATEWAY_MAX_BODY_MB` 可改）：超过的请求立刻回 `413`，说清上限与怎么调，不会把进程顶住、也不会被转发给上游。`GET /health` 的 `limits.maxBodyBytes` 公布当前值（字节）。
 - 回包也有上限：非流式 **64 MiB**（`XIOM_GATEWAY_MAX_REPLY_MB` 可改，超出回 `502`），流式缓冲与模型列表/体检回包各 **8 MiB**。转发请求时不带客户端的 `accept-encoding`（上游因此不会回 gzip），重建过的流式应答不转发上游的 `content-length`。
 - 非流式请求有 120 秒的「整段回答」上限（超时即 504）：如果要让模型写很长的非流式内容，请改用流式，或调大 `XIOM_GATEWAY_NONSTREAM_MS`。
@@ -186,7 +186,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 | `%APPDATA%\XIOM\xiom\logs\xiom-YYYY-MM-DD.log` | 运行日志（保留 7 天，密钥已脱敏） | 宿主 |
 | `%APPDATA%\XIOM\xiom\snapshots\<fileId>\*.json` | 配置快照（每个含 full content + sha256） | 宿主（`snapshot.mjs`） |
 | `<桌面>\XIOM-诊断-YYYYMMDD-HHMMSS.zip` | 诊断包（脱敏，见 3.3） | 宿主按需生成 |
-| `%APPDATA%\XIOM\xiom\usage\usage-YYYY-MM-DD.jsonl` | 用量账本，一天一个文件，每行一次调用（无对话正文），保留 30 天 | 宿主（`usage.mjs`） |
+| `%APPDATA%\XIOM\xiom\usage\usage-YYYY-MM-DD.jsonl` | 用量账本，一天一个文件，每行一次调用（无对话正文），保留 30 天（Pro 保留 10 年） | 宿主（`usage.mjs`） |
 | `%APPDATA%\XIOM\xiom\catalog.json` | 模型能力目录：实测延迟、成功/失败数、工具/只推理标记、别名/收藏/隐藏、冷却截止 | 宿主（`catalog.mjs`） |
 | `%APPDATA%\XIOM\xiom\pool\.xdpool\aggregate.json` | 聚合渠道 store：路由链、API Key、中继端口 | 池子 |
 | `%APPDATA%\XIOM\xiom\pool\channel-pack\state.json` | 账号索引（每个账号含各自 `expiresAt`） | channel-pack（XIOM **只读**，见 6.10） |
@@ -333,7 +333,7 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 | `gateway-anthropic.mjs`（约 286 行） | Anthropic Messages 的全部翻译（请求体、工具、stop_reason、流式事件、reasoning 兜底），通过 `createAnthropicTranslator(deps)` 显式注入依赖 |
 | `logging.mjs`（约 100 行） | 按天日志、7 天保留、`registerSecret` + 脱敏 |
 
-拆分原则：**只拆能显式注入依赖的层**。`/v1/responses` 与 `responseStore`、`chatStream`、`trace` 互相咬合，硬拆会把共享状态复制成两份 bug，所以留在原处。`npm test` 的 125 条用例（含四协议形状/流式/工具/错误面/授权与额度/账本窗口与报表）是拆分的验收标准。
+拆分原则：**只拆能显式注入依赖的层**。`/v1/responses` 与 `responseStore`、`chatStream`、`trace` 互相咬合，硬拆会把共享状态复制成两份 bug，所以留在原处。`npm test` 的 307 条用例（含四协议形状/流式/工具/错误面/授权与额度/账本窗口与报表）是拆分的验收标准。
 
 ### 6.17 授权与 Pro（1.2.0 起，1.3.0 补实闸门）
 
@@ -368,7 +368,7 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 
 ## 7. 对上游的改造（全部在构建期脚本里，源码可回滚）
 
-`npm run strip`（= `predist`，17 个脚本按序执行，全部幂等、支持 `--dry`、写前备份 `*.orig-*`）：
+`npm run strip`（= `predist`，19 个脚本按序执行：前 18 个为补丁脚本，全部幂等、支持 `--dry`、写前备份 `*.orig-*`；最后 1 个为打包前校验脚本）：
 
 | 脚本 | 作用 |
 | --- | --- |
@@ -389,6 +389,8 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 | `patch-app-icon.mjs` | 侧栏品牌图标换成应用图标 `/icon.png` |
 | `patch-brand-icon-only.mjs` | 侧栏品牌区整块置空（品牌只在顶栏） |
 | `patch-remove-rail-links.mjs` | 移除无意义的「侧栏入口」开关（插件面向宿主、XIOM 里没有对象的功能） |
+| `patch-rename-dashboard.mjs` | 将上游「数据看板」重命名为「渠道明细」，并在副标题与提示中注明仅内存、重启清零，指向顶栏「用量」长周期账本 |
+| `verify-community-clean.mjs` | **校验脚本**（打包前闸门）：检查上游 `client.js` 与 `assets/` 是否已移除交流群、点 Star、侧栏入口、侧栏品牌块与群二维码，命中即中止打包 |
 
 ## 8. 构建与验收
 
@@ -396,7 +398,7 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 ```
 npm run build:src                 # = node scripts/build-from-source.mjs
 ```
-它内部按顺序执行：`npm ci --legacy-peer-deps` → 检查/补拉 Electron 二进制 → `npm run strip` → `node --test test/*.test.mjs`（125 例）→ `scripts/scan-secrets.mjs` → `electron-builder --win --dir` → `scripts/make-notices.mjs`（必须吃预打包的 asar）→ `electron-builder --win nsis portable` → `scripts/checksums.mjs`。实测干净树约 10 分钟。
+它内部按顺序执行：`npm ci --legacy-peer-deps` → 检查/补拉 Electron 二进制 → `npm run strip` → `node --test test/*.test.mjs`（307 例）→ `scripts/scan-secrets.mjs` → `electron-builder --win --dir` → `scripts/make-notices.mjs`（必须吃预打包的 asar）→ `electron-builder --win nsis portable` → `scripts/checksums.mjs`。实测干净树约 10 分钟。
 
 只重打包（跳过依赖安装，node_modules 已就绪时）：
 ```
@@ -408,7 +410,6 @@ env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec
 ```
 node scripts\checksums.mjs
 ```
-env 需要：`PATH`（含 `C:\Program Files\nodejs`）、`SystemRoot`、`ComSpec`、`windir`、`USERPROFILE`、`APPDATA`、`LOCALAPPDATA`、`TEMP`、`ELECTRON_MIRROR`、`ELECTRON_BUILDER_BINARIES_MIRROR`、`npm_config_cache`。实测：只做安装包约 190 秒；同时做 `nsis` + `portable` 约 415 秒（产物 `release\XIOM Setup <版本>.exe` 约 130 MB、`release\XIOM-Portable-<版本>.exe` 约 117 MB）。
 
 静默安装并核对包内容（asar 路径**不带**前导反斜杠）：
 ```

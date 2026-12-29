@@ -11,7 +11,7 @@
 Point any client that accepts a custom base URL at it (Cherry Studio, Cline, Cursor, Claude Code, Open WebUI, your own scripts). It handles per-channel rate limiting by rotating accounts, circuit-breaks dead channels, and keeps a per-call usage ledger.
 
 - **Local only.** The gateway binds to loopback. Nothing is proxied through us, and there is no account to create.
-- **Free tier is not crippled.** Unlimited use, no time limit. Pro ($7 / $56 / $98 / $210 equivalent, billed in CNY) only lifts scale limits: routes per chain, upstream count, concurrent keys, LAN sharing, ledger retention.
+- **Free tier is not crippled.** Unlimited use, no time limit. Pro is a single buyout (¥49 / ~$7 equivalent, lifetime license with 12 months of updates) that only lifts scale limits: routes per chain, upstream count, concurrent keys, LAN sharing, ledger retention.
 - **Offline license.** Pro is an Ed25519-signed string you paste in. Verification happens on your machine with a bundled public key — no activation server that can be shut down.
 
 ```bash
@@ -29,7 +29,7 @@ curl http://127.0.0.1:8326/v1/models -H "Authorization: Bearer <your-master-key>
 
 **把你在各家平台上能用的模型，变成一个本机的 OpenAI / Anthropic 兼容端点。**
 
-XIOM 是一个 Windows 桌面应用：它把本机已登录的账号和你怎么配的 API Key 汇成一张模型表，
+XIOM 是一个 Windows 桌面应用：它把本机已登录的账号和你自己配的 API Key 汇成一张模型表，
 然后在 `http://127.0.0.1:8326/v1` 上对外提供 Chat Completions、Responses、Anthropic Messages 三种协议 —— 
 任何支持自定义 baseURL 的客户端（Cherry Studio、Cline、Claude Code、Open WebUI、自写脚本）都能直接接进来，
 限流自动换号、死渠道自动熔断、用量逐次记账。
@@ -179,7 +179,7 @@ npm install --legacy-peer-deps
 npm run build:renderer   # 打包 react 到 renderer/vendor.js
 npm start                # 开发运行
 npm run lint             # 源码门禁：所有 .mjs 可解析、打包清单完整、文档版本一致
-npm test                 # 277 条测试（约 11 秒，不联网、不碰账号池）
+npm test                 # 307 条测试（CI 实测约 9 秒，不联网、不碰账号池）
 npm run dist             # 安装版 → release/XIOM Setup <版本>.exe
 npm run dist:portable    # 便携版（免安装，单 exe）
 ```
@@ -233,8 +233,8 @@ XIOM 自有代码以 **MIT** 许可发布（见 [`LICENSE`](LICENSE)），Copyri
 本项目的运行依赖两个上游（均为 MIT，声明随安装包发布）：
 
 - **XD Pool**（[XDTrees/dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)）—— 账号池、渠道登录、模型聚合。
-  随包分发的 `dsh-xdpool` 运行时文件是**修改版**（打包前由 `scripts/strip-community.mjs` 与
-  `scripts/patch-*.mjs` 生成），修改范围与理由写在 `THIRD-PARTY-NOTICES.txt` 第一节。
+  原始依赖不变，构建期通过补丁脚本生成修改版运行时（`scripts/strip-community.mjs` 与
+  `scripts/patch-*.mjs`），修改范围与理由写在 `THIRD-PARTY-NOTICES.txt` 第一节。
 - **channel-pack**（Jet，[deepseek-harness-codearts](https://gitee.com/iJetLi/deepseek-harness-codearts)）—— 渠道适配层，原样拷贝。
 
 XIOM 是独立桌面应用，**不是** XD Pool 的官方版本，也未获其背书。
