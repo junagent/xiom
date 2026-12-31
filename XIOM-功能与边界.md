@@ -89,12 +89,13 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 
 ### 3.3 诊断包（出问题时给维护者看的东西）
 
-「自检」面板左上角有一个「诊断包」按钮，托盘里也有「生成诊断包（发给维护者前先看一眼）」。点一下会在桌面写出 `XIOM-诊断-YYYYMMDD-HHMMSS.zip`，大约 12 个文件、15 KB：
+「自检」面板左上角有一个「诊断包」按钮，托盘里也有「生成诊断包（发给维护者前先看一眼）」。点一下会在桌面写出 `XIOM-诊断-YYYYMMDD-HHMMSS.zip`，大约 13 个文件、15 KB：
 
 | 文件 | 内容 |
 | --- | --- |
 | `manifest.json` | 产品名/版本、系统、Electron 与 Node 版本、生成时间、打包了哪些文件 |
 | `README.txt` | 这份包是什么、里面**没有**明文密钥、建议先自己解压看一眼 |
+| `troubleshoot.md` | 与 `GET /xiom/troubleshoot` 同源的结构化排查报告（自检、最近熔断事件、脱敏配置摘要），解压即读；`writeBundle` 自动内嵌 |
 | `health.json` / `selfcheck.json` | 网关 `/health` 与自检八项的原始结果（上游不可达时也照实记录） |
 | `settings.json` / `keys.json` / `upstreams.json` / `catalog.json` / `context.json` | 本机配置的**脱敏**副本 |
 | `ledger.json` | 最近 200 条用量记录 |
@@ -103,6 +104,33 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 **脱敏规则**（这是重点，不是承诺）：键名像密钥的（`key`/`secret`/`token`/`password`/`credential`/`cookie`/`authorization`/`apikey`）一律只留**前 4 位 + 后 4 位**，短的直接四个点；`dpapi:v1:` 密文同样只留首尾；日志里 `key xxx`、`Bearer xxx`、`xiom-xxx` 形状的串被整体打码；机器路径里的用户名替换成 `<home>`。包内**没有**凭据原文、没有网关卡密文全文、没有本机用户名。
 
 生成接口是 `POST /xiom/diagnostics`（需要 UI token，见 6.5），参数 `{ "includeLogs": false }` 可以不打包日志（默认打包）。
+### 3.4 AI 友好排查报告
+
+自检面板标题栏的「排查报告」按钮调用 `GET /xiom/troubleshoot`（需要 UI token），返回一段纯文本，可直接贴给 AI 或 Issue：
+
+- `# XIOM 排查报告` + 版本与生成时间（UTC ISO）；
+- `## 自检（N 项，异常 M 项）`：每项一行 `序号. [正常|异常|跳过] 标题：说明`，还没跑过自检时写明「还没有跑过自检」；
+- `## 最近熔断事件（K 条）`：最近 30 条渠道级/模型级熔断（`/health` 只给最近 10 条），每条为 `- 时间 渠道|模型 X 熔断，冷却 S 秒；原因：…`；
+- `## 配置摘要（已脱敏）`：端口、网关状态与统计、上游摘要、路由诊断、六个别名的护栏摘要，经 `maskDeep` 后以 JSON 输出。
+
+同一份报告（同一个数据源 `troubleshootInput`）会自动写成 `troubleshoot.md` 放进诊断包 zip 根目录，并列入 `manifest.json` 的 `files`。
+
+整段文本最后再过一遍 `scrubText` 与 `shortenPath`：键名像密钥的只留首尾各 4 位、`key xxx`/`Bearer xxx`/`xiom-xxx` 形状的串打码、本机用户名路径替换成 `<home>`。报告里不会出现网关主密钥明文。
+
+### 3.5 客户端一键配置（自检面板 →「客户端配置」）
+
+`GET /xiom/clients` 返回每个客户端的接入方案（当前网关地址、主密钥、模型留空表示由客户端自选）；`POST /xiom/clients/apply`（body `{ "id": "<客户端 id>" }`）执行写入。
+
+| 客户端 id | 名称 | 写入方式 | 目标文件 |
+| --- | --- | --- | --- |
+| `claude-code` | Claude Code | 合并 JSON 的 `env`：`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`（未指定模型不写 `ANTHROPIC_MODEL`），其余键原样保留 | `~/.claude/settings.json` |
+| `codex` | Codex CLI | 在文件最前面写入标记块 `# >>> xiom gateway >>>` … `# <<< xiom gateway <<<`：顶层 `model_provider = "xiom"`、可选 `model`，`[model_providers.xiom]` 的 `name` / `base_url` / `env_key = "XIOM_API_KEY"` / `wire_api = "responses"`；旧的同名顶层键与旧 `[model_providers.xiom]` 表会被清掉，用户其他表保留；密钥不写进 TOML，预览会提示把网关密钥放进环境变量 `XIOM_API_KEY` | `~/.codex/config.toml` |
+| `aider` | Aider | 标记块内 `openai-api-base`、`openai-api-key`、可选 `model: openai/<模型>`；旧的同名顶层键被替换 | `~/.aider.conf.yml` |
+| `opencode` | OpenCode | 合并 JSON：`provider.xiom` 写入 `npm: "@ai-sdk/openai-compatible"`、`name: "XIOM"`、`options.baseURL` / `options.apiKey`、`models.<模型>`，顶层 `model` 设为 `xiom/<模型>`（默认 `xiom/xiom/auto`）；其他 provider、`$schema`、主题与用户已有模型保留 | `~/.config/opencode/opencode.json` |
+| `cline` / `continue` / `cursor` / `cherry-studio` / `open-webui` | 对应客户端 | 只读片段：界面里照着填 Base URL、API Key、模型名，不写磁盘 | — |
+
+写入规则：写前把原文件原样复制为 `<文件>.xiom-backup-YYYYMMDD-HHmmss`（本地时间，同一秒内重复写入顺延为 `-1`、`-2`…，不覆盖旧备份）；目标目录不存在时自动创建；写入先落同目录临时文件再改名替换（写到一半中断不会留下半截配置）；重复执行同一配置字节一致（幂等）。Aider 只清理顶格的同名键，缩进在其他映射下的 `model:` 原样保留。拒绝写入且不落盘、不留备份的情况：未知客户端 id、该客户端只读、当前网关没有可用密钥、密钥含换行、Claude Code 的现有 `settings.json` 或 OpenCode 的现有 `opencode.json` 不是合法 JSON（错误信息写明「不是合法 JSON」，原文件不动）。
+
 ## 4. 边界与已知限制（重要，请先读）
 
 ### 4.1 向量接口
@@ -216,9 +244,11 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 
 ### 6.6 用量账本（顶栏「用量」）
 每一次真正打到上游的调用落一行账：时间、接口路径、模型、渠道、密钥标签、状态、总耗时、首字节、输入/输出 token、其中**推理 token** 与**缓存命中 token**、是否流式/是否被中止、错误摘要。落在 `usage/usage-YYYY-MM-DD.jsonl`（按天一个文件；**免费版保留 30 天**，Pro 保留 3650 天，超出按当前窗口自动修剪），**不落对话正文**——这台机器上的账本只回答「谁花了多少」，不该变成聊天记录。
+- 面板长列表分批渲染：「归因」先显示 14 项、「最近调用」先显示 12 条，其余点「显示更多」追加（每次 +30 / +40），重新载入回到首屏；模型目录同理（首屏 60 行，每次 +60）。点开一条调用记录的详情里有「决策说明」，即账本 `routeTrace.routeSummary` 的中文内容。
 - 面板：7 天 / 30 天切换；（Pro 另有「导出报表」，把当前窗口压成一份 Markdown：总览 / 按模型 / 按渠道 / 按天，见 6.17）；调用数、失败数、成功率、入/出 token、其中推理 token、缓存命中 token、**解码速率（tok/s）**、平均首字节与全程；按「模型 / 密钥 / 渠道 / 接口」四种口径归因（每行也带 tok/s）；按天列表；最近调用；「导出 CSV」（12 列，直接落到下载文件夹，同名自动加 ` (1)`）。
 - 解码速率的算法：`(输出 token) ÷ (总耗时 − 首字节)`，只统计首字节之后至少 200ms 的样本 —— 40ms 吐出 12 个 token 是测量误差，不是「三百 tok/s 的神模型」。样本不足时显示 `—`，不编数字。
 - 和侧栏「渠道明细」的分工：那一页是上游自己的内存统计（最近 2000 次，重启清零，带区域视图与「重试成功」），本页是**落盘 30 天的权威账本**（按密钥与协议归属、含未到上游就被拒的 401/429、可导出）。两者都留着：短窗口排查看「渠道明细」，算账与追责任看「用量」。
+- 路由轨迹：别名调用的响应带 `x-xiom-selected-model`、`x-xiom-selected-channel`、`x-xiom-degraded`、`x-xiom-alias` 与纯 ASCII 的 `x-xiom-route-summary`（`alias=…; selected=…; channel=…; score=…; candidates=N; skipped=cooling:2,over_budget:1; attempts=…; degraded=…; error=…`）；账本同一行的 `routeTrace.routeSummary` 保存中文说明：选中渠道与得分、各跳过原因的中文计数（冷却中、超出预算、付费兜底关闭、价格未知等）、尝试次数、是否降级、错误码人话。
 - 不计入账本：`/health`、`/v1/models` 这类不产生 token 的读接口。
 - 已知边界：token 数从上游响应里读（`usage` 块，含嵌套的 `prompt_tokens_details.cached_tokens` 与 `completion_tokens_details.reasoning_tokens`；也认 `prompt_cache_hit_tokens`、`cache_read_input_tokens`），有些渠道流式末尾不给 usage，这类行 token 记 0 而不是去猜。`/v1/chat/completions` 的**流式**调用只学到 token 与延迟，学不到「是否支持工具」。
 

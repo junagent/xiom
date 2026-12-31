@@ -13,12 +13,13 @@ import { createGateway } from './gateway.mjs'
 import { createSnapshots, defaultFiles } from './snapshot.mjs'
 import { createUsage } from './usage.mjs'
 import { createCatalog, withChannelState } from './catalog.mjs'
-import { createRoutingConfig, routingDiagnosticsSummary, INTENT_ALIASES, RISK_TAGS } from './routing-config.mjs'
+import { createRoutingConfig, routingDiagnosticsSummary, guardrailSummary, effectiveGuardrailsOf, INTENT_ALIASES, RISK_TAGS } from './routing-config.mjs'
 import { ALIAS_CARDS, auditToCsv, auditToMarkdown, autoEnableConfirmText, channelView, securityPosture, verifyDecision } from './channel-health.mjs'
 import { createAccounts, refreshOutcome, waitForExpiry } from './accounts.mjs'
 import { ensurePoolHome } from './pool-home.mjs'
 import { createUpstreams } from './upstreams.mjs'
-import { collectLogs, jsonEntry, readmeText, writeBundle } from './diagnostics.mjs'
+import { collectLogs, ensureTroubleshoot, jsonEntry, readmeText, writeBundle, troubleshootReport } from './diagnostics.mjs'
+import { listClients, clientPlan, applyClient } from './clients.mjs'
 import { createLogging } from './logging.mjs'
 /* Pro 授权：license.mjs 是纯算法，pro.mjs 才是把它接进 XIOM 的那一层。
    免费版功能不阉割，Pro 解锁的是「团队 / 规模化」那几位（见 FEATURES）。 */
@@ -201,6 +202,8 @@ let tray = null
 let backend = null
 let gateway = null
 let diagnosticsBundle = null
+/* 最近一次 /xiom/selfcheck 的结果行，排查报告直接复用，不重复探测。 */
+let lastSelfcheck = null
 // Rolling config snapshots (see snapshot.mjs): the aggregate, the channel-pack account index and
 // the per-channel usage table cannot be rebuilt once a plugin write replaces them.
 let snapshots = null
@@ -1102,7 +1105,8 @@ async function boot() {
         : ('免费版 —— 现有功能全部可用；局域网共享、上游/密钥不限、路由链不限、账本导出等 ' + String(Object.keys(FEATURE_LABELS).length) + ' 项属于 Pro' + chainText),
       fix: null })
     const failed = checks.filter((c) => c.ok !== true && c.skipped !== true)
-    return json(res, 200, { ok: failed.length === 0, at: Date.now(), checks,
+    lastSelfcheck = { at: Date.now(), checks: checks.map((c) => ({ id: c.id, title: c.title, ok: c.ok === true, skipped: c.skipped === true, detail: String(c.detail ?? '') })) }
+    return json(res, 200, { ok: failed.length === 0, at: lastSelfcheck.at, checks,
       summary: { accounts: total, accountsLive: live, upstreams: up, gateway: gwOn, tier: entitlement.ok ? 'pro' : 'free',
         keys: extraKeys + (gateway !== null && gateway.state.key !== '' ? 1 : 0) } })
   }})
@@ -1365,6 +1369,25 @@ async function boot() {
     return json(res, 200, { ok: true, poolWarm: answer })
   }})
 
+  /* 排查报告的数据源：/xiom/troubleshoot 与诊断包内嵌的 troubleshoot.md 共用这一份，避免两处口径漂移。 */
+  const troubleshootInput = (at = Date.now()) => {
+    const snap = lastSelfcheck ?? { at, checks: [] }
+    const rcfg = routingConfig === null ? null : routingConfig.get()
+    return {
+      version: app.getVersion(),
+      at,
+      checks: snap.checks,
+      breakerEvents: gateway === null || typeof gateway.breakerEvents !== 'function' ? [] : gateway.breakerEvents(),
+      config: {
+        ports: { ui: ws.port, gateway: gateway === null ? null : gateway.state.port, relay: (relay && relay.port) || RELAY_PORT },
+        gateway: { enabled: gateway !== null && gateway.state.enabled === true, host: gateway === null ? '' : gateway.state.host, stats: gateway === null ? {} : gateway.state.stats },
+        upstreams: upstreams === null ? null : upstreams.summary(),
+        routing: rcfg === null ? null : routingDiagnosticsSummary(rcfg),
+        guardrails: rcfg === null ? null : Object.fromEntries(INTENT_ALIASES.map((n) => ['xiom/' + n, guardrailSummary(effectiveGuardrailsOf(rcfg, { alias: n }))])),
+      },
+    }
+  }
+
   /* ---- 诊断包 -----------------------------------------------------------------------------
      Support without this costs a week of "please send me your logs". Every input already sits on
      disk; the bundle gathers it, masks it on the way in (diagnostics.mjs), and drops one zip on the
@@ -1397,16 +1420,19 @@ async function boot() {
       try { for (const row of collectLogs(logDir())) entries.push(row) }
       catch (e) { entries.push({ name: 'logs/README.txt', text: '读取日志失败：' + String(e?.message ?? e) }) }
     }
+    /* 根目录内嵌的 troubleshoot.md 与 /xiom/troubleshoot 同源：八项自检 + 最近熔断事件 + 脱敏配置摘要。 */
+    const report = ensureTroubleshoot([], troubleshootInput(at.getTime()))
     const manifest = {
       product: 'XIOM', version: app.getVersion(), at: at.toISOString(),
       platform: process.platform, arch: process.arch,
       electron: process.versions.electron, node: process.versions.node,
       includeLogs: wanted.includeLogs !== false,
-      files: entries.map((row) => row.name),
+      files: ['manifest.json', 'README.txt', ...report.map((row) => row.name), ...entries.map((row) => row.name)],
     }
     const all = [
       jsonEntry('manifest.json', manifest, { mask: false }),
       { name: 'README.txt', text: readmeText(stamp) },
+      ...report,
       ...entries,
     ]
     const file = join(app.getPath('desktop'), 'XIOM-诊断-' + stamp + '.zip')
@@ -1626,6 +1652,41 @@ async function boot() {
     try {
       const written = await makeDiagnostics({ includeLogs: patch.includeLogs !== false })
       return json(res, 200, { ok: true, file: written.file, bytes: written.bytes, entries: written.entries })
+    } catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+  /* 一键生成 AI 友好的排查报告：最近一次自检 + 最近熔断事件 + 脱敏配置摘要，纯文本直接贴给 AI/Issue。
+     只读、不写盘；未跑过自检时自检段为空，不在这里重复探测（避免一次 GET 触发中继修复等副作用）。 */
+  ws.register({ kind: 'exact', path: '/xiom/troubleshoot', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    try {
+      const report = troubleshootReport(troubleshootInput())
+      res.writeHead(200, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' })
+      return res.end(report)
+    } catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+  /* 主流客户端一键配置：GET 给出每个客户端的合并结果预览，POST apply 先按时间戳备份再写入。
+     密钥只回给持有本窗口 UI token 的调用方；写入目标是用户目录下的客户端配置文件，不在主配置里动任何东西。 */
+  const clientCtx = () => ({
+    baseUrl: 'http://127.0.0.1:' + String(gateway === null ? GATEWAY_PORT : gateway.state.port),
+    apiKey: gateway !== null && gateway.state.enabled === true ? gatewayKey : '',
+    model: '',
+  })
+  ws.register({ kind: 'exact', path: '/xiom/clients', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'GET') return json(res, 405, { error: 'method not allowed' })
+    try { return json(res, 200, { ok: true, clients: listClients().map((c) => clientPlan(c.id, clientCtx())) }) } catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+  ws.register({ kind: 'exact', path: '/xiom/clients/apply', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    try {
+      const result = applyClient(patch?.id, clientCtx())
+      return json(res, result.ok === true ? 200 : 400, result)
     } catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
   }})
 

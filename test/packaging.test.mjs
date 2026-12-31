@@ -46,7 +46,7 @@ test('main.mjs 与所有被 import 的模块都在仓库里', () => {
   for (const file of listed) assert.equal(existsSync(join(ROOT, file)), true, file + ' 在清单里，但文件不存在')
 })
 
-test('SHA256SUMS.txt 保留含空格的 artifact 文件名且可由 sha256sum/shasum 校验', () => {
+test('SHA256SUMS.txt 保留含空格的 artifact 文件名且可由 sha256sum/shasum 校验', (t) => {
   const dir = mkdtempSync(join(ROOT, '.test-checksums-'))
   try {
     const artifact = 'XIOM Setup 9.9.9.exe'
@@ -54,8 +54,25 @@ test('SHA256SUMS.txt 保留含空格的 artifact 文件名且可由 sha256sum/sh
     execFileSync(process.execPath, [join(ROOT, 'scripts', 'checksums.mjs'), '--version', '9.9.9', '--dir', dir], { stdio: 'pipe' })
     const sums = readFileSync(join(dir, 'SHA256SUMS.txt'), 'utf8')
     assert.match(sums, new RegExp('  ' + artifact.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '$', 'mu'))
-    assert.match(execFileSync('sha256sum', ['-c', 'SHA256SUMS.txt'], { cwd: dir, encoding: 'utf8' }), /OK/u)
-    assert.match(execFileSync('shasum', ['-a', '256', '-c', 'SHA256SUMS.txt'], { cwd: dir, encoding: 'utf8' }), /OK/u)
+    /* Windows 默认没有 shasum（Perl），很多环境也没有 sha256sum：有哪个用哪个验，
+       两个都没有时只跳过外部复核，清单格式断言已经在上面跑过。 */
+    const verifiers = [
+      ['sha256sum', ['-c', 'SHA256SUMS.txt']],
+      ['shasum', ['-a', '256', '-c', 'SHA256SUMS.txt']],
+    ]
+    let checked = 0
+    for (const [cmd, args] of verifiers) {
+      let output
+      try {
+        output = execFileSync(cmd, args, { cwd: dir, encoding: 'utf8', stdio: 'pipe' })
+      } catch (error) {
+        if (error?.code === 'ENOENT') continue
+        throw error
+      }
+      assert.match(output, /OK/u)
+      checked += 1
+    }
+    if (checked === 0) t.skip('本机没有 sha256sum 或 shasum，仅校验了清单格式')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

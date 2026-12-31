@@ -85,6 +85,8 @@
       "backend.mjs",
       "repair-accounts.mjs",
       "gateway.mjs",
+      "sse.mjs",
+      "clients.mjs",
       "prices.mjs",
       "routing-config.mjs",
       "routing.mjs",

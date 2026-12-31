@@ -109,7 +109,7 @@ test('writeBundle 落盘，包内文件能被标准库解出来', async () => {
   ], { when: new Date('2026-12-05T10:00:00Z') })
   assert.equal(written.file, file)
   assert.ok(written.bytes > 0)
-  assert.deepEqual(written.entries.map((e) => e.name), ['manifest.json', 'README.txt'], '包里的路径不带反斜杠')
+  assert.deepEqual(written.entries.map((e) => e.name), ['manifest.json', 'README.txt', 'troubleshoot.md'], '包里的路径不带反斜杠，根目录自动内嵌排查报告')
   const bytes = readFileSync(file)
   assert.equal(bytes.length, written.bytes)
   assert.ok(bytes.includes(Buffer.from('manifest.json', 'utf8')))

@@ -134,6 +134,21 @@ export function createAnthropicTranslator(deps) {
     try { const parsed = JSON.parse(String(raw)); return parsed != null && typeof parsed === 'object' ? parsed : {} } catch { return {} }
   }
 
+  /* Anthropic 客户端按 cache_read_input_tokens / cache_creation_input_tokens 统计 Prompt Caching 命中；
+     上游 chat/completions 把它们放在 prompt_tokens_details.cached_tokens 或顶层同名字段里，这里统一映射，
+     不把缓存命中悄悄算成「全部新输入」。 */
+  function anthropicUsage(raw) {
+    const u = raw && typeof raw === 'object' ? raw : {}
+    const details = (u.prompt_tokens_details && typeof u.prompt_tokens_details === 'object') ? u.prompt_tokens_details : {}
+    const cached = Number(details.cached_tokens ?? u.cache_read_input_tokens ?? u.prompt_cache_hit_tokens ?? 0)
+    const created = Number(u.cache_creation_input_tokens ?? details.cache_creation_tokens ?? 0)
+    return {
+      input_tokens: Number(u.prompt_tokens ?? u.input_tokens ?? 0) || 0,
+      output_tokens: Number(u.completion_tokens ?? u.output_tokens ?? 0) || 0,
+      cache_read_input_tokens: Number.isFinite(cached) && cached > 0 ? Math.round(cached) : 0,
+      cache_creation_input_tokens: Number.isFinite(created) && created > 0 ? Math.round(created) : 0,
+    }
+  }
   function responseFromChat(completion, body, id, selectedModel = null) {
     const choice = completion?.choices?.[0]
     const message = choice?.message ?? {}
@@ -154,10 +169,7 @@ export function createAnthropicTranslator(deps) {
       id, type: 'message', role: 'assistant', model: selectedModel ?? body.model, content,
       stop_reason: anthropicStopReason(choice?.finish_reason, calls.length > 0),
       stop_sequence: null,
-      usage: {
-        input_tokens: Number(completion?.usage?.prompt_tokens ?? completion?.usage?.input_tokens ?? 0),
-        output_tokens: Number(completion?.usage?.completion_tokens ?? completion?.usage?.output_tokens ?? 0),
-      },
+      usage: anthropicUsage(completion?.usage),
     }
   }
 
@@ -223,10 +235,7 @@ export function createAnthropicTranslator(deps) {
       for (const state of open) send('content_block_stop', { index: state.index })
       send('message_delta', {
         delta: { stop_reason: anthropicStopReason(finishReason, sawTool), stop_sequence: null },
-        usage: {
-          input_tokens: Number(usage?.prompt_tokens ?? usage?.input_tokens ?? 0),
-          output_tokens: Number(usage?.completion_tokens ?? usage?.output_tokens ?? 0),
-        },
+        usage: anthropicUsage(usage),
       })
       send('message_stop', {})
       res.end()

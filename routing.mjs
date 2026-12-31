@@ -63,7 +63,7 @@ export function createCandidateCache({ ttlMs = 30000, now = Date.now } = {}) {
   }
 }
 
-const SKIP = {
+export const SKIP = Object.freeze({
   hidden: 'hidden',
   cooling: 'cooling',
   unhealthy: 'unhealthy',
@@ -77,7 +77,9 @@ const SKIP = {
   vision: 'vision_unverified',
   jsonSchema: 'json_schema_unverified',
   verifyExpired: 'verification_expired',
-}
+  downgradeDisabled: 'downgrade_disabled',
+  belowDowngradeFloor: 'below_downgrade_floor',
+})
 
 const IMAGE_PART_TYPES = new Set(['image', 'image_url', 'input_image'])
 
@@ -368,13 +370,13 @@ export function planAliasCandidates(candidates, opts = {}) {
     const maxTier = Math.max(...tiered.map((c) => c.qualityTier))
     if (aliasConfig.allowDowngrade === false) {
       pool = tiered.filter((c) => c.qualityTier === maxTier)
-      for (const c of tiered) if (c.qualityTier !== maxTier) extraSkipped.push({ id: c.id, channel: c.channel ?? '', reason: 'downgrade_disabled' })
+      for (const c of tiered) if (c.qualityTier !== maxTier) extraSkipped.push({ id: c.id, channel: c.channel ?? '', reason: SKIP.downgradeDisabled })
     } else {
       const minTier = Number.isFinite(Number(aliasConfig.downgradeMinTier)) ? Number(aliasConfig.downgradeMinTier) : 1
       const above = tiered.filter((c) => c.qualityTier >= minTier)
       if (above.length > 0) {
         pool = above
-        for (const c of tiered) if (c.qualityTier < minTier) extraSkipped.push({ id: c.id, channel: c.channel ?? '', reason: 'below_downgrade_floor' })
+        for (const c of tiered) if (c.qualityTier < minTier) extraSkipped.push({ id: c.id, channel: c.channel ?? '', reason: SKIP.belowDowngradeFloor })
       }
     }
   }

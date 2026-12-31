@@ -69,6 +69,41 @@ Messages 是 Anthropic 错误信封，`error.code` 相同。
 | `all_cooling_down` | 503 | 候选全部冷却/熔断（文案给最早恢复时间）。稍后重试，或改用显式模型名 |
 | `alias_disabled` | 503 | 意图别名开关已关，不静默改道。改用显式模型名，或在设置中重新开启 |
 
+## 响应头 `x-xiom-route-summary` 与跳过原因码
+
+意图别名请求（开启响应头时）在 `x-xiom-route-summary` 里给出纯 ASCII 的一行轨迹，
+格式固定为：
+
+```
+alias=xiom/<别名>; selected=<选中模型>; channel=<渠道>; score=<0.00>; candidates=<N>; skipped=<原因码:数量,...>; attempts=<N>; degraded=<true|false>[; error=<错误码>]
+```
+
+- `skipped=` 按原因码汇总本次被硬过滤跳过的候选数，多个原因用逗号连接，同一原因只出现一次；
+  没有任何跳过时该段为空（`skipped=;` 后接下一字段）。字段值里 ASCII 以外的字符替换成 `_`，整头截断到 400 字符。
+- `error=` 只在没有选中任何候选时出现，取值为上方「错误码」表的 `code`。
+- 同一份轨迹的中文说明进账本 `routeTrace.routeSummary`，界面账本详情「决策说明」直接展示。
+
+跳过原因码（`skipped=` 的键，与 `routing.mjs` 的 `SKIP` 常量及 `gateway.mjs` 的 `ROUTE_SKIP_REASON_CODES` 一一对应，契约测试锁定）：
+
+| 原因码 | 中文说明 | 触发条件 |
+| --- | --- | --- |
+| `hidden` | 已隐藏 | 渠道被用户隐藏 |
+| `cooling` | 冷却中 | 模型级或渠道级冷却未到期，或健康状态为 cooling |
+| `unhealthy` | 不健康 | 渠道健康状态为 dead |
+| `risk_tag` | 风险标签 | 标签为 `manual_only`，或不在自动安全标签内且未手动开启自动路由 |
+| `alias_pool` | 不在该别名池 | `xiom/subscription` 只收 `subscription_login`，`xiom/free` 只收 `free_tier` |
+| `paid_fallback_disabled` | 付费兜底关闭 | 付费候选且护栏 `allowPaidFallback` 未显式开启（默认关闭） |
+| `price_unknown` | 价格未知 | 付费且价格未知，处于 `xiom/cheap` 或设置了金额上限，且 `unknownPricePolicy` 不是 `allow`（默认拦截） |
+| `over_budget` | 超出预算 | 已知价格且预估成本高于单次上限 `maxCostPerRequest` |
+| `context_too_small` | 上下文窗口不足 | 模型上下文窗口小于估算输入 tokens |
+| `tools_unverified` | 工具能力未验证 | 请求带工具但渠道 `supportsTools` 不是 true |
+| `vision_unverified` | 视觉能力未验证 | 请求带图片输入或使用 `xiom/vision` 别名，但渠道 `supportsVision` 不是 true |
+| `json_schema_unverified` | JSON Schema 能力未验证 | 请求的 `response_format.type`（或 Responses 的 `text.format.type`）为 `json_schema`，但渠道 `supportsJsonSchema` 不是 true |
+| `verification_expired` | 验证过期 | `xiom/coding` 带工具请求，且最近验证时间超过 30 天 |
+| `downgrade_disabled` | 禁止降级 | 别名不允许降级，低于最高质量层的候选被跳过 |
+| `below_downgrade_floor` | 低于降级下限 | 候选质量层低于允许降级的最低层 |
+| `unknown` | 未知原因 | 轨迹里的跳过条目缺少 reason 时的兜底 |
+
 流式请求在首块发出后渠道即锁定：中途断开不会切换到别的渠道续写，
 轨迹标「中断」。首块前失败（429/5xx/超时）会换下一个候选，
 每次尝试都记在轨迹 `attempts` 里。

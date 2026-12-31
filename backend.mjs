@@ -105,6 +105,11 @@ export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPa
   // <DSH_HOME>/.xdpool/accounts.json; the migration copies that file when it exists, so the
   // choice stays what the previous install had.
   process.env.DSH_HOME = POOL_HOME
+  // The vendored channel pack ships its own OpenAI gateway: on by default, bound to 8326 — the
+  // exact port XIOM's public gateway publishes. Left on, a fresh profile lets the pack bind 8326
+  // first and XIOM's gateway is pushed to 8327 on first launch. XIOM is the only gateway here;
+  // an explicit user choice is still honoured.
+  if (process.env.DSH_OPENAI_GATEWAY_ENABLED === undefined) process.env.DSH_OPENAI_GATEWAY_ENABLED = '0'
   const AGGREGATE_FILE = join(POOL_HOME, '.xdpool', 'aggregate.json')
   if (!existsSync(AGGREGATE_FILE)) warn('aggregate store missing: ' + AGGREGATE_FILE + ' — 路由 will start empty')
   else log('aggregate store: ' + AGGREGATE_FILE)

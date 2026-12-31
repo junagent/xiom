@@ -45,7 +45,7 @@ node scripts/build-from-source.mjs        # 一条命令，产出两个安装包
 2. **`npm ci --legacy-peer-deps`** —— 严格按 lockfile 装依赖（`--legacy-peer-deps` 是因为 dsh-* 家族声明了对 cordis 的 peer 版本范围，和 npm 的严格检查有冲突）；
 3. **`npm run strip`** —— 把 18 个补丁/清理脚本依次应用到 `node_modules/dsh-xdpool/lib/client.js` 等文件上（见下方「为什么要打补丁」）；脚本幂等，重复跑不会叠加；
 4. **`node scripts/make-notices.mjs`** —— 重新生成 `THIRD-PARTY-NOTICES.txt`，版本号取自 `package.json`；
-5. **`npm test`** —— `node --test`，80 个用例（协议契约、账本、账号、渠道、模型目录、上游、限流、诊断包…），不需要网络；
+5. **`npm test`** —— `node --test`，377 个用例（协议契约、账本、账号、渠道、模型目录、上游、限流、诊断包、客户端配置、路由摘要原因码…），不需要网络；
 6. **`node scripts/scan-secrets.mjs`** —— 扫描所有受版本控制的文件，确认没有凭据、没有本机绝对路径被带进包；
 7. **`electron-builder --win nsis portable`** —— 产出两个安装包，构建时强制 `CSC_IDENTITY_AUTO_DISCOVERY=false`（不签名）；
 8. **`node scripts/checksums.mjs`** —— 写 `SHA256SUMS.txt` 与 `ASAR-MANIFEST.txt`。

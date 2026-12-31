@@ -87,6 +87,7 @@ export function shapeRouteTrace(rt) {
     skippedReasons: reasons,
     skipped,
     skippedTruncated: skippedIn.length > skipped.length,
+    routeSummary: text(rt.routeSummary, 400),
     attempts,
     fallbackReason: rt.fallbackReason ? text(rt.fallbackReason, 60) : null,
     errorCode: rt.errorCode ? text(rt.errorCode, 60) : null,

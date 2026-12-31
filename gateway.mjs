@@ -17,7 +17,8 @@ import { StringDecoder } from 'node:string_decoder'
 import { randomUUID, createHash, timingSafeEqual } from 'node:crypto'
 import { createAnthropicTranslator } from './gateway-anthropic.mjs'
 import { createToolCallTracker, mergeFragment } from './tool-calls.mjs'
-import { createCandidateCache, isIntentAlias, planAliasCandidates, resolveIntentAlias, stickyKeyOf, coolingSummary, requestProfileOf } from './routing.mjs'
+import { createSseParser, sseDataOfFrame, normaliseSseText } from './sse.mjs'
+import { createCandidateCache, isIntentAlias, planAliasCandidates, resolveIntentAlias, stickyKeyOf, coolingSummary, SKIP, requestProfileOf } from './routing.mjs'
 import { effectiveGuardrails, guardrailSummary, normalizeChannelMeta, INTENT_ALIASES } from './routing-config.mjs'
 import { createPriceTable, estimateCost, actualCost } from './prices.mjs'
 import { VERIFY_LEVELS, capabilityKeyOfLevel, healthRoutingSummary } from './channel-health.mjs'
@@ -216,28 +217,194 @@ function foldChatBody(text) {
   message.content = message.reasoning_content
   return JSON.stringify(j)
 }
+/** 错误体里可能出现的「说明文字」键，按优先级探测。 */
+const ERROR_TEXT_KEYS = ['message', 'msg', 'detail', 'error', 'errors', 'reason', 'description', 'title']
+/**
+ * 深度有界地从任意错误结构里挖出一句人话：多层嵌套 {error:{error:{...}}}、数组包对象、
+ * 字符串化的内层 JSON 都能穿透。超过 6 层或挖不出文字时返回 ''，由调用方回退到原文。
+ */
+export function deepErrorText(value, depth = 0) {
+  if (depth > 6 || value === null || value === undefined) return ''
+  if (typeof value === 'string') {
+    const text = value.trim()
+    if (text === '') return ''
+    /* 内层字段本身是被序列化过的 JSON 时继续往下挖一层。 */
+    if ((text.startsWith('{') && text.endsWith('}')) || (text.startsWith('[') && text.endsWith(']'))) {
+      try {
+        const inner = deepErrorText(JSON.parse(text), depth + 1)
+        if (inner !== '') return inner
+      } catch { /* 不是 JSON，按普通文字处理 */ }
+    }
+    return text
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const text = deepErrorText(item, depth + 1)
+      if (text !== '') return text
+    }
+    return ''
+  }
+  if (typeof value === 'object') {
+    for (const key of ERROR_TEXT_KEYS) {
+      if (!(key in value)) continue
+      const text = deepErrorText(value[key], depth + 1)
+      if (text !== '') return text
+    }
+  }
+  return ''
+}
 /** Pull a human message out of whatever the pool relay answered with (plain text or nested JSON). */
-function upstreamErrorText(raw) {
+export function upstreamErrorText(raw) {
   const text = String(raw ?? '').trim()
   if (text === '') return 'the upstream channel returned an empty body'
   let value = null
   try { value = JSON.parse(text) } catch { /* not JSON: keep the plain text */ }
   if (value !== null && typeof value === 'object') {
-    const inner = value?.error?.error?.message ?? value?.error?.message ?? value?.message ?? value?.error
-    if (typeof inner === 'string' && inner.trim() !== '') return inner.trim().slice(0, 400)
-    if (inner !== undefined && inner !== null && typeof inner === 'object') {
-      try { return JSON.stringify(inner).slice(0, 400) } catch { /* fall through */ }
-    }
+    const inner = deepErrorText(value)
+    if (inner !== '') return inner.slice(0, 400)
+    try { return JSON.stringify(value).slice(0, 400) } catch { /* fall through */ }
   }
   return text.slice(0, 400)
 }
 
+/** 从 usage 对象取四个计数；缺 prompt/completion 任一就返回 null，交给正则回退。 */
+function usageRecordFromObject(u) {
+  if (u === null || typeof u !== 'object') return null
+  const input = Number(u.prompt_tokens ?? u.input_tokens ?? NaN)
+  const output = Number(u.completion_tokens ?? u.output_tokens ?? NaN)
+  if (!Number.isFinite(input) || !Number.isFinite(output)) return null
+  const inDetails = (u.prompt_tokens_details ?? u.input_tokens_details) || {}
+  const outDetails = u.completion_tokens_details || {}
+  const cached = Number(inDetails.cached_tokens ?? u.prompt_cache_hit_tokens ?? u.cache_read_input_tokens ?? 0) || 0
+  const reasoning = Number(outDetails.reasoning_tokens ?? u.reasoning_tokens ?? 0) || 0
+  return { input, output, cached, reasoning }
+}
+/** 从 start（'{' 下标）起做字符串感知的括号配对，返回配对的 '}' 下标，找不到返回 -1。 */
+function matchingBrace(raw, start) {
+  let depth = 0
+  let inString = false
+  let escaped = false
+  for (let i = start; i < raw.length; i += 1) {
+    const ch = raw[i]
+    if (inString) {
+      if (escaped) escaped = false
+      else if (ch === '\\') escaped = true
+      else if (ch === '"') inString = false
+      continue
+    }
+    if (ch === '"') { inString = true; continue }
+    if (ch === '{') depth += 1
+    else if (ch === '}') { depth -= 1; if (depth === 0) return i }
+  }
+  return -1
+}
+/**
+ * 结构化提取 usage：从尾部向前找最后一个能完整解析的 "usage" 对象，字符串感知地配平大括号，
+ * 再 JSON.parse。字段顺序、嵌套 details、Anthropic 风格 input_tokens/output_tokens 都能处理；
+ * 流式 tailWindow 截断导致括号不闭合时返回 null，由调用方回退到正则。
+ */
+export function usageFromText(text) {
+  const raw = String(text ?? '')
+  let from = raw.length
+  for (let guard = 0; guard < 8; guard += 1) {
+    const at = raw.lastIndexOf('"usage"', from - 1)
+    if (at < 0) break
+    from = at
+    const head = /"usage"\s*:\s*\{/.exec(raw.slice(at))
+    if (head === null) continue
+    const start = at + head.index + head[0].length - 1
+    const end = matchingBrace(raw, start)
+    if (end < 0) continue
+    try {
+      const record = usageRecordFromObject(JSON.parse(raw.slice(start, end + 1)))
+      if (record !== null) return record
+    } catch { /* 继续向前找 */ }
+  }
+  return null
+}
 /**
  * The pool names the account it used — and blamed — inside the error string:
  *   workbuddy upstream client (http 400) after 1 account(s) [176****6560#59f7581a]: {...}
  * That tag is the only account-level attribution an upstream failure ever gives us, so it is
  * fished out here and carried into the ledger. Already masked by the pool: no secret leaks.
  */
+/* 跳过原因与错误码的中文说明：响应头只放 ASCII，账本与界面用这份人话。 */
+const SKIP_REASON_CN = {
+  hidden: '已隐藏', cooling: '冷却中', unhealthy: '不健康', risk_tag: '风险标签', alias_pool: '不在该别名池',
+  paid_fallback_disabled: '付费兜底关闭', price_unknown: '价格未知', over_budget: '超出预算',
+  context_too_small: '上下文窗口不足', tools_unverified: '工具能力未验证', verification_expired: '验证过期',
+  vision_unverified: '视觉能力未验证', json_schema_unverified: 'JSON Schema 能力未验证',
+  downgrade_disabled: '禁止降级', below_downgrade_floor: '低于降级下限', unknown: '未知原因',
+}
+/* x-xiom-route-summary 的 skipped= 里可能出现的全部原因码（routing.SKIP 的值 + unknown 兜底），
+   与 INTENT-ROUTING.md 的「跳过原因码」表一一对应，由契约测试锁定。 */
+export const ROUTE_SKIP_REASON_CODES = Object.freeze([...Object.values(SKIP), 'unknown'])
+const REASON_CODE_CN = {
+  no_candidate: '无可用候选', all_cooling_down: '全部渠道冷却中', budget_exceeded: '超出预算',
+  price_unknown: '价格未知', risk_excluded: '风险标签排除', quota_unavailable: '额度不可用', alias_disabled: '别名已关闭',
+}
+function countSkipped(trace) {
+  const counts = {}
+  for (const item of Array.isArray(trace?.skipped) ? trace.skipped : []) {
+    const reason = typeof item?.reason === 'string' && item.reason !== '' ? item.reason : 'unknown'
+    counts[reason] = (counts[reason] ?? 0) + 1
+  }
+  return counts
+}
+/** 中文决策说明：为什么选中这个渠道、跳过了哪些渠道、尝试了几次。入账本 routeTrace.routeSummary。 */
+export function routeSummaryOf(trace) {
+  const t = trace && typeof trace === 'object' ? trace : {}
+  const parts = []
+  const alias = t.alias ? 'xiom/' + String(t.alias) : ''
+  const counts = countSkipped(t)
+  const skippedTotal = Array.isArray(t.skipped) ? t.skipped.length : 0
+  const skippedText = Object.entries(counts).sort((a, b) => b[1] - a[1]).map(([k, n]) => (SKIP_REASON_CN[k] ?? k) + '×' + n).join('、')
+  const candidateCount = Number.isFinite(Number(t.candidateCount)) ? Number(t.candidateCount) : skippedTotal
+  const attempts = Array.isArray(t.attempts) ? t.attempts : []
+  const selected = t.selectedModel || t.model || ''
+  const channel = t.selectedChannel || t.channel || ''
+  if (selected !== '' && !String(selected).startsWith('xiom/')) {
+    let head = (alias !== '' ? '别名 ' + alias + ' ' : '') + '选中 ' + selected
+    const bits = []
+    if (channel !== '') bits.push('渠道 ' + channel)
+    if (Number.isFinite(Number(t.score))) bits.push('得分 ' + Number(t.score).toFixed(2))
+    if (bits.length > 0) head += '（' + bits.join('，') + '）'
+    parts.push(head)
+  } else if (t.errorCode) {
+    parts.push((alias !== '' ? '别名 ' + alias + ' ' : '') + '未选中任何渠道：' + (REASON_CODE_CN[t.errorCode] ?? t.errorCode) + '（' + t.errorCode + '）')
+  }
+  parts.push('候选 ' + candidateCount + ' 个' + (skippedTotal > 0 ? '，跳过 ' + skippedTotal + ' 个（' + skippedText + '）' : ''))
+  if (attempts.length > 0) {
+    const last = attempts[attempts.length - 1]
+    const okCount = attempts.filter((a) => a?.ok === true).length
+    const tail = last?.ok === true ? '' : '（最后状态 ' + (last?.status ?? '?') + (last?.errorClass ? ' ' + last.errorClass : '') + '）'
+    parts.push('尝试 ' + attempts.length + ' 次，成功 ' + okCount + ' 次' + tail)
+  }
+  if (t.degraded === true) parts.push('已降级' + (t.degradeReason ? '（' + t.degradeReason + '）' : ''))
+  if (t.streamInterrupted === true) parts.push('流中途中断')
+  if (t.error && selected === '') parts.push('错误：' + String(t.error).slice(0, 120))
+  return parts.join('；').slice(0, 400)
+}
+/** ASCII 响应头版本（HTTP 头不能带中文）：alias=…; selected=…; channel=…; skipped=cooling:5,over_budget:3; attempts=1。 */
+export function routeSummaryHeader(trace) {
+  const t = trace && typeof trace === 'object' ? trace : {}
+  const counts = countSkipped(t)
+  const clean = (value, max) => String(value ?? '').replace(/[^A-Za-z0-9._:\/-]/g, '_').slice(0, max)
+  const bits = [
+    'alias=' + clean(t.alias ? 'xiom/' + t.alias : '', 32),
+    'selected=' + clean(t.selectedModel || t.model || '', 80),
+    'channel=' + clean(t.selectedChannel || t.channel || '', 40),
+    'score=' + (Number.isFinite(Number(t.score)) ? Number(t.score).toFixed(2) : ''),
+    'candidates=' + (Number.isFinite(Number(t.candidateCount)) ? Number(t.candidateCount) : 0),
+    'skipped=' + Object.entries(counts).map(([k, n]) => clean(k, 24) + ':' + n).join(','),
+    'attempts=' + (Array.isArray(t.attempts) ? t.attempts.length : 0),
+    'degraded=' + (t.degraded === true ? 'true' : 'false'),
+  ]
+  if (t.errorCode) bits.push('error=' + clean(t.errorCode, 40))
+  return bits.join('; ').slice(0, 400)
+}
+
 export function accountTag(raw) {
   const text = String(raw ?? '')
   const hits = text.match(/\[[^\[\]]{3,120}\]/g)
@@ -323,6 +490,9 @@ export function createGateway(options) {
   }
   const usageOf = (text) => {
     const raw = String(text)
+    const parsed = usageFromText(raw)
+    if (parsed !== null) return parsed
+    /* 回退：tailWindow 从对象中间截断时括号不闭合，只能按字段名抓数字。 */
     const numbers = /"usage"\s*:\s*\{[\s\S]{0,600}?"prompt_tokens"\s*:\s*(\d+)[\s\S]{0,300}?"completion_tokens"\s*:\s*(\d+)/.exec(raw)
     if (numbers === null) return null
     const cached = tokenField(raw, 'cached_tokens') || tokenField(raw, 'prompt_cache_hit_tokens') || tokenField(raw, 'cache_read_input_tokens')
@@ -377,7 +547,7 @@ export function createGateway(options) {
     h.fails += 1
     h.at = Date.now()
     h.err = String(reason ?? '').slice(0, 160)
-    if (h.fails >= MODEL_FAIL_LIMIT || park) h.until = Date.now() + MODEL_COOLDOWN_MS
+    if (h.fails >= MODEL_FAIL_LIMIT || park) { h.until = Date.now() + MODEL_COOLDOWN_MS; noteBreaker('model', channelOf(model), model, h.err, MODEL_COOLDOWN_MS) }
     const entry = options.catalog?.note({ model, ok: false, error: h.err })
     if (entry !== undefined && entry !== null && h.until > 0) entry.coolingUntil = h.until
     /* Judged last, on purpose: whatever trips the breaker has to be in the catalogue already,
@@ -433,6 +603,14 @@ export function createGateway(options) {
      plaintext endpoint, `no usable credential; log in first` once the token has lapsed. */
   const TERMINAL_CHANNEL = /access_rejected|endpoint (?:rejected|refused)|"code"\s*:\s*4011\b|no usable credential|not logged in|logged out|credential (?:expired|dead)|token expired/i
   const channelHealth = new Map()
+  /* 最近熔断事件环形缓冲：排查报告直接读它，说明哪个渠道/模型在什么时候因为什么被停、停多久。
+     只存原因摘要，不含请求头、提示词或密钥。 */
+  const BREAKER_EVENT_LIMIT = 30
+  const breakerEvents = []
+  const noteBreaker = (kind, channel, model, reason, cooldownMs) => {
+    breakerEvents.unshift({ at: Date.now(), kind, channel: String(channel ?? ''), model: String(model ?? ''), reason: String(reason ?? '').slice(0, 160), cooldownMs: Math.max(0, Math.round(cooldownMs)) })
+    if (breakerEvents.length > BREAKER_EVENT_LIMIT) breakerEvents.length = BREAKER_EVENT_LIMIT
+  }
   const channelOf = (model) => (typeof model === 'string' && model.includes(':') ? model.slice(0, model.indexOf(':')) : '')
   const channelEntry = (channel) => {
     let h = channelHealth.get(channel)
@@ -502,11 +680,13 @@ export function createGateway(options) {
     if (TERMINAL_CHANNEL.test(h.err)) {
       h.rejected = true
       h.until = Date.now() + CHANNEL_COOLDOWN_MS
+      noteBreaker('channel', channel, model, h.err, CHANNEL_COOLDOWN_MS)
       closeChannel(channel, h.until)
       return
     }
     if (h.fails >= CHANNEL_FAIL_LIMIT && (h.models.size >= 2 || CHANNEL_WIDE.test(h.err))) {
       h.until = Date.now() + CHANNEL_COOLDOWN_MS
+      noteBreaker('channel', channel, model, h.err, CHANNEL_COOLDOWN_MS)
       closeChannel(channel, h.until)
     }
   }
@@ -789,7 +969,7 @@ export function createGateway(options) {
       res.setHeader('vary', 'origin')
       res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
       res.setHeader('access-control-allow-headers', 'authorization, content-type, x-api-key, anthropic-version, anthropic-beta, openai-beta')
-      res.setHeader('access-control-expose-headers', 'x-request-id, x-xiom-request-id, x-xiom-alias, x-xiom-selected-model, x-xiom-selected-channel, x-xiom-degraded')
+      res.setHeader('access-control-expose-headers', 'x-request-id, x-xiom-request-id, x-xiom-alias, x-xiom-selected-model, x-xiom-selected-channel, x-xiom-degraded, x-xiom-route-summary')
       res.setHeader('access-control-max-age', '600')
     }
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return true }
@@ -1581,22 +1761,23 @@ export function createGateway(options) {
           const tracker = createToolCallTracker()
           let usage
           let reasoning = ''
-          for (const rawLine of trimmed.split('\n')) {
-            const line = rawLine.trim()
-            if (!line.startsWith('data:')) continue
-            const data = line.slice(5).trim()
-            if (data === '[DONE]') break
+          /* 共享解析器：多行 data: 拼接、CRLF 归一，截断的最后一行也尝试解析。 */
+          const consume = (data) => {
+            if (data === '[DONE]') return
             let event
-            try { event = JSON.parse(data) } catch { continue }
+            try { event = JSON.parse(data) } catch { return }
             if (event.usage) usage = event.usage
             const delta = event.choices?.[0]?.delta
-            if (delta === undefined) continue
+            if (delta === undefined) return
             if (typeof delta.content === 'string') message.content += delta.content
             if (typeof delta.reasoning_content === 'string') reasoning += delta.reasoning_content
             if (Array.isArray(delta.tool_calls) && delta.tool_calls.length > 0) {
               for (const call of delta.tool_calls) tracker.absorb(call)
             }
           }
+          const parser = createSseParser(consume)
+          parser.push(trimmed)
+          parser.flush()
           if (message.content === '') delete message.content
           /* Upstream relays emit tool_calls: [] on every frame; never leak an empty array.
              The tracker also keeps parallel calls apart when the relay stamps every one of them
@@ -1800,8 +1981,21 @@ export function createGateway(options) {
         })
         return
       }
-      let buffer = ''
       up.setEncoding('utf8')
+      const handleData = (data) => {
+        if (data === '[DONE]') { finishOk(); return }
+        let event = null
+        try { event = JSON.parse(data) } catch { /* keep-alive or partial frame */ }
+        if (event === null) return
+        if (trace !== null && event.usage !== undefined && event.usage !== null) {
+          trace.inputTokens = Math.max(trace.inputTokens, Math.round(Number(event.usage.prompt_tokens ?? 0)) || 0)
+          trace.outputTokens = Math.max(trace.outputTokens, Math.round(Number(event.usage.completion_tokens ?? 0)) || 0)
+          trace.cachedTokens = Math.max(trace.cachedTokens, Math.round(Number(event.usage.prompt_tokens_details?.cached_tokens ?? event.usage.prompt_cache_hit_tokens ?? 0)) || 0)
+          trace.reasoningTokens = Math.max(trace.reasoningTokens, Math.round(Number(event.usage.completion_tokens_details?.reasoning_tokens ?? 0)) || 0)
+        }
+        try { onEvent(event) } catch { /* a handler that throws must not kill the stream */ }
+      }
+      const parser = createSseParser(handleData)
       up.on('data', (chunk) => {
         if (finished) return
         if (!firstByteSeen) {
@@ -1809,33 +2003,15 @@ export function createGateway(options) {
           clearFirstByte()
           if (trace !== null && trace.ttfbMs === null) trace.ttfbMs = Date.now() - streamStarted
         }
-        buffer += chunk
-        if (buffer.length > MAX_SSE_BUFFER) {
+        parser.push(chunk)
+        if (parser.overflowed) {
           finishFail(new Error('the upstream stream sent more than ' + Math.round(MAX_SSE_BUFFER / 1048576)
-            + ' MiB without a line break; the channel is not speaking event-stream'), 502)
+            + ' MiB without an event boundary; the channel is not speaking event-stream'), 502)
           try { up.destroy() } catch { /* already gone */ }
-          return
-        }
-        let index
-        while ((index = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, index).trim()
-          buffer = buffer.slice(index + 1)
-          if (!line.startsWith('data:')) continue
-          const data = line.slice(5).trim()
-          if (data === '[DONE]') { finishOk(); return }
-          let event = null
-          try { event = JSON.parse(data) } catch { /* keep-alive or partial frame */ }
-          if (event === null) continue
-          if (trace !== null && event.usage !== undefined && event.usage !== null) {
-            trace.inputTokens = Math.max(trace.inputTokens, Math.round(Number(event.usage.prompt_tokens ?? 0)) || 0)
-            trace.outputTokens = Math.max(trace.outputTokens, Math.round(Number(event.usage.completion_tokens ?? 0)) || 0)
-            trace.cachedTokens = Math.max(trace.cachedTokens, Math.round(Number(event.usage.prompt_tokens_details?.cached_tokens ?? event.usage.prompt_cache_hit_tokens ?? 0)) || 0)
-            trace.reasoningTokens = Math.max(trace.reasoningTokens, Math.round(Number(event.usage.completion_tokens_details?.reasoning_tokens ?? 0)) || 0)
-          }
-          try { onEvent(event) } catch { /* a handler that throws must not kill the stream */ }
         }
       })
-      up.on('end', () => finishOk())
+      /* 流结束时没有收尾空行的最后一帧也要消费，否则截断的末条 delta 被静默丢弃。 */
+      up.on('end', () => { if (finished) return; parser.flush(); finishOk() })
     })
     req.once('finish', () => { requestSent = true })
     firstByteTimer = setTimeout(() => {
@@ -2397,6 +2573,7 @@ export function createGateway(options) {
         }
       }
       const fail = (message, status = 502, retryableOverride = true, meta = {}) => {
+        if (settled) return
         const decision = classifyUpstreamFailure({
           status: meta.responseReceived === true ? (meta.upstreamStatus ?? status) : null,
           code: meta.code,
@@ -2500,29 +2677,25 @@ export function createGateway(options) {
         const decoder = new StringDecoder('utf8')
         let buffered = ''
         let tailWindow = ''
-        let eventBuffer = ''
-        const emitEvents = (raw) => {
-          eventBuffer = (eventBuffer + raw).replace(/\r\n?/g, '\n')
-          for (;;) {
-            const cut = eventBuffer.indexOf('\n\n')
-            if (cut < 0) break
-            const frame = eventBuffer.slice(0, cut)
-            eventBuffer = eventBuffer.slice(cut + 2)
-            for (const line of frame.split('\n')) {
-              const t = line.trim()
-              if (!t.startsWith('data:')) continue
-              const data = t.slice(5).trim()
-              if (data === '' || data === '[DONE]') continue
-              try { sink.onEvent?.(JSON.parse(data)) } catch { /* partial frame */ }
-            }
-          }
-        }
+        /* 共享 SSE 解析器：多行 data: 拼接、CRLF 归一、注释行跳过；截断的最后一帧在 flush 时尝试。 */
+        const parser = createSseParser((data) => {
+          if (data === '[DONE]') return
+          try { sink.onEvent?.(JSON.parse(data)) } catch { /* 非 JSON 帧：忽略 */ }
+        })
+        const emitEvents = (raw) => parser.push(raw)
         up.on('data', (chunk) => {
           if (settled) return
           if (firstByteMs === null) firstByteMs = Date.now() - started
           const raw = decoder.write(chunk)
           tailWindow = (tailWindow + raw).slice(-4096)
-          if (code >= 400) { buffered += raw; return }
+          if (code >= 400) {
+            buffered += raw
+            if (buffered.length > MAX_REPLY_BYTES) {
+              try { up.destroy() } catch { /* gone */ }
+              fail('upstream error body exceeded ' + Math.round(MAX_REPLY_BYTES / 1048576) + ' MiB', 502, false)
+            }
+            return
+          }
           if (!committed) {
             buffered += raw
             if (buffered.length > MAX_SSE_BUFFER) {
@@ -2614,7 +2787,7 @@ export function createGateway(options) {
             }
             return fail('upstream stream ended before the first frame', 502, true, { responseReceived: true, upstreamStatus: code })
           }
-          if (sink.collect === true) emitEvents(eventBuffer + '\n\n')
+          if (sink.collect === true) parser.flush()
           const tail = fold.flush()
           if (tail !== '' && sink.collect !== true && !res.destroyed) res.write(tail)
           applyUsage(traceOf(res), usageOf(tailWindow))
@@ -2659,6 +2832,7 @@ export function createGateway(options) {
     if (candidate?.id) res.setHeader('x-xiom-selected-model', candidate.id)
     if (candidate?.channel) res.setHeader('x-xiom-selected-channel', candidate.channel)
     res.setHeader('x-xiom-degraded', candidate?.degraded === true ? 'true' : 'false')
+    res.setHeader('x-xiom-route-summary', routeSummaryHeader(trace))
   }
   const ALIAS_ERROR_META = {
     no_candidate: { status: 503, type: 'service_unavailable', anthropicType: 'api_error' },
@@ -3406,6 +3580,7 @@ export function createGateway(options) {
               candidateSnapshotAt: trace.candidateSnapshotAt ?? null,
               skipped: trace.skipped ?? [],
               skippedReasons: undefined,
+              routeSummary: routeSummaryOf(trace),
               attempts: trace.attempts ?? [{ model: trace.model ?? '', channel: trace.channel ?? '', status: res.statusCode, ok: res.statusCode < 400, ms: Date.now() - startedAt }],
               fallbackReason: trace.fallbackReason ?? null,
               errorCode: trace.errorCode ?? null,
@@ -3439,7 +3614,7 @@ export function createGateway(options) {
     }
     if (applyCors(req, res)) return
     if (path === '/health') return json(res, 200, { ok: true, models: '/v1/models', responses: '/v1/responses', messages: '/v1/messages', store: '/v1/responses/{id}', embeddings: '/v1/embeddings', modelHealth: '/v1/models?healthy=1', timeouts: { firstByteMs: FIRST_BYTE_TIMEOUT_MS, streamIdleMs: STREAM_IDLE_TIMEOUT_MS, nonStreamMs: NONSTREAM_TIMEOUT_MS, totalMs: TOTAL_TIMEOUT_MS },
-      channels: channelReport(), channelLimits: { failLimit: CHANNEL_FAIL_LIMIT, cooldownMs: CHANNEL_COOLDOWN_MS, perChannel: channelLimits.perChannel, inFlight: channelLoad() },
+      channels: channelReport(), breakerEvents: breakerEvents.slice(0, 10), channelLimits: { failLimit: CHANNEL_FAIL_LIMIT, cooldownMs: CHANNEL_COOLDOWN_MS, perChannel: channelLimits.perChannel, inFlight: channelLoad() },
       contextWindows: typeof options.contextSource === 'function' ? (options.contextSource() === 'none' ? 'unknown' : 'context.json') : (typeof options.contextWindow === 'function' ? 'configured (context.json)' : 'unknown'),
       direct: options.directSummary?.() ?? null,
       routing: (() => { const sw = aliasSwitches(); return { intentAliasesEnabled: sw.global, responseHeaders: sw.responseHeaders,
@@ -3635,6 +3810,8 @@ export function createGateway(options) {
           lastSuccessAt: successes.length > 0 ? Math.max(...successes) : null }
       })
     },
+    /* 最近熔断事件（新的在前），诊断排查报告读取。 */
+    breakerEvents: () => breakerEvents.map((e) => ({ ...e })),
     /* Nothing is claimed until the kernel agrees. The old order recorded the requested host and
        port *before* listening, so a refused port left the host believing it owned 8326: the card
        printed a dead endpoint, a retry on "the same port" was skipped as a no-op, and the reason

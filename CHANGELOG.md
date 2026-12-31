@@ -2,6 +2,23 @@
 
 XIOM 的版本号为三段式：**主版本.次版本.修订**。任何能改变外部行为的东西（新增协议、新增面板、配置格式变化）都会升次版本；只修 bug 的升修订。
 
+## 未发布 — 生产级加固
+
+**公共解析层、成本防线与开箱即用的接入体验**
+
+- **公共 SSE 解析（`sse.mjs`）**：`gateway.mjs` 的流式折叠、别名事件收集与非流式 SSE 消费原先各自按行切分，现在共用 `createSseParser` / `sseDataOfFrame`：CRLF 与孤立 CR 归一、多行 `data:` 以换行拼接、注释行与 `event:`/`id:` 字段忽略、流结束时没有收尾空行的末帧在 `flush()` 时仍交付；缓冲超过 8 MiB 置 `overflowed` 并停止交付。
+- **错误归一化深度有界递归**：`deepErrorText` 穿透多层嵌套对象、数组与字符串化 JSON，`upstreamErrorText` 在无可读文字时回退到压缩 JSON 或原文（≤400 字）；空响应体给出明确说明。
+- **usage 结构化提取**：`usageFromText` 从响应尾部向前找 `usage` 对象做字符串感知的括号配平后解析，取 `prompt_tokens_details.cached_tokens` / `completion_tokens_details.reasoning_tokens` 以及 `prompt_cache_hit_tokens`、`cache_read_input_tokens`；Anthropic 响应与流式 `message_delta` 补齐 `cache_read_input_tokens` 与 `cache_creation_input_tokens`。
+- **流式与聚合上限**：非流式 chunks 累计超过 `MAX_REPLY_BYTES`、错误体超过 `MAX_REPLY_BYTES`、首帧前缓冲超过 8 MiB 一律中止上游并按 502 失败；`fail()` 幂等，`finally` 释放并发槽位。
+- **首启端口被内置网关抢占（`backend.mjs`）**：随包内置的 channel-pack 自带一个 OpenAI 网关，默认开启并绑定 8326——正是 XIOM 公共网关发布的端口；全新配置下它先绑定成功，XIOM 网关只能退到 8327。`startBackend` 现在在加载插件前默认设置 `DSH_OPENAI_GATEWAY_ENABLED=0`（用户显式设置的环境变量仍然优先），XIOM 成为唯一网关，首启即稳定在 8326。
+- **路由轨迹可视化**：所有别名响应新增纯 ASCII 响应头 `x-xiom-route-summary`（`alias=…; selected=…; channel=…; score=…; candidates=…; skipped=cooling:2,over_budget:1; attempts=…; degraded=…; error=…`），账本 `routeTrace.routeSummary` 保存中文决策说明（选中渠道与得分、各跳过原因计数、尝试次数、降级与错误码）。
+- **熔断事件环形缓冲**：渠道级与模型级熔断各记一条 `{at,kind,channel,model,reason,cooldownMs}`（最多 30 条），`/health` 返回最近 10 条，`gateway.breakerEvents()` 供排查报告使用。
+- **AI 友好排查报告**：`diagnostics.troubleshootReport` 拼装自检各项状态、最近熔断事件与脱敏配置摘要，整段过 `scrubText`/`shortenPath`；`GET /xiom/troubleshoot`（UI token）返回纯文本，自检面板新增「排查报告」按钮可一键复制。诊断包与它同源：`ensureTroubleshoot` 在 `writeBundle` 落盘前自动生成 `troubleshoot.md` 放到 zip 根目录（`manifest.json` 的 `files` 同步列出），`jsonEntry` 的文本也补一遍 `scrubText`，值里夹带的 `Bearer …`/`key …`/`xiom-…` 不再漏出。
+- **主流客户端一键配置（`clients.mjs`）**：`GET /xiom/clients` 列出 Claude Code、Codex CLI、Aider、OpenCode 的写入方案与 Cline、Continue、Cursor、Cherry Studio、Open WebUI 的只读片段；OpenCode 合并写入 `provider.xiom`（`@ai-sdk/openai-compatible`、`options.baseURL`、`options.apiKey`、`models`）并把顶层 `model` 指向 `xiom/<模型>`，其余 provider 与用户模型保留；Codex 预览提示需在环境变量 `XIOM_API_KEY` 里放网关密钥；`POST /xiom/clients/apply` 在写入前按本地时间戳备份原文件（`<文件>.xiom-backup-YYYYMMDD-HHmmss`，同秒冲突加序号），Claude Code 合并 JSON `env`，OpenCode 合并 JSON `provider.xiom` 并设置顶层 `model`，Codex/Aider 以标记块前置并清理冲突键（Codex 预览提示需把网关密钥放进环境变量 `XIOM_API_KEY`），写入先落同目录临时文件再改名替换，重复执行幂等；原文件不是合法 JSON、密钥为空或含换行、未知或不可写客户端一律拒绝且不落盘。
+- **前端长列表分批渲染**：模型目录首屏渲染 60 行、用量账本「归因」14 项与「最近调用」12 条，其余由「显示更多」每次追加（模型 +60、归因 +30、最近调用 +40），筛选词变化或重新打开面板回到首屏；模型目录原先超过 60 个只能靠筛选找，现在可以逐个展开。账本详情新增「决策说明」一行，直接显示 `routeTrace.routeSummary`。
+- **路由摘要原因码对外契约**：`routing.mjs` 导出 `SKIP`（新增 `downgrade_disabled`、`below_downgrade_floor` 两个具名常量并替换字符串字面量），`gateway.mjs` 导出 `ROUTE_SKIP_REASON_CODES`（`SKIP` 全部取值 + `unknown`）；`INTENT-ROUTING.md` 新增「响应头 `x-xiom-route-summary` 与跳过原因码」章节，列出全部 16 个原因码、中文说明与触发条件（含上游新增的 `vision_unverified`、`json_schema_unverified`，中文映射同步补进 `SKIP_REASON_CN`）。
+- 测试 307 → 377 条：其中 `test/hardening.test.mjs` 30 条离线契约断言（含真实诊断包 zip 内存解压逐文件扫描明文密钥片段与宿主路径、OpenCode/Codex 写入、原因码三方一致性）；Windows 上没有 `sha256sum`/`shasum` 时校验和用例只跳过外部复核并保留清单格式断言。
+
 ## 1.4.7 — 2026-12-25
 
 **重新登录的渠道真的能用了：模型从池子目录补回**

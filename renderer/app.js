@@ -632,6 +632,8 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   let usageBy = 'model'
   let usageFilter = ''
   let usageDetail = null
+  /* 长列表分批渲染：首屏只建前几十个节点，其余点「显示更多」再追加，避免几百条记录一次撑爆重排。 */
+  let usageMore = { breakdown: 14, recent: 12 }
   const usageOnKey = (e) => { if (e.key === 'Escape') usageClose() }
   const usageClose = () => { if (usageBox !== null) { usageBox.remove(); usageBox = null; document.removeEventListener('keydown', usageOnKey) } }
   const usageChip = (text, color) => snapEl('div', 'border-radius:999px;padding:1px 8px;border:1px solid ' + snapColors().line +
@@ -661,6 +663,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     add('选择理由', (rt.alias || '显式模型') + ' → ' + (rt.selectedChannel || '—') + ' / ' + (rt.selectedModel || '—') +
       (rt.score !== null && rt.score !== undefined ? '（评分 ' + rt.score + '）' : '') +
       (rt.degraded ? ' · 已降级' + (rt.degradeReason ? '（' + rt.degradeReason + '）' : '') : ''))
+    add('决策说明', rt.routeSummary)
     if (rt.scoreBreakdown) add('评分构成', Object.entries(rt.scoreBreakdown).map(([k, v]) => k + ' ' + (v ?? '—')).join(' · '))
     add('候选数', rt.candidateCount)
     const skipped = Object.entries(rt.skippedReasons || {}).map(([k, v]) => k + '×' + v).join('，')
@@ -797,7 +800,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     const table = snapEl('div', 'border-top:1px solid ' + c.line + ';padding-top:4px')
     if (rows.length === 0) table.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;padding:3px 0',
       '这段时间还没有调用。让某个客户端连上网关跑一次就会出现。'))
-    for (const row of rows.slice(0, 14)) {
+    for (const row of rows.slice(0, usageMore.breakdown)) {
       const line = snapEl('div', 'display:flex;align-items:center;gap:7px;padding:2px 0')
       const name = snapEl('div', 'font:11.5px/1.6 ui-monospace,Consolas,monospace;max-width:196px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap',
         String(row.name === '' ? '(未知)' : row.name))
@@ -816,7 +819,11 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       }
       table.appendChild(line)
     }
-    if (rows.length > 14) table.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', '另有 ' + String(rows.length - 14) + ' 项（导出的 CSV 里是全的）'))
+    if (rows.length > usageMore.breakdown) {
+      table.appendChild(snapButton('显示更多（还有 ' + String(rows.length - usageMore.breakdown) + ' 项）', false, () => { usageMore.breakdown += 30; usageShow() }))
+    } else if (rows.length > 14) {
+      table.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', '已显示全部 ' + String(rows.length) + ' 项（导出的 CSV 里也是全的）'))
+    }
     usageBox.appendChild(table)
     const days = usageData.perDay || []
     if (days.length > 0) {
@@ -846,7 +853,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       usageBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;padding:6px 0',
         usageFilter ? '当前筛选下没有记录。换个筛选，或先发一次别名请求产生轨迹。' : '还没有调用记录。发一次请求（显式模型或 xiom/auto 等别名）后，这里会出现逐行轨迹。'))
     } else {
-      for (const row of recent.slice(0, 12)) {
+      for (const row of recent.slice(0, usageMore.recent)) {
         const line = snapEl('button', 'display:flex;align-items:center;gap:6px;padding:2px 0;width:100%;text-align:left;cursor:pointer;border:0;background:none;color:' + c.fg)
         line.type = 'button'
         line.appendChild(snapEl('div', 'font:10.5px/1.7 ui-monospace,Consolas,monospace;color:' + c.dim, snapWhen(row.t)))
@@ -868,6 +875,9 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
         usageBox.appendChild(line)
         if (usageDetail === row) usageBox.appendChild(usageTraceDetail(row, c))
       }
+      if (recent.length > usageMore.recent) {
+        usageBox.appendChild(snapButton('显示更早的调用（还有 ' + String(recent.length - usageMore.recent) + ' 条）', false, () => { usageMore.recent += 40; usageShow() }))
+      }
     }
     const stats = usageData.stats || {}
     usageBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:6px;padding-top:7px;color:' + c.dim +
@@ -881,6 +891,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     .then((d) => {
       if (d.ok !== true) { usageData = null; return usageShow('读取失败：' + String(d.error === undefined ? '未知错误' : d.error)) }
       usageData = d
+      usageMore = { breakdown: 14, recent: 12 }
       usageShow(note === undefined ? '' : note)
     })
     .catch((e) => usageShow('读取失败：' + String(e && e.message || e)))
@@ -913,6 +924,8 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   /* 登出渠道的模型：默认不显示（它们已不可用），需要时手动展开。 */
   let modelShowOrphans = false
   let modelFocus = false
+  /* 模型目录首屏只渲染前 60 行，其余按需追加；筛选词变化时回到首屏。 */
+  let modelLimit = 60
   let modelLive = 0
   let modelTimer = null
   const MODEL_TASK_CARDS = [
@@ -1043,7 +1056,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     input.placeholder = '筛选：模型名 / 别名 / 渠道'
     input.value = modelQuery
     /* Re-rendering rebuilds this input, so the caret is restored below instead of being lost. */
-    input.addEventListener('input', () => { modelQuery = input.value; modelFocus = true; modelShow() })
+    input.addEventListener('input', () => { modelQuery = input.value; modelFocus = true; modelLimit = 60; modelShow() })
     finder.appendChild(input)
     finder.appendChild(usageSegment(modelShowHidden ? '含隐藏' : '不含隐藏', modelShowHidden, () => { modelShowHidden = !modelShowHidden; modelShow() }))
     if ((modelData.models || []).some((entry) => entry.loggedOut === true)) {
@@ -1068,7 +1081,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     const list = snapEl('div', 'border-top:1px solid ' + c.line + ';padding-top:4px')
     if (rows.length === 0) list.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;padding:3px 0',
       '没有匹配的模型。跑一次体检就能把上游的模型都记进来。'))
-    const visibleRows = rows.slice(0, 60)
+    const visibleRows = rows.slice(0, modelLimit)
     const groups = new Map()
     for (const entry of visibleRows) {
       const rawId = String(entry.id ?? '')
@@ -1133,8 +1146,11 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       }
       list.appendChild(group)
     }
-    if (rows.length > 60) list.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;padding:3px 0',
-      '另有 ' + String(rows.length - 60) + ' 个没显示，用上面的筛选找。'))
+    if (rows.length > modelLimit) {
+      list.appendChild(snapButton('显示更多（还有 ' + String(rows.length - modelLimit) + ' 个）', false, () => { modelLimit += 60; modelShow() }))
+    } else if (rows.length > 60) {
+      list.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;padding:3px 0', '已显示全部 ' + String(rows.length) + ' 个。'))
+    }
     modelBox.appendChild(list)
     modelBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:6px;padding-top:7px;color:' + c.dim +
       ';font:10.5px/1.6 ui-monospace,Consolas,monospace;word-break:break-all', String(modelData.file || '')))
@@ -1204,6 +1220,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     modelNote = '正在读取…'
     modelData = null
     modelProbe = null
+    modelLimit = 60
     modelShow()
     document.body.appendChild(modelBox)
     document.addEventListener('keydown', modelOnKey)
@@ -1540,6 +1557,11 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   let checkData = null
   let checkNote = ''
   let routingState = null
+  let reportText = null
+  let clientsData = null
+  let clientsNote = ''
+  let clientsOpen = false
+  let clientsPreview = ''
   const checkOnKey = (e) => { if (e.key === 'Escape') checkClose() }
   const checkClose = () => { if (checkBox !== null) { checkBox.remove(); checkBox = null; document.removeEventListener('keydown', checkOnKey) } }
   const checkTab = (label) => {
@@ -1562,6 +1584,44 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     if (moved !== true) checkOpen('没找到「' + label + '」这一页，请从左侧栏手动打开。')
   }
   const checkDot = (ok, skipped) => 'width:7px;height:7px;border-radius:999px;flex:none;margin-top:6px;background:' + (skipped === true ? snapColors().dim : (ok === true ? snapColors().accent : snapColors().danger))
+  /* DX：一键生成 AI 友好排查报告（只读文本），以及主流客户端配置的预览/备份写入。 */
+  const checkReport = () => {
+    checkNote = '正在生成排查报告…'
+    checkShow()
+    fetch('/xiom/troubleshoot', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.text().then((t) => ({ ok: r.ok, t }))).then((x) => {
+      if (x.ok !== true) throw new Error('HTTP ' + String(x.t || '').slice(0, 120))
+      reportText = x.t
+      checkNote = '排查报告已生成：自检结果、最近熔断事件、脱敏配置摘要。可直接复制发给 AI 或贴进 Issue。'
+      checkShow()
+    }).catch((e) => { checkNote = '生成排查报告失败：' + String(e && e.message || e); checkShow() })
+  }
+  const checkCopyReport = () => {
+    if (reportText === null) return
+    const done = () => { checkNote = '已复制到剪贴板。'; checkShow() }
+    const fail = () => { checkNote = '复制不可用：请在下方文本框里全选后复制。'; checkShow() }
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(reportText).then(done).catch(fail); return }
+    } catch {}
+    fail()
+  }
+  const clientsLoad = () => {
+    clientsNote = '正在读取客户端配置…'
+    fetch('/xiom/clients', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()).then((d) => {
+      if (d.ok !== true) throw new Error(String(d.error || '读取失败'))
+      clientsData = d.clients
+      clientsNote = ''
+      checkShow()
+    }).catch((e) => { clientsNote = '读取客户端配置失败：' + String(e && e.message || e); checkShow() })
+  }
+  const clientsApply = (id) => {
+    clientsNote = '正在备份并写入…'
+    checkShow()
+    fetch('/xiom/clients/apply', { method: 'POST', credentials: 'same-origin', headers: Object.assign({ 'content-type': 'application/json' }, uiHeaders()), body: JSON.stringify({ id }) }).then((r) => r.json()).then((d) => {
+      if (d.ok !== true) throw new Error(String(d.error || '写入失败'))
+      clientsNote = '已写入 ' + d.name + '：' + d.file + (d.backup ? '（原文件备份在 ' + d.backup + '）' : '（新建文件）') + '。重启该客户端后生效。'
+      checkShow()
+    }).catch((e) => { clientsNote = '写入失败：' + String(e && e.message || e); checkShow() })
+  }
   const checkShow = () => {
     if (checkBox === null) return
     const c = snapColors()
@@ -1576,6 +1636,8 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     head.appendChild(snapEl('div', 'flex:1'))
     head.appendChild(snapButton(routingState === null ? '别名…' : (routingState.features?.intentAliases === false ? '别名已关' : '别名开'), false, checkToggleAliases))
     head.appendChild(snapButton('诊断包', false, checkDiagnostic))
+    head.appendChild(snapButton('排查报告', false, checkReport))
+    head.appendChild(snapButton(clientsOpen ? '收起客户端' : '客户端配置', false, () => { clientsOpen = !clientsOpen; if (clientsOpen) { clientsPreview = ''; clientsLoad() } else checkShow() }))
     head.appendChild(snapButton('重新检查', true, () => checkLoad('正在检查…')))
     const x = snapEl('button', 'cursor:pointer;border:0;background:none;font-size:16px;line-height:1;padding:0 2px;color:' + c.dim, '×')
     x.type = 'button'
@@ -1586,6 +1648,46 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     checkBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11.5px/1.6 system-ui,sans-serif;margin:3px 0 9px',
       '装完先跑这一遍：模型来源、网关监听、调用密钥、账号池连通、通用上游、模型目录。哪项红就点那项右边的按钮。'))
     if (checkNote !== '') checkBox.appendChild(snapEl('div', 'border-radius:8px;padding:7px 9px;margin-bottom:9px;border:1px solid ' + c.line + ';background:' + c.chip + ';color:' + c.fg + ';font:12px/1.55 system-ui,sans-serif;word-break:break-word', checkNote))
+    if (reportText !== null) {
+      const wrap = snapEl('div', 'border:1px solid ' + c.line + ';border-radius:8px;padding:8px;margin-bottom:9px;background:' + c.chip)
+      const bar = snapEl('div', 'display:flex;gap:6px;align-items:center;margin-bottom:6px')
+      bar.appendChild(snapEl('div', 'flex:1;font:600 12px/1.5 system-ui,sans-serif', 'AI 排查报告（已脱敏）'))
+      bar.appendChild(snapButton('复制全文', true, checkCopyReport))
+      bar.appendChild(snapButton('收起', false, () => { reportText = null; checkShow() }))
+      wrap.appendChild(bar)
+      const ta = snapEl('textarea', 'width:100%;height:180px;box-sizing:border-box;resize:vertical;border:1px solid ' + c.line + ';border-radius:6px;padding:6px;background:' + c.bg + ';color:' + c.fg + ';font:11px/1.5 ui-monospace,Consolas,monospace')
+      ta.readOnly = true
+      ta.value = reportText
+      ta.setAttribute('aria-label', 'AI 排查报告')
+      wrap.appendChild(ta)
+      checkBox.appendChild(wrap)
+    }
+    if (clientsOpen) {
+      const wrap = snapEl('div', 'border:1px solid ' + c.line + ';border-radius:8px;padding:8px;margin-bottom:9px;background:' + c.chip)
+      const bar = snapEl('div', 'display:flex;gap:6px;align-items:center;margin-bottom:6px')
+      bar.appendChild(snapEl('div', 'flex:1;font:600 12px/1.5 system-ui,sans-serif', '客户端一键配置'))
+      bar.appendChild(snapButton('刷新', false, clientsLoad))
+      wrap.appendChild(bar)
+      wrap.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-bottom:6px', '写入前自动按时间戳备份原配置文件；只合并本工具管理的字段，不动其他设置。'))
+      if (clientsNote !== '') wrap.appendChild(snapEl('div', 'font:11.5px/1.55 system-ui,sans-serif;margin-bottom:6px;word-break:break-word', clientsNote))
+      for (const cl of (clientsData ?? [])) {
+        if (cl.ok !== true) { wrap.appendChild(snapEl('div', 'font:11.5px/1.6 system-ui,sans-serif;padding:4px 0;border-top:1px solid ' + c.line, String(cl.name || cl.id || '') + '：' + String(cl.error || '不可用'))); continue }
+        const row = snapEl('div', 'display:flex;gap:6px;align-items:center;padding:5px 0;border-top:1px solid ' + c.line)
+        const info = snapEl('div', 'flex:1;min-width:0')
+        info.appendChild(snapEl('div', 'font:600 11.5px/1.5 system-ui,sans-serif', cl.name + ' · ' + cl.kind))
+        info.appendChild(snapEl('div', 'color:' + c.dim + ';font:10.5px/1.5 system-ui,sans-serif;word-break:break-all', cl.protocol + (cl.file ? ' → ' + cl.file : '')))
+        row.appendChild(info)
+        row.appendChild(snapButton('预览', false, () => { clientsPreview = clientsPreview === cl.id ? '' : cl.id; checkShow() }))
+        if (cl.writable === true) row.appendChild(snapButton('备份并写入', true, () => clientsApply(cl.id)))
+        wrap.appendChild(row)
+        if (clientsPreview === cl.id) {
+          wrap.appendChild(snapEl('pre', 'margin:4px 0 6px;padding:6px;border:1px solid ' + c.line + ';border-radius:6px;background:' + c.bg + ';color:' + c.fg + ';font:10.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all;max-height:150px;overflow:auto', String(cl.content ?? '')))
+          if (cl.note) wrap.appendChild(snapEl('div', 'color:' + c.dim + ';font:10.5px/1.5 system-ui,sans-serif;margin-bottom:6px', cl.note))
+        }
+      }
+      if (clientsData === null && clientsNote === '') wrap.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', '正在读取…'))
+      checkBox.appendChild(wrap)
+    }
     if (checkData !== null) {
       for (const row of (checkData.checks ?? [])) {
         const line = snapEl('div', 'display:flex;gap:8px;border-top:1px solid ' + c.line + ';padding:8px 0 6px')

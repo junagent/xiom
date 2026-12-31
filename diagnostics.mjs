@@ -164,15 +164,25 @@ export function collectLogs(dir, options = {}) {
 export function jsonEntry(name, value, options = {}) {
   if (value === undefined || value === null) return { name, text: '（这一项在这台机器上不存在）\n' }
   const text = options.mask === false ? JSON.stringify(value, null, 2) : JSON.stringify(maskDeep(value), null, 2)
-  return { name, text: shortenPath(text) + '\n' }
+  /* maskDeep 只看键名；值里夹带的 Bearer/key …/xiom-… 形状再由 scrubText 抹一遍。 */
+  return { name, text: shortenPath(scrubText(text)) + '\n' }
+}
+
+/* 每个诊断包根目录都带一份 troubleshoot.md：调用方已经放进去就原样保留，否则用传入的排查数据现生成。 */
+export const TROUBLESHOOT_NAME = 'troubleshoot.md'
+export function ensureTroubleshoot(entries, input = {}) {
+  const list = Array.isArray(entries) ? entries : []
+  if (list.some((e) => e && e.name === TROUBLESHOOT_NAME)) return list
+  return [...list, { name: TROUBLESHOOT_NAME, text: troubleshootReport(input) }]
 }
 
 /** Write the bundle and hand back where it landed. */
 export function writeBundle(file, entries, options = {}) {
-  const zip = buildZip(entries, options)
+  const full = ensureTroubleshoot(entries, options.troubleshoot === undefined ? {} : options.troubleshoot)
+  const zip = buildZip(full, options)
   mkdirSync(join(file, '..'), { recursive: true })
   writeFileSync(file, zip)
-  return { file, bytes: zip.length, entries: entries.map((e) => ({ name: e.name, bytes: Buffer.byteLength(String(e.data ?? e.text ?? ''), 'utf8') })) }
+  return { file, bytes: zip.length, entries: full.map((e) => ({ name: e.name, bytes: Buffer.byteLength(String(e.data ?? e.text ?? ''), 'utf8') })) }
 }
 export function readmeText(stamp = '') {
   const lines = [
@@ -184,6 +194,7 @@ export function readmeText(stamp = '') {
     '',
     '文件说明：',
     '  README.txt       这一份',
+    '  troubleshoot.md  AI 友好排查报告（自检、最近熔断事件、脱敏配置摘要），解压即可读',
     '  manifest.json    版本、平台、时间、本次收集到的文件清单',
     '  health.json      网关自报状态（模型数、通道、超时、并发）',
     '  selfcheck.json   八项自检结果',
@@ -199,4 +210,38 @@ export function readmeText(stamp = '') {
     '不想带日志时，生成时选「不含日志」，logs/ 目录就不会出现。',
   ]
   return (stamp === '' ? lines : [lines[0] + '（' + stamp + '）', ...lines.slice(1)]).join('\n') + '\n'
+}
+
+/* --- AI-friendly troubleshooting report ------------------------------------------------ */
+/* 一份纯文本报告：八项自检、最近熔断事件、脱敏配置摘要。直接贴给 AI 或 Issue 用，不写盘、不联网。
+   调用方传进来的每个字段同样按不可信处理：对象键名走 maskDeep，整段再走 scrubText + shortenPath。 */
+const CHECK_STATE_LABEL = { ok: '正常', bad: '异常', skip: '跳过' }
+export function troubleshootReport(input = {}) {
+  const src = input !== null && typeof input === 'object' ? input : {}
+  const at = Number.isFinite(Number(src.at)) ? Number(src.at) : Date.now()
+  const checks = Array.isArray(src.checks) ? src.checks : []
+  const events = Array.isArray(src.breakerEvents) ? src.breakerEvents : []
+  const lines = []
+  lines.push('# XIOM 排查报告')
+  lines.push('版本 ' + String(src.version ?? '未知') + ' · 生成于 ' + new Date(at).toISOString())
+  const failed = checks.filter((c) => c && c.ok !== true && c.skipped !== true)
+  lines.push('', '## 自检（' + checks.length + ' 项，异常 ' + failed.length + ' 项）')
+  if (checks.length === 0) lines.push('（还没有跑过自检）')
+  checks.forEach((c, i) => {
+    const row = c !== null && typeof c === 'object' ? c : {}
+    const state = row.skipped === true ? CHECK_STATE_LABEL.skip : (row.ok === true ? CHECK_STATE_LABEL.ok : CHECK_STATE_LABEL.bad)
+    lines.push((i + 1) + '. [' + state + '] ' + String(row.title ?? row.id ?? '未命名') + '：' + String(row.detail ?? ''))
+  })
+  lines.push('', '## 最近熔断事件（' + events.length + ' 条）')
+  if (events.length === 0) lines.push('（没有熔断事件）')
+  events.slice(0, 20).forEach((e) => {
+    const ev = e !== null && typeof e === 'object' ? e : {}
+    const when = Number.isFinite(Number(ev.at)) ? new Date(Number(ev.at)).toISOString() : '时间未知'
+    const what = ev.kind === 'channel' ? '渠道 ' + String(ev.channel ?? '') : '模型 ' + String(ev.model ?? '')
+    const secs = Math.max(0, Math.round(Number(ev.cooldownMs ?? 0) / 1000))
+    lines.push('- ' + when + ' ' + what + ' 熔断，冷却 ' + secs + ' 秒；原因：' + String(ev.reason ?? '未知'))
+  })
+  lines.push('', '## 配置摘要（已脱敏）')
+  lines.push(JSON.stringify(maskDeep(src.config === undefined ? {} : src.config), null, 2))
+  return scrubText(shortenPath(lines.join('\n'))) + '\n'
 }
