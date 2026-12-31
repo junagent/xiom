@@ -2,7 +2,7 @@
 
 XIOM 的版本号为三段式：**主版本.次版本.修订**。任何能改变外部行为的东西（新增协议、新增面板、配置格式变化）都会升次版本；只修 bug 的升修订。
 
-## 未发布 — 生产级加固
+## 1.5.0 — 2026-12-31
 
 **公共解析层、成本防线与开箱即用的接入体验**
 
@@ -14,10 +14,14 @@ XIOM 的版本号为三段式：**主版本.次版本.修订**。任何能改变
 - **路由轨迹可视化**：所有别名响应新增纯 ASCII 响应头 `x-xiom-route-summary`（`alias=…; selected=…; channel=…; score=…; candidates=…; skipped=cooling:2,over_budget:1; attempts=…; degraded=…; error=…`），账本 `routeTrace.routeSummary` 保存中文决策说明（选中渠道与得分、各跳过原因计数、尝试次数、降级与错误码）。
 - **熔断事件环形缓冲**：渠道级与模型级熔断各记一条 `{at,kind,channel,model,reason,cooldownMs}`（最多 30 条），`/health` 返回最近 10 条，`gateway.breakerEvents()` 供排查报告使用。
 - **AI 友好排查报告**：`diagnostics.troubleshootReport` 拼装自检各项状态、最近熔断事件与脱敏配置摘要，整段过 `scrubText`/`shortenPath`；`GET /xiom/troubleshoot`（UI token）返回纯文本，自检面板新增「排查报告」按钮可一键复制。诊断包与它同源：`ensureTroubleshoot` 在 `writeBundle` 落盘前自动生成 `troubleshoot.md` 放到 zip 根目录（`manifest.json` 的 `files` 同步列出），`jsonEntry` 的文本也补一遍 `scrubText`，值里夹带的 `Bearer …`/`key …`/`xiom-…` 不再漏出。
-- **主流客户端一键配置（`clients.mjs`）**：`GET /xiom/clients` 列出 Claude Code、Codex CLI、Aider、OpenCode 的写入方案与 Cline、Continue、Cursor、Cherry Studio、Open WebUI 的只读片段；OpenCode 合并写入 `provider.xiom`（`@ai-sdk/openai-compatible`、`options.baseURL`、`options.apiKey`、`models`）并把顶层 `model` 指向 `xiom/<模型>`，其余 provider 与用户模型保留；Codex 预览提示需在环境变量 `XIOM_API_KEY` 里放网关密钥；`POST /xiom/clients/apply` 在写入前按本地时间戳备份原文件（`<文件>.xiom-backup-YYYYMMDD-HHmmss`，同秒冲突加序号），Claude Code 合并 JSON `env`，OpenCode 合并 JSON `provider.xiom` 并设置顶层 `model`，Codex/Aider 以标记块前置并清理冲突键（Codex 预览提示需把网关密钥放进环境变量 `XIOM_API_KEY`），写入先落同目录临时文件再改名替换，重复执行幂等；原文件不是合法 JSON、密钥为空或含换行、未知或不可写客户端一律拒绝且不落盘。
+- **主流客户端一键配置（`clients.mjs`）**：`GET /xiom/clients` 列出 Claude Code、Codex CLI、Aider、OpenCode、Continue 五款可写方案与 Cline / Roo Code、Cursor、Cherry Studio、Open WebUI 四款只读片段（Cline 另检测本机扩展）；OpenCode 合并写入 `provider.xiom`（`@ai-sdk/openai-compatible`、`options.baseURL`、`options.apiKey`、`models`）并把顶层 `model` 指向 `xiom/<模型>`，其余 provider 与用户模型保留；Codex 预览提示需在环境变量 `XIOM_API_KEY` 里放网关密钥；`POST /xiom/clients/apply` 在写入前按本地时间戳备份原文件（`<文件>.xiom-backup-YYYYMMDD-HHmmss`，同秒冲突加序号），Claude Code 合并 JSON `env`，OpenCode 合并 JSON `provider.xiom` 并设置顶层 `model`，Codex/Aider 以标记块前置并清理冲突键（Codex 预览提示需把网关密钥放进环境变量 `XIOM_API_KEY`），写入先落同目录临时文件再改名替换，重复执行幂等；原文件不是合法 JSON、密钥为空或含换行、未知或不可写客户端一律拒绝且不落盘。
 - **前端长列表分批渲染**：模型目录首屏渲染 60 行、用量账本「归因」14 项与「最近调用」12 条，其余由「显示更多」每次追加（模型 +60、归因 +30、最近调用 +40），筛选词变化或重新打开面板回到首屏；模型目录原先超过 60 个只能靠筛选找，现在可以逐个展开。账本详情新增「决策说明」一行，直接显示 `routeTrace.routeSummary`。
 - **路由摘要原因码对外契约**：`routing.mjs` 导出 `SKIP`（新增 `downgrade_disabled`、`below_downgrade_floor` 两个具名常量并替换字符串字面量），`gateway.mjs` 导出 `ROUTE_SKIP_REASON_CODES`（`SKIP` 全部取值 + `unknown`）；`INTENT-ROUTING.md` 新增「响应头 `x-xiom-route-summary` 与跳过原因码」章节，列出全部 16 个原因码、中文说明与触发条件（含上游新增的 `vision_unverified`、`json_schema_unverified`，中文映射同步补进 `SKIP_REASON_CN`）。
-- 测试 307 → 377 条：其中 `test/hardening.test.mjs` 30 条离线契约断言（含真实诊断包 zip 内存解压逐文件扫描明文密钥片段与宿主路径、OpenCode/Codex 写入、原因码三方一致性）；Windows 上没有 `sha256sum`/`shasum` 时校验和用例只跳过外部复核并保留清单格式断言。
+- **Continue 可写 + Cline / Roo Code 本机检测**：Continue 目标文件自动选择——`~/.continue/config.yaml` 存在用它，否则 `config.json` 存在用它，都没有则新建 `config.yaml`；YAML 在 `models:` 段尾插入两空格缩进的标记块列表项，JSON 过滤旧的 `xiomGateway: true` 条目后追加一条并保留用户模型与其他键；`models` 是行内数组（`models: [a, b]`）时拒绝并说明原因，原文件不动、不留备份或临时文件。Cline / Roo Code 仍为只读模板，但会检查 `~/.vscode`、`~/.vscode-insiders`、`~/.cursor`、`~/.windsurf` 的扩展目录，面板提示本机是否已装 `saoudrizwan.claude-dev-*` / `rooveterinaryinc.roo-*`。
+- **一键还原 `POST /xiom/clients/revert`**：移除 XIOM 写入的内容——Claude Code 删除 `env` 里三个键（`env` 空了连 `env` 一起删），OpenCode 删除 `provider.xiom` 与指向 `xiom/` 的顶层 `model`，Continue 删除带 `xiomGateway: true` 的条目或 YAML 标记块，Codex/Aider 删除标记块；文件因此变空就删掉（`mode: 'removed'`；OpenCode 新建文件移除 `provider.xiom` 与顶层 `model` 后为空同样直接删除，不留 `{}` 空壳）。有备份时优先恢复最近一份**干净**备份（`mode: 'backup'`）：写入前用 `managedByUs` 判断文件是否已被 XIOM 接管，已接管时重复写入不再生成新备份（`unchanged: true, backup: null`），旧版本留下的带标记备份在还原时会被跳过，不会把 XIOM 配置当用户原文件恢复。未知客户端、只读模板、没有配置文件都返回明确错误。
+- **路由决策统计接入 `/health` 与自检**：`createRoutingStats` / `recordRoutingDecision` / `routingStatsSummary` 汇总进程启动以来的意图路由决策——按虚拟模型（`xiom/*`）的请求数、命中模型与渠道、错误码、成本类型（free/subscription/paid/unknown/none）分布，全局跳过原因频次排行、Top 模型/渠道、最近 20 条决策（时间、别名、选中模型、渠道、成本类型、错误码、去重后的跳过原因）；利用率给出免费、订阅、免费或订阅合计、付费占比。显式模型请求不计入；统计失败不影响响应收尾。`GET /health` 的 `routingStats` 与自检接口 `/xiom/selfcheck` 返回的 `routingStats` 读取同一份摘要，自检面板在八项检查下方以「意图路由决策（本进程累计 N 次）」区块展示各别名请求数、跳过原因排行与免费/订阅利用率。
+- **长上下文与流式错误边界**：Anthropic 流式 `error` 事件不再把上游 429/529/503 压平成 `api_error`——`anthropicErrorTypeOf` 按状态映射为 `rate_limit_error` / `overloaded_error` 等，并保留 `requestId`；流式收尾幂等——重复 `fail`/迟到的 `finish` 与事件只发一帧错误、不再追加 `message_stop`；`executeAlias` 捕获 `attemptChat` 抛出的意外异常并归一为 502 `gateway_error`，槽位仍由 `finally` 释放；`attemptChat` 每次尝试注册的 `res` close 监听在尝试结束时移除，多轮长上下文重试不再累积监听器。
+- 测试 307 → 389 条：其中 `test/hardening.test.mjs` 41 条离线契约断言（含真实诊断包 zip 内存解压逐文件扫描明文密钥片段与宿主路径、OpenCode/Codex 写入、Continue YAML/JSON 写入与拒绝、Cline 检测、一键还原与 OpenCode 新建文件还原删除、Anthropic 流式 429 映射、路由决策统计、原因码三方一致性）；`test/contract.test.mjs` 新增 `/health` 的 `routingStats` 端到端断言；Windows 上没有 `sha256sum`/`shasum` 时校验和用例只跳过外部复核并保留清单格式断言。
 
 ## 1.4.7 — 2026-12-25
 

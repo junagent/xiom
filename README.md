@@ -13,11 +13,26 @@ Point any client that accepts a custom base URL at it (Cherry Studio, Cline, Cur
 - **Local only.** The gateway binds to loopback. Nothing is proxied through us, and there is no account to create.
 - **Free tier is not crippled.** Unlimited use, no time limit. Pro is a single buyout (¥49 / ~$7 equivalent, lifetime license with 12 months of updates) that only lifts scale limits: routes per chain, upstream count, concurrent keys, LAN sharing, ledger retention.
 - **Offline license.** Pro is an Ed25519-signed string you paste in. Verification happens on your machine with a bundled public key — no activation server that can be shut down.
+- **One-click client setup.** Nine clients are covered. Claude Code, Codex CLI, Aider, OpenCode and Continue are written for you — timestamped backup of the old file first, atomic replace, idempotent marker block, and a one-click revert. Cline / Roo Code (with local extension detection), Cursor, Cherry Studio and Open WebUI get ready-to-paste config or env templates.
+- **Troubleshooting a stranger can read.** The diagnostics zip now ships `troubleshoot.md`: the eight self-checks, recent breaker events and a scrubbed config summary in plain text, safe to paste into an issue or hand to an AI.
+
+### How XIOM differs from other gateways
+
+| | **XIOM Desktop** | LiteLLM | One-API | APP_1xy / new-api class (online relay panels) |
+| --- | --- | --- | --- | --- |
+| **Deployment** | Windows desktop exe, double-click, loopback only | Self-hosted Python proxy (server / container) | Self-hosted Go service + database | Operated service or self-hosted web panel |
+| **Accounts already signed in on this PC** | Core feature: aggregates the local logged-in account pool | No — credentials must be supplied | No — upstream keys must be supplied | No |
+| **Client setup** | 9 clients: 4 written safely (backup + atomic replace + revert), 5 get templates | YAML config; each client configured by hand | Web console; clients configured by hand | Web console; clients configured by hand |
+| **Intent routing & cost guardrails** | 6 virtual models; paid fallback off by default; unknown-price models blocked; per-request and per-day budgets checked before any upstream call | Configurable router and budgets, defined in server config | Quotas and billing configured on the server | Billing handled by the platform |
+| **License / telemetry** | Ed25519 offline buyout; no activation server; no telemetry | Open-source core + paid enterprise tier | Open-source, self-hosted | Per operator |
+| **Best fit** | One person on one Windows PC | Teams with servers and ops staff | Teams with servers and ops staff | Users who want a hosted relay |
 
 ```bash
 # 30-second check once it is running
 curl http://127.0.0.1:8326/v1/models -H "Authorization: Bearer <your-master-key>"
 ```
+
+**Quick verification:** run `npm run verify` (source gate + offline test suite + secret scan) or see [出问题怎么办](#出问题怎么办) for the built-in self-check and diagnostics bundle. **Troubleshooting:** [troubleshooting guide](https://junagent.github.io/xiom/guide/troubleshooting/) · [troubleshoot.md in the diagnostics zip](#出问题怎么办) · [INTENT-ROUTING.md](INTENT-ROUTING.md).
 
 **Download:** [latest release](https://github.com/junagent/xiom/releases/latest) (Windows installer or portable exe) · **Site:** [junagent.github.io/xiom](https://junagent.github.io/xiom/) · **Guides:** [configuration](https://junagent.github.io/xiom/guide/)
 
@@ -46,7 +61,7 @@ XIOM 是一个 Windows 桌面应用：它把本机已登录的账号和你自己
    - **自带 API Key**：顶栏「上游」→「添加」→ 填别名 + baseURL + Key（例如别名 `openai`、地址 `https://api.openai.com/v1`）→ 模型形如 `openai/gpt-4o-mini`。
 3. **拿密钥**：顶栏「网关」页生成/查看主密钥。
 4. **自我确认**：顶栏「自检」八项全绿即通。哪项红，那行右边就有按钮带你去修。
-5. **接客户端**：把下面三段里的任意一段填进你的客户端（密钥换成本机主密钥）。
+5. **接客户端**：顶栏「网关」→「客户端配置」里选你的客户端，点「写入配置」即可 —— 写之前会按时间戳备份原文件，写坏了能点「还原」。覆盖 9 款：Claude Code、Codex CLI、Aider、OpenCode、Continue 可直接写入（Continue 自动选 `~/.continue/config.yaml` 或 `config.json` 并保留你已有的模型）；Cline / Roo Code（自动检测本机编辑器扩展）、Cursor、Cherry Studio、Open WebUI 给出可复制的配置或环境变量模板。也可以手填下面的环境变量（密钥换成本机主密钥）：
 
 ```bash
 # OpenAI Chat Completions / Responses
@@ -73,7 +88,8 @@ curl http://127.0.0.1:8326/v1/chat/completions \
 
 1. 顶栏「自检」—— 八项直接告诉你卡在哪（账号来源、网关、端口、密钥、账号池、通用上游、模型目录、授权）。
 2. 还不行就点「自检」面板里的**诊断包**：桌面上得到一个脱敏 zip（配置、日志、自检结果；密钥只留前 4 后 4 位，
-   路径里的用户名换成 `<home>`）。发到 issue 里，维护者不用再问你十个问题。
+   路径里的用户名换成 `<home>`）。压缩包根目录里的 `troubleshoot.md` 是给 AI 和人看的结构化排查报告：八项自检状态、
+   最近熔断事件、脱敏配置摘要，直接贴进 issue 或对话即可，维护者不用再问你十个问题。
 
 ![自检与诊断包](docs/shots/selfcheck.png)
 
@@ -85,9 +101,10 @@ curl http://127.0.0.1:8326/v1/chat/completions \
 | 登录通道 | 目录收录 24 家厂商的扫码 / 网页登录入口（收录不等于已验证可用，以本机登录与验证状态为准） |
 | 聚合渠道 | 目录收录 77 家外部厂商的 API Key 接入方式（收录不等于已验证可用） |
 | 通用上游 | 任意 OpenAI 兼容端点（自建 vLLM / OpenRouter / 官方 API），按 `别名/模型` 寻址，不依赖账号池 |
-| 路由 | 把多个模型串成一条链（兜底 / 轮转 / 加权），被限流自动切下一个 |
+| 路由 | 把多个模型串成一条链（兜底 / 轮转 / 加权），被限流自动切下一个；`/health` 给出最近 24 小时的意图路由决策摘要（各虚拟模型命中分布、跳过原因频次排行、免费/订阅渠道利用率） |
 | 意图别名 | 模型名填 `xiom/auto`/`coding`/`fast`/`cheap`/`subscription`/`free` 按意图选渠道；付费 fallback 默认关、预算护栏调用前拦截、风险渠道默认排除、每次选择有轨迹。详见 [INTENT-ROUTING.md](INTENT-ROUTING.md) |
 | 网关 | 本机三种协议的端点，多密钥（各自 rpm 与并发）、可对局域网开放 |
+| 客户端配置 | 9 款主流编码代理与对话客户端：Claude Code / Codex CLI / Aider / OpenCode / Continue 一键写入（时间戳备份 + 同目录临时文件原子替换 + 幂等标记块），并可一键还原为写入前内容；Cline / Roo Code / Cursor / Cherry Studio / Open WebUI 提供只读模板 |
 | 不会白等 | 非流式 120 秒看门狗（死渠道立刻 504）；同一渠道连续硬失败整体熔断 10 分钟 |
 | 并发分槽 | 按渠道限流（默认每渠道 8），一个慢渠道吃不满全局 |
 | 报错说人话 | 上游「超上下文 / 没额度 / 没凭据」翻成可读文案并保留原话；配 `context.json` 可提前拦截、夹 `max_tokens` |
@@ -141,7 +158,7 @@ Pro 解锁的是 7 位「团队 / 规模化」能力，每一条在免费版里�
 | `POST /v1/responses` | OpenAI Responses；支持 `store`、`previous_response_id` 续接、`GET /v1/responses/{id}`、`…/input_items`、`DELETE` |
 | `POST /v1/messages` | Anthropic Messages（Claude Code / Cline 直连），含 `count_tokens` |
 | `POST /v1/embeddings` | 仅在配置了向量上游时转发；没有就**明确 501**，不编造向量 |
-| `GET /health` | 协议路径、超时档位、渠道熔断与并发、密钥限额、上下文窗口表来源、通用上游摘要 |
+| `GET /health` | 协议路径、超时档位、渠道熔断与并发、密钥限额、上下文窗口表来源、通用上游摘要、最近意图路由决策摘要（`routing.decisions`：按虚拟模型命中分布与跳过原因频次） |
 
 鉴权：`Authorization: Bearer <key>` 或 `x-api-key: <key>`。明文只在创建时显示一次（磁盘上只有 sha256）。
 
@@ -200,7 +217,7 @@ npm test
 `test/contract.test.mjs` 用 `test/stub-relay.mjs` 这个脚本化的假 relay 顶替上游，真网关跑在
 `127.0.0.1:0`，覆盖四个协议的形状、翻译、错误面、渠道熔断与凭据哨兵，以及踩过的坑（上游每帧重复工具名、只回
 推理内容、客户端断开要中止上游、上游把错误套两层 JSON）。不依赖账号池、不联网、可重复。
-`test/hardening.test.mjs` 另用 24 条纯函数断言覆盖公共 SSE 解析（多行 data、CRLF、截断末帧、缓冲上限）、深度错误归一化、usage 结构化提取、路由轨迹说明、Anthropic 缓存统计映射、客户端配置的备份/幂等/拒绝损坏文件，以及排查报告的脱敏。
+`test/hardening.test.mjs` 另用 41 条纯函数断言覆盖公共 SSE 解析（多行 data、CRLF、截断末帧、缓冲上限）、深度错误归一化、usage 结构化提取、路由轨迹说明、Anthropic 缓存统计映射与流式错误类型归一化、九款客户端的检测/写入/幂等/还原/拒绝损坏文件、路由决策统计，以及排查报告与诊断包 zip 的脱敏。`test/contract.test.mjs` 的 `/health` 契约同时断言 `routingStats` 的别名分布、跳过原因与错误码记录。
 
 ## 校验与自行构建
 

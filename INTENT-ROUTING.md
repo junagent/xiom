@@ -123,3 +123,20 @@ alias=xiom/<别名>; selected=<选中模型>; channel=<渠道>; score=<0.00>; ca
 显式模型与旧路由链照常；`GET /v1/models` 也不再列别名。
 `routing.json`（别名/护栏/风险标签）纳入配置快照，可一键回滚；
 回滚把别名/护栏/风险标签/审计恢复到快照时点；用量轨迹不在快照内，不会被回滚删除；回滚前会自动再存一份。
+
+## 决策统计（`GET /health` 的 `routingStats`）
+
+网关进程启动以来每次意图路由决策（含被护栏拦截的失败请求）都计入内存统计；
+显式模型请求不计入，重启归零。`/xiom/selfcheck` 返回同一份 `routingStats`，
+自检面板以「意图路由决策（本进程累计 N 次）」区块展示。
+
+| 字段 | 含义 |
+| --- | --- |
+| `total` | 意图路由请求总数 |
+| `since` | 统计起点（毫秒时间戳） |
+| `aliases[]` | 按 `xiom/*` 聚合：`requests`、`models[{model,count}]`、`channels[{channel,count}]`、`errors[{code,count}]`、`costBasis{free,subscription,paid,unknown,none}`；按请求数降序 |
+| `skipReasons[]` | 全部请求的跳过原因频次 `[{reason,count}]`，按次数降序；`reason` 即上表 16 个原因码 |
+| `topModels[]` / `topChannels[]` | 命中模型 / 渠道 Top 12 `[{model|channel,count}]` |
+| `costBasis` | 全局成本类型分布：`free`、`subscription`、`paid`、`unknown`、`none`（未选中任何渠道） |
+| `utilization` | `free` / `subscription` / `freeOrSubscription` / `paid` 占比（0–1，四位小数） |
+| `recent[]` | 最近 20 条决策（倒序）：`{at, alias, selectedModel, channel, costBasis, errorCode, skipped[]}`，`skipped` 为去重后的原因码（最多 8 个） |

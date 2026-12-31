@@ -1,6 +1,6 @@
 # XIOM 功能与边界说明书
 
-版本 1.4.7 · 生成于 2026-12-25 · 本文件描述主干代码（tag `v1.4.7`）的**实际运行行为**（不是愿望清单）；截至 2026-12-29，GitHub Releases 最新已发布安装包仍为 `v1.4.0`（`v1.4.7` 尚未构建并上传 Release exe）。
+版本 1.5.0 · 生成于 2026-12-31 · 本文件描述主干代码（tag `v1.5.0`）的**实际运行行为**（不是愿望清单）；截至 2026-12-31，GitHub Releases 最新已发布安装包为 `v1.5.0`。
 
 ## 1. 这是什么
 
@@ -9,8 +9,8 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | 项 | 值 |
 | --- | --- |
 | 安装目录 | `%LOCALAPPDATA%\Programs\XIOM\XIOM.exe` |
-| 安装包 | `release\XIOM Setup 1.4.7.exe`（NSIS，可选安装目录；需本地构建，当前 GitHub Releases 最新已发布为 `v1.4.0`） |
-| 便携包 | `release\XIOM-Portable-1.4.7.exe`（`npm run dist:portable` 产出，单文件免安装；当前 GitHub Releases 最新已发布为 `v1.4.0`） |
+| 安装包 | `release\XIOM Setup 1.5.0.exe`（NSIS，可选安装目录；随 `v1.5.0` GitHub Release 发布） |
+| 便携包 | `release\XIOM-Portable-1.5.0.exe`（`npm run dist:portable` 产出，单文件免安装；随 `v1.5.0` GitHub Release 发布） |
 | 界面端口 | `http://127.0.0.1:8325`（默认；被占则顺延，见 §6.15） |
 | 网关端口 | `127.0.0.1:8326`（OpenAI 兼容；被占则自动换端口并在面板与自检里说明，见 §6.15） |
 | 池子内部 relay | `127.0.0.1:8331`（由宿主分配，仅本进程内部使用，不要对外暴露） |
@@ -56,7 +56,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | `/v1/messages` | POST | 可用 | Anthropic 协议（Claude Code / Cline 直连）；流式/非流式、`tool_use`、`ping` 心跳 |
 | `/v1/messages/count_tokens` | POST | 可用 | 估算值（JSON 长度 / 4），非真实分词 |
 | `/v1/embeddings` | POST | **501** | 见 4.1：当前没有向量渠道，明确拒绝而不是假成功；可插拔真实向量服务 |
-| `/health` | GET | 可用 | `{ok, models, responses, messages, store, embeddings, modelHealth, channels, channelLimits, timeouts, listen, lan, limits}` |
+| `/health` | GET | 可用 | `{ok, models, responses, messages, store, embeddings, modelHealth, channels, channelLimits, timeouts, listen, lan, limits, breakerEvents, routingStats}`；`routingStats` 为进程启动以来意图路由决策摘要（见 INTENT-ROUTING.md） |
 
 **思考挡位**：`/v1/responses` 的 `reasoning.effort`，以及 Anthropic `/v1/messages` 的 `thinking.budget_tokens`（≤2048→low、≤10240→medium、≤32768→high、更大→max），都会翻成上游的 `reasoning_effort`；`none`/`off` 则一个字段都不发。回包里回显 `reasoning: {effort, summary: null}`。
 Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic 客户端指到 `http://127.0.0.1:8326`）+ 网关 key 即可。托盘菜单里可一键复制 `/v1/responses`、`/v1/messages` 示例。
@@ -119,17 +119,21 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 
 ### 3.5 客户端一键配置（自检面板 →「客户端配置」）
 
-`GET /xiom/clients` 返回每个客户端的接入方案（当前网关地址、主密钥、模型留空表示由客户端自选）；`POST /xiom/clients/apply`（body `{ "id": "<客户端 id>" }`）执行写入。
+`GET /xiom/clients` 返回每个客户端的接入方案（当前网关地址、主密钥、模型留空表示由客户端自选）；`POST /xiom/clients/apply`（body `{ "id": "<客户端 id>" }`）执行写入；`POST /xiom/clients/revert`（body `{ "id": "<客户端 id>" }`）执行一键还原。
 
 | 客户端 id | 名称 | 写入方式 | 目标文件 |
 | --- | --- | --- | --- |
 | `claude-code` | Claude Code | 合并 JSON 的 `env`：`ANTHROPIC_BASE_URL`、`ANTHROPIC_AUTH_TOKEN`（未指定模型不写 `ANTHROPIC_MODEL`），其余键原样保留 | `~/.claude/settings.json` |
 | `codex` | Codex CLI | 在文件最前面写入标记块 `# >>> xiom gateway >>>` … `# <<< xiom gateway <<<`：顶层 `model_provider = "xiom"`、可选 `model`，`[model_providers.xiom]` 的 `name` / `base_url` / `env_key = "XIOM_API_KEY"` / `wire_api = "responses"`；旧的同名顶层键与旧 `[model_providers.xiom]` 表会被清掉，用户其他表保留；密钥不写进 TOML，预览会提示把网关密钥放进环境变量 `XIOM_API_KEY` | `~/.codex/config.toml` |
 | `aider` | Aider | 标记块内 `openai-api-base`、`openai-api-key`、可选 `model: openai/<模型>`；旧的同名顶层键被替换 | `~/.aider.conf.yml` |
-| `opencode` | OpenCode | 合并 JSON：`provider.xiom` 写入 `npm: "@ai-sdk/openai-compatible"`、`name: "XIOM"`、`options.baseURL` / `options.apiKey`、`models.<模型>`，顶层 `model` 设为 `xiom/<模型>`（默认 `xiom/xiom/auto`）；其他 provider、`$schema`、主题与用户已有模型保留 | `~/.config/opencode/opencode.json` |
-| `cline` / `continue` / `cursor` / `cherry-studio` / `open-webui` | 对应客户端 | 只读片段：界面里照着填 Base URL、API Key、模型名，不写磁盘 | — |
+| `opencode` | OpenCode | 合并 JSON：`provider.xiom` 写入 `npm: "@ai-sdk/openai-compatible"`、`name: "XIOM"`、`options.baseURL` / `options.apiKey`、`models.<模型>`，顶层 `model` 设为 `xiom/<模型>`（默认 `xiom/auto`，对应 `models.auto`）；其他 provider、`$schema`、主题与用户已有模型保留 | `~/.config/opencode/opencode.json` |
+| `continue` | Continue | 自动选文件：`~/.continue/config.yaml` 存在用 YAML（在 `models:` 段尾插入两空格缩进的标记块列表项，保留用户已有模型与其他顶层键）；否则 `config.json` 存在用 JSON（过滤旧的 `xiomGateway: true` 条目后追加 `{title:"XIOM", provider:"openai", model, apiBase, apiKey, xiomGateway:true}`）；都没有则新建 `config.yaml`。`models` 是行内数组（`models: [a, b]`）时拒绝写入 | `~/.continue/config.yaml` 或 `~/.continue/config.json` |
+| `cline` | Cline / Roo Code | 只读片段；同时检查 `~/.vscode`、`~/.vscode-insiders`、`~/.cursor`、`~/.windsurf` 的 `extensions` 目录是否装了 `saoudrizwan.claude-dev-*` / `rooveterinaryinc.roo-*`，返回 `detected` 与对应提示 | — |
+| `cursor` / `cherry-studio` / `open-webui` | 对应客户端 | 只读片段：界面里照着填 Base URL、API Key、模型名，不写磁盘 | — |
 
-写入规则：写前把原文件原样复制为 `<文件>.xiom-backup-YYYYMMDD-HHmmss`（本地时间，同一秒内重复写入顺延为 `-1`、`-2`…，不覆盖旧备份）；目标目录不存在时自动创建；写入先落同目录临时文件再改名替换（写到一半中断不会留下半截配置）；重复执行同一配置字节一致（幂等）。Aider 只清理顶格的同名键，缩进在其他映射下的 `model:` 原样保留。拒绝写入且不落盘、不留备份的情况：未知客户端 id、该客户端只读、当前网关没有可用密钥、密钥含换行、Claude Code 的现有 `settings.json` 或 OpenCode 的现有 `opencode.json` 不是合法 JSON（错误信息写明「不是合法 JSON」，原文件不动）。
+写入规则：写前把原文件原样复制为 `<文件>.xiom-backup-YYYYMMDD-HHmmss`（本地时间，同一秒内重复写入顺延为 `-1`、`-2`…，不覆盖旧备份）；目标目录不存在时自动创建；写入先落同目录临时文件再改名替换（写到一半中断不会留下半截配置）；重复执行同一配置字节一致（幂等）。文件已被 XIOM 接管时（Claude Code 看 `env.ANTHROPIC_BASE_URL` + `env.ANTHROPIC_AUTH_TOKEN`，OpenCode 看 `provider.xiom` 的 `npm`/`name` 与顶层 `model`，Continue JSON 看 `xiomGateway: true` 条目，其余看标记块）不再生成新备份：内容没变返回 `unchanged: true, backup: null`，只轮换密钥则原地替换，唯一那份备份始终是用户原文件。
+
+还原规则（`POST /xiom/clients/revert`）：优先恢复最近一份**干净**备份（`mode: "backup"`），带 XIOM 配置的旧式脏备份会被跳过；没有备份时移除 XIOM 写入的内容（`mode: "block"`），移除后文件为空则直接删除文件（`mode: "removed"`）。未知客户端、只读模板、配置文件不存在都返回 `{ok:false, error}`。Aider 只清理顶格的同名键，缩进在其他映射下的 `model:` 原样保留。拒绝写入且不落盘、不留备份的情况：未知客户端 id、该客户端只读、当前网关没有可用密钥、密钥含换行、Claude Code 的现有 `settings.json` 或 OpenCode 的现有 `opencode.json` 不是合法 JSON（错误信息写明「不是合法 JSON」，原文件不动）。
 
 ## 4. 边界与已知限制（重要，请先读）
 
@@ -177,7 +181,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 - 登记时会去问一次 `/v1/models`；端点不允许列模型（如部分中转）时，保存仍成功但模型列表为空，需要手动填模型名（`models` 字段可逗号分隔）。
 
 ### 4.7 其他
-- 「检查更新」是**假的**：固定显示「已是最新版本 v<package.json 的 version>」（当前 1.4.7），没有自更新通道（按用户指示保持现状）。
+- 「检查更新」是**假的**：固定显示「已是最新版本 v<package.json 的 version>」（当前 1.5.0），没有自更新通道（按用户指示保持现状）。
 - 快照**不含凭据**（`.credentials.yaml` 与密钥）；换机迁移请用「备份」页导出。
 - 快照回滚需重启 XIOM 生效（池子把配置缓存在内存）。
 - 网关 key 用 Windows DPAPI（safeStorage）加密存在 `settings.json` 的 `gatewayKeyEnc`；绑定当前 Windows 账号，换用户/换机需重置。
@@ -443,7 +447,7 @@ node scripts\checksums.mjs
 
 静默安装并核对包内容（asar 路径**不带**前导反斜杠）：
 ```
-spawnSync('release\\XIOM Setup 1.4.7.exe', ['/S'])                 // 约 36–44 秒
+spawnSync('release\\XIOM Setup 1.5.0.exe', ['/S'])                 // 约 36–44 秒
 asar.extractFile(arch, 'gateway.mjs')                            // 核对代码版本
 asar.extractFile(arch, 'renderer\\app.js')
 ```

@@ -28,7 +28,9 @@ description: XIOM 桌面端本地大模型路由网关的架构护栏。修改 g
 | `usage.mjs` | 用量账本 JSONL、`shapeRouteTrace` 白名单、成本汇总、`scrubLedgerText` | 只落盘哈希与白名单字段 |
 | `snapshot.mjs` | 滚动快照与一键回滚（含 sidecar 文件） | 新持久化文件必须登记 |
 | `diagnostics.mjs` | 诊断包 zip、脱敏 `scrubText`/`maskDeep`、`readmeText`、AI 友好排查报告 `troubleshootReport` | 输出前必须脱敏 |
-| `clients.mjs` | 主流客户端配置生成、时间戳备份 + 合并写入（可写：Claude Code、Codex CLI、Aider、OpenCode；只读片段：Cline、Continue、Cursor、Cherry Studio、Open WebUI） | 只写用户主目录下目标配置文件，写前必须备份；原文件损坏时拒绝写入；不触碰上游主配置 |
+| `clients.mjs` | 主流客户端配置生成、时间戳备份 + 合并写入 + 一键还原（可写：Claude Code、Codex CLI、Aider、OpenCode、Continue；只读片段：Cline / Roo Code 带本机扩展检测、Cursor、Cherry Studio、Open WebUI）。`managedByUs` 判断文件是否已被接管：已接管不重复备份，还原优先恢复干净备份，其次移除标记块/接管键 | 只写用户主目录下目标配置文件，写前必须备份用户原文件；原文件损坏或无法安全合并时拒绝写入；不触碰上游主配置 |
+| `sse.mjs` | 公共 SSE 解析（多行 data、CRLF、截断末帧、8 MiB 缓冲上限） | 流式透传的唯一解析入口 |
+| `routing.mjs` / `retry-policy.mjs` | 意图路由候选打分与 `SKIP` 原因码常量；重试/熔断判定 | `SKIP` 值即 `x-xiom-route-summary` 与 `INTENT-ROUTING.md` 契约，改枚举必须三处同步 |
 | `main.mjs` | Electron 主进程、UI 后端 `/xiom/*` 路由、sidecar 读写、调用 `createGateway` | 不把壳层配置写进上游主配置 |
 | `renderer/app.js`、`index.html` | 管理界面：模型目录、用量账本、快照列表（长列表分页/增量渲染）、错误人话翻译并保留原始 `error.code` | 不吞掉后端错误码 |
 | `scripts/patch-*.mjs` | 打包前对上游依赖的源码补丁 | 必须幂等 |
