@@ -1604,12 +1604,12 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     } catch {}
     fail()
   }
-  const clientsLoad = () => {
+  const clientsLoad = (notice) => {
     clientsNote = '正在读取客户端配置…'
     fetch('/xiom/clients', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()).then((d) => {
       if (d.ok !== true) throw new Error(String(d.error || '读取失败'))
       clientsData = d.clients
-      clientsNote = ''
+      clientsNote = typeof notice === 'string' ? notice : ''
       checkShow()
     }).catch((e) => { clientsNote = '读取客户端配置失败：' + String(e && e.message || e); checkShow() })
   }
@@ -1621,6 +1621,15 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       clientsNote = '已写入 ' + d.name + '：' + d.file + (d.backup ? '（原文件备份在 ' + d.backup + '）' : '（新建文件）') + '。重启该客户端后生效。'
       checkShow()
     }).catch((e) => { clientsNote = '写入失败：' + String(e && e.message || e); checkShow() })
+  }
+  const clientsRevert = (id) => {
+    clientsNote = '正在还原…'
+    checkShow()
+    fetch('/xiom/clients/revert', { method: 'POST', credentials: 'same-origin', headers: Object.assign({ 'content-type': 'application/json' }, uiHeaders()), body: JSON.stringify({ id }) }).then((r) => r.json()).then((d) => {
+      if (d.ok !== true) throw new Error(String(d.error || '还原失败'))
+      const how = d.mode === 'backup' ? '已从时间戳备份还原' : (d.mode === 'removed' ? '已移除 XIOM 写入的配置，并删除了只剩空壳的配置文件' : '已移除 XIOM 写入的标记块')
+      clientsLoad(d.name + '：' + how + '。重启该客户端后生效。')
+    }).catch((e) => { clientsNote = '还原失败：' + String(e && e.message || e); checkShow() })
   }
   const checkShow = () => {
     if (checkBox === null) return
@@ -1675,10 +1684,13 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
         const row = snapEl('div', 'display:flex;gap:6px;align-items:center;padding:5px 0;border-top:1px solid ' + c.line)
         const info = snapEl('div', 'flex:1;min-width:0')
         info.appendChild(snapEl('div', 'font:600 11.5px/1.5 system-ui,sans-serif', cl.name + ' · ' + cl.kind))
-        info.appendChild(snapEl('div', 'color:' + c.dim + ';font:10.5px/1.5 system-ui,sans-serif;word-break:break-all', cl.protocol + (cl.file ? ' → ' + cl.file : '')))
+        info.appendChild(snapEl('div', 'color:' + c.dim + ';font:10.5px/1.5 system-ui,sans-serif;word-break:break-all', cl.protocol + (cl.file ? ' → ' + cl.file : '') + (cl.detected === true ? ' · 已检测到扩展' : '')))
         row.appendChild(info)
         row.appendChild(snapButton('预览', false, () => { clientsPreview = clientsPreview === cl.id ? '' : cl.id; checkShow() }))
-        if (cl.writable === true) row.appendChild(snapButton('备份并写入', true, () => clientsApply(cl.id)))
+        if (cl.writable === true) {
+          row.appendChild(snapButton('备份并写入', true, () => clientsApply(cl.id)))
+          row.appendChild(snapButton('还原', false, () => clientsRevert(cl.id)))
+        }
         wrap.appendChild(row)
         if (clientsPreview === cl.id) {
           wrap.appendChild(snapEl('pre', 'margin:4px 0 6px;padding:6px;border:1px solid ' + c.line + ';border-radius:6px;background:' + c.bg + ';color:' + c.fg + ';font:10.5px/1.5 ui-monospace,Consolas,monospace;white-space:pre-wrap;word-break:break-all;max-height:150px;overflow:auto', String(cl.content ?? '')))
@@ -1709,6 +1721,24 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
         const up = sum.upstreams ?? null
         checkBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:6px;padding-top:7px;color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif',
           '账号 ' + String(sum.accounts ?? 0) + '（有效 ' + String(sum.accountsLive ?? 0) + '）· 上游 ' + String(up === null ? 0 : up.total) + ' 个（模型 ' + String(up === null ? 0 : up.models) + '）· 网关 ' + (sum.gateway === true ? '在监听' : '没在监听') + ' · 密钥 ' + String(sum.keys ?? 0) + ' 个'))
+      }
+      const rs = checkData.routingStats ?? null
+      if (rs !== null && typeof rs === 'object') {
+        const box = snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:7px;padding-top:7px')
+        box.appendChild(snapEl('div', 'font:600 11.5px/1.5 system-ui,sans-serif', '意图路由决策（本进程累计 ' + String(rs.total ?? 0) + ' 次）'))
+        const pct = (v) => String(Math.round(Number(v ?? 0) * 1000) / 10) + '%'
+        const util = rs.utilization ?? {}
+        box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', '免费/订阅渠道承接 ' + pct(util.freeOrSubscription) + '（免费 ' + pct(util.free) + ' · 订阅 ' + pct(util.subscription) + ' · 付费 ' + pct(util.paid) + '）'))
+        for (const a of (rs.aliases ?? []).slice(0, 8)) {
+          const cb = a.costBasis ?? {}
+          box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;word-break:break-word',
+            String(a.alias ?? '') + ' · ' + String(a.requests ?? 0) + ' 次（免费 ' + String(cb.free ?? 0) + ' · 订阅 ' + String(cb.subscription ?? 0) + ' · 付费 ' + String(cb.paid ?? 0) + ' · 未选 ' + String(cb.none ?? 0) + '）' +
+            (Array.isArray(a.models) && a.models.length > 0 ? ' · 命中 ' + a.models.slice(0, 3).map((m) => String(m.model) + '×' + String(m.count)).join('、') : '')))
+        }
+        const skips = (rs.skipReasons ?? []).slice(0, 6)
+        if (skips.length > 0) box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;word-break:break-word', '跳过原因排行：' + skips.map((s) => String(s.reason) + '×' + String(s.count)).join(' · ')))
+        else if (rs.total === 0) box.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif', '还没有 xiom/* 别名请求；发一次请求后这里会出现命中与跳过统计。'))
+        checkBox.appendChild(box)
       }
       checkBox.appendChild(snapEl('div', 'color:' + c.dim + ';font:11px/1.6 system-ui,sans-serif;margin-top:5px', '客户端地址：http://127.0.0.1:8326/v1（密钥在「网关」页生成，OpenAI / Responses / Anthropic 三种协议都吃）'))
     }

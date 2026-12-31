@@ -111,6 +111,37 @@ test('/health 报出六个协议入口、超时与限额', async () => {
   assert.equal(r.json.limits.maxConcurrent, 16)
 })
 
+test('/health 的 routingStats 记录意图路由决策：别名分布、跳过原因与错误码', async () => {
+  const before = (await send('/health', { key: null })).json.routingStats
+  assert.ok(before !== null && typeof before === 'object', 'routingStats 随 /health 返回')
+  const t0 = before.total
+  const explicit = await send('/v1/chat/completions', { method: 'POST', body: { model: 'stub:chat', messages: [{ role: 'user', content: 'hi' }] } })
+  assert.equal(explicit.status, 200)
+  assert.equal((await send('/health', { key: null })).json.routingStats.total, t0, '显式模型请求不计入意图路由统计')
+  const alias = await send('/v1/chat/completions', { method: 'POST', body: { model: 'xiom/free', messages: [{ role: 'user', content: 'hi' }] } })
+  assert.ok(alias.status === 200 || alias.status === 403 || alias.status === 503, 'alias status ' + alias.status)
+  const after = (await send('/health', { key: null })).json.routingStats
+  assert.equal(after.total, t0 + 1)
+  const free = after.aliases.find((a) => a.alias === 'xiom/free')
+  assert.ok(free !== undefined && free.requests >= 1, '按虚拟模型聚合命中次数')
+  assert.equal(after.recent[0].alias, 'xiom/free')
+  assert.equal(typeof after.recent[0].at, 'number')
+  assert.ok(Array.isArray(after.recent[0].skipped))
+  if (alias.status === 200) {
+    assert.ok(after.recent[0].selectedModel !== '', '命中时记录选中模型')
+    assert.equal(after.recent[0].costBasis, 'free')
+  } else {
+    assert.ok(after.recent[0].errorCode !== '', '拦截时记录错误码')
+    assert.ok(after.recent[0].skipped.length > 0, '拦截时记录跳过原因')
+    assert.ok(after.skipReasons.some((s) => s.reason !== '' && s.count >= 1), '跳过原因频次排行')
+  }
+  assert.ok(Array.isArray(after.topModels))
+  assert.ok(Array.isArray(after.topChannels))
+  assert.equal(typeof after.utilization.freeOrSubscription, 'number')
+  assert.ok(after.utilization.freeOrSubscription >= 0 && after.utilization.freeOrSubscription <= 1)
+  assert.equal(typeof after.since, 'number')
+})
+
 test('/v1/models 给每个模型打上健康标记', async () => {
   const all = await send('/v1/models')
   assert.equal(all.status, 200)

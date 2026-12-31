@@ -352,6 +352,88 @@ function countSkipped(trace) {
   }
   return counts
 }
+
+/* ---- 意图路由决策统计（/health 与自检面板） ---------------------------------------
+   进程内累计，重启清零：只保留计数与最近 20 条决策摘要，不存请求体、不存密钥。
+   每条 xiom/<别名> 请求在响应结束时记一次（成功、失败、被护栏拦截都算），
+   用来回答「哪个虚拟模型被用得最多、什么原因被跳过、免费/订阅渠道承接了多少」。 */
+const ROUTING_RECENT_LIMIT = 20
+const ROUTING_COST_BASES = Object.freeze(['free', 'subscription', 'paid', 'unknown', 'none'])
+const bumpCount = (map, key) => { if (key !== '') map.set(key, (map.get(key) ?? 0) + 1) }
+const sortedCounts = (map) => [...map.entries()].map(([key, count]) => ({ key, count })).sort((a, b) => b.count - a.count || a.key.localeCompare(b.key))
+
+export function createRoutingStats() {
+  return {
+    total: 0, since: Date.now(),
+    aliases: new Map(), skips: new Map(), models: new Map(), channels: new Map(),
+    costBasis: { free: 0, subscription: 0, paid: 0, unknown: 0, none: 0 },
+    recent: [],
+  }
+}
+
+export function recordRoutingDecision(stats, trace, at = Date.now()) {
+  if (stats === null || typeof stats !== 'object' || trace === null || typeof trace !== 'object') return stats
+  const aliasName = typeof trace.alias === 'string' ? trace.alias : ''
+  if (aliasName === '') return stats
+  const alias = 'xiom/' + aliasName
+  stats.total += 1
+  let entry = stats.aliases.get(alias)
+  if (entry === undefined) {
+    entry = { requests: 0, models: new Map(), channels: new Map(), errors: new Map(), costBasis: { free: 0, subscription: 0, paid: 0, unknown: 0, none: 0 } }
+    stats.aliases.set(alias, entry)
+  }
+  entry.requests += 1
+  const model = typeof trace.selectedModel === 'string' ? trace.selectedModel : ''
+  const channel = typeof trace.selectedChannel === 'string' && trace.selectedChannel !== '' ? trace.selectedChannel : (typeof trace.channel === 'string' ? trace.channel : '')
+  const errorCode = typeof trace.errorCode === 'string' ? trace.errorCode : (typeof trace.errorClass === 'string' ? trace.errorClass : '')
+  if (model !== '') { bumpCount(entry.models, model); bumpCount(stats.models, model) }
+  if (channel !== '') { bumpCount(entry.channels, channel); bumpCount(stats.channels, channel) }
+  if (errorCode !== '') bumpCount(entry.errors, errorCode)
+  const basis = ROUTING_COST_BASES.includes(trace.costBasis) && trace.costBasis !== 'none' ? trace.costBasis : 'none'
+  entry.costBasis[basis] += 1
+  stats.costBasis[basis] += 1
+  const skipped = Array.isArray(trace.skipped) ? trace.skipped : (Array.isArray(trace.skippedReasons) ? trace.skippedReasons : [])
+  const reasons = []
+  for (const item of skipped) {
+    const reason = typeof item === 'string' ? item : (typeof item?.reason === 'string' && item.reason !== '' ? item.reason : 'unknown')
+    bumpCount(stats.skips, reason)
+    if (!reasons.includes(reason)) reasons.push(reason)
+  }
+  stats.recent.unshift({ at, alias, selectedModel: model, channel, costBasis: basis, errorCode, skipped: reasons.slice(0, 8) })
+  if (stats.recent.length > ROUTING_RECENT_LIMIT) stats.recent.length = ROUTING_RECENT_LIMIT
+  return stats
+}
+
+export function routingStatsSummary(stats) {
+  const src = stats !== null && typeof stats === 'object' ? stats : createRoutingStats()
+  const total = Number.isFinite(src.total) ? src.total : 0
+  const share = (n) => total === 0 ? 0 : Math.round((n / total) * 10000) / 10000
+  const costBasis = {}
+  for (const key of ROUTING_COST_BASES) costBasis[key] = Number(src.costBasis?.[key] ?? 0)
+  const aliases = [...src.aliases.entries()].map(([alias, entry]) => ({
+    alias, requests: entry.requests,
+    models: sortedCounts(entry.models).map(({ key, count }) => ({ model: key, count })),
+    channels: sortedCounts(entry.channels).map(({ key, count }) => ({ channel: key, count })),
+    errors: sortedCounts(entry.errors).map(({ key, count }) => ({ code: key, count })),
+    costBasis: { ...entry.costBasis },
+  })).sort((a, b) => b.requests - a.requests || a.alias.localeCompare(b.alias))
+  return {
+    total, since: src.since ?? null,
+    aliases,
+    skipReasons: sortedCounts(src.skips).map(({ key, count }) => ({ reason: key, count })),
+    topModels: sortedCounts(src.models).slice(0, 12).map(({ key, count }) => ({ model: key, count })),
+    topChannels: sortedCounts(src.channels).slice(0, 12).map(({ key, count }) => ({ channel: key, count })),
+    costBasis,
+    utilization: {
+      free: share(costBasis.free),
+      subscription: share(costBasis.subscription),
+      freeOrSubscription: share(costBasis.free + costBasis.subscription),
+      paid: share(costBasis.paid),
+    },
+    recent: (src.recent ?? []).map((item) => ({ ...item, skipped: [...(item.skipped ?? [])] })),
+  }
+}
+
 /** 中文决策说明：为什么选中这个渠道、跳过了哪些渠道、尝试了几次。入账本 routeTrace.routeSummary。 */
 export function routeSummaryOf(trace) {
   const t = trace && typeof trace === 'object' ? trace : {}
@@ -456,6 +538,8 @@ export function createGateway(options) {
     stats: { requests: 0, failed: 0, aborted: 0, inputTokens: 0, outputTokens: 0 },
   }
   let server = null
+  /* 意图路由决策统计：每次 xiom/<别名> 响应结束时记一次，供 /health 与自检面板读取。 */
+  const routeStats = createRoutingStats()
   /* ---- model health ------------------------------------------------------------- */
   /* Per-model memory only: the gateway restarts with the app, and a stale health record
      from yesterday would park a model that has since been fixed. */
@@ -2555,7 +2639,14 @@ export function createGateway(options) {
       const budgetMs = Math.max(1, Math.min(
         Number(options.aliasAttemptTimeoutMs ?? (streaming ? FIRST_BYTE_TIMEOUT_MS : NONSTREAM_TIMEOUT_MS)),
         deadline - Date.now()))
-      const finish = (value) => { if (!settled) { settled = true; clearTimeout(timer); resolve(value) } }
+      let onClientClose = null
+      const finish = (value) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (onClientClose !== null) res.off('close', onClientClose)
+        resolve(value)
+      }
       /* 044/AC-10/11: 本 attempt 的占位行已在 trace.attempts 里 (executeAlias
          预推), 响应结束前就地更新, 账本 finish 写入时 attempts 才完整。 */
       const markAttempt = (status, ok, error = '', decision = null) => {
@@ -2799,7 +2890,12 @@ export function createGateway(options) {
       })
       out.once('finish', () => { requestSent = true })
       out.on('error', (e) => { if (!settled) fail(String(e?.message ?? e), 502, true, { code: e?.code }) })
-      res.once('close', () => { if (!settled && !res.writableEnded) { try { out.destroy(new Error('client disconnected')) } catch { /* gone */ } finish({ ok: false, status: 499, message: 'client disconnected', retryable: false, ms: Date.now() - started }) } })
+      onClientClose = () => {
+        if (settled || res.writableEnded) return
+        try { out.destroy(new Error('client disconnected')) } catch { /* gone */ }
+        finish({ ok: false, status: 499, message: 'client disconnected', retryable: false, ms: Date.now() - started })
+      }
+      res.once('close', onClientClose)
       out.end(payload)
     })
   }
@@ -3072,6 +3168,10 @@ export function createGateway(options) {
           sink.mode === 'collect'
             ? { collect: true, onEvent: sink.onEvent, onCommit: sink.onCommit, onUsage: () => recordActual() }
             : { onUsage: () => recordActual() })
+      } catch (thrown) {
+        /* An attempt that throws before its own settle path still has to release the slot and
+           leave a recorded failure instead of escaping the alias executor as an unhandled throw. */
+        outcome = { ok: false, status: 502, message: 'attempt failed unexpectedly: ' + String(thrown?.message ?? thrown).slice(0, 160), retryable: false, errorClass: 'gateway_error', ms: 0 }
       } finally {
         if (reservation) {
           const at = dailyReservations.indexOf(reservation)
@@ -3612,9 +3712,20 @@ export function createGateway(options) {
       res.once('finish', write)
       res.once('close', write)
     }
+    /* 路由统计独立于账本：即使没传 options.usage，别名请求也会被计数。finish/close 只记一次。 */
+    let routeRecorded = false
+    const recordRoute = () => {
+      if (routeRecorded) return
+      routeRecorded = true
+      try { recordRoutingDecision(routeStats, res.xiomTrace, Date.now()) } catch { /* 统计失败不能影响响应收尾 */ }
+    }
+    res.once('finish', recordRoute)
+    res.once('close', recordRoute)
     if (applyCors(req, res)) return
     if (path === '/health') return json(res, 200, { ok: true, models: '/v1/models', responses: '/v1/responses', messages: '/v1/messages', store: '/v1/responses/{id}', embeddings: '/v1/embeddings', modelHealth: '/v1/models?healthy=1', timeouts: { firstByteMs: FIRST_BYTE_TIMEOUT_MS, streamIdleMs: STREAM_IDLE_TIMEOUT_MS, nonStreamMs: NONSTREAM_TIMEOUT_MS, totalMs: TOTAL_TIMEOUT_MS },
       channels: channelReport(), breakerEvents: breakerEvents.slice(0, 10), channelLimits: { failLimit: CHANNEL_FAIL_LIMIT, cooldownMs: CHANNEL_COOLDOWN_MS, perChannel: channelLimits.perChannel, inFlight: channelLoad() },
+      /* 最近一次意图路由决策统计：各虚拟模型命中分布、跳过原因频次、免费/订阅利用率。 */
+      routingStats: routingStatsSummary(routeStats),
       contextWindows: typeof options.contextSource === 'function' ? (options.contextSource() === 'none' ? 'unknown' : 'context.json') : (typeof options.contextWindow === 'function' ? 'configured (context.json)' : 'unknown'),
       direct: options.directSummary?.() ?? null,
       routing: (() => { const sw = aliasSwitches(); return { intentAliasesEnabled: sw.global, responseHeaders: sw.responseHeaders,
@@ -3812,6 +3923,8 @@ export function createGateway(options) {
     },
     /* 最近熔断事件（新的在前），诊断排查报告读取。 */
     breakerEvents: () => breakerEvents.map((e) => ({ ...e })),
+    /* 意图路由决策统计（/health 与自检面板读取同一份进程内累计）。 */
+    routingStats: () => routingStatsSummary(routeStats),
     /* Nothing is claimed until the kernel agrees. The old order recorded the requested host and
        port *before* listening, so a refused port left the host believing it owned 8326: the card
        printed a dead endpoint, a retry on "the same port" was skipped as a no-op, and the reason

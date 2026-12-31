@@ -11,10 +11,11 @@ import { join } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 
 import { normaliseSseText, sseDataOfFrame, createSseParser } from '../sse.mjs'
-import { deepErrorText, upstreamErrorText, usageFromText, routeSummaryOf, routeSummaryHeader, ROUTE_SKIP_REASON_CODES } from '../gateway.mjs'
+import { deepErrorText, upstreamErrorText, usageFromText, routeSummaryOf, routeSummaryHeader, ROUTE_SKIP_REASON_CODES,
+  createRoutingStats, recordRoutingDecision, routingStatsSummary } from '../gateway.mjs'
 import { SKIP } from '../routing.mjs'
-import { createAnthropicTranslator } from '../gateway-anthropic.mjs'
-import { listClients, clientPlan, applyClient, backupPathFor, backupStamp, cleanCtx, genericEnv } from '../clients.mjs'
+import { createAnthropicTranslator, anthropicErrorTypeOf } from '../gateway-anthropic.mjs'
+import { listClients, clientPlan, applyClient, revertClient, backupPathFor, backupStamp, cleanCtx, genericEnv } from '../clients.mjs'
 import { troubleshootReport, scrubText, maskDeep, shortenPath, writeBundle, collectLogs, jsonEntry, readmeText } from '../diagnostics.mjs'
 
 const tmpHome = () => mkdtempSync(join(tmpdir(), 'xiom-clients-'))
@@ -197,10 +198,16 @@ test('claude-code：合并写入保留原有 env 与其他设置，写入前按�
     const firstText = readFileSync(file, 'utf8')
     const second = applyClient('claude-code', CTX, { home, now: when })
     assert.equal(second.ok, true)
-    assert.notEqual(second.backup, first.backup, '同一秒内再次写入不能覆盖上一份备份')
+    assert.equal(second.unchanged, true, '内容一致时跳过写入')
+    assert.equal(second.backup, null, '已接管的文件不再生成新备份，否则最新备份也带着 XIOM 配置')
     assert.equal(readFileSync(file, 'utf8'), firstText, '重复执行幂等')
-    assert.equal(JSON.parse(readFileSync(second.backup, 'utf8')).theme, 'dark')
+    assert.deepEqual(readdirSync(join(home, '.claude')).filter((n) => n.includes('.xiom-backup-')), [first.backup.split(/[\\/]/).pop()], '只有一份原文件备份')
     assert.equal(readFileSync(first.backup, 'utf8'), original, '第一份备份不被后续写入动到')
+    const rotated = applyClient('claude-code', { ...CTX, apiKey: 'xiom-rotated-key-000000000000000000' }, { home, now: when })
+    assert.equal(rotated.ok, true)
+    assert.equal(rotated.backup, null, '轮换密钥仍是接管状态，不覆盖原文件备份')
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).env.ANTHROPIC_AUTH_TOKEN, 'xiom-rotated-key-000000000000000000')
+    assert.equal(readFileSync(first.backup, 'utf8'), original)
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
@@ -252,8 +259,15 @@ test('codex：标记块前置在顶层、清掉冲突键、重复写入只有一
     assert.match(text, /\[profiles\.fast\]\nmodel = "o4-mini"/u, '用户自己的表原样保留')
     const again = applyClient('codex', { ...CTX, model: 'xiom/coding' }, { home })
     assert.equal(again.ok, true)
+    assert.equal(again.unchanged, true)
+    assert.equal(again.backup, null, '重复写入不再备份已含标记块的文件')
     assert.equal(readFileSync(file, 'utf8'), text, '第二次写入与第一次字节一致')
-    assert.equal(readFileSync(again.backup, 'utf8'), text, '备份的是写入前的内容')
+    assert.equal(readFileSync(r.backup, 'utf8').includes('model_provider = "xiom"'), false, '第一份备份是用户原文件')
+    const reverted = revertClient('codex', CTX, { home })
+    assert.equal(reverted.ok, true, JSON.stringify(reverted))
+    assert.equal(reverted.mode, 'backup')
+    assert.match(readFileSync(file, 'utf8'), /^model_provider = "openai"/u)
+    assert.equal(readFileSync(file, 'utf8').includes('xiom gateway'), false)
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
@@ -375,14 +389,22 @@ test('opencode：provider.xiom 合并写入、顶层 model 指向它、备份原
     assert.equal(doc.provider.xiom.name, 'XIOM')
     assert.equal(doc.provider.xiom.options.baseURL, 'http://127.0.0.1:8326/v1')
     assert.equal(doc.provider.xiom.options.apiKey, KEY)
-    assert.deepEqual(doc.provider.xiom.models['xiom/auto'], { name: 'xiom/auto' })
+    assert.deepEqual(doc.provider.xiom.models.auto, { name: 'auto' })
     assert.deepEqual(doc.provider.xiom.models['keep-me'], { name: 'keep' }, '用户自己加进 xiom 的模型不丢')
-    assert.equal(doc.model, 'xiom/xiom/auto')
+    assert.equal(doc.model, 'xiom/auto')
+  assert.equal('xiom/auto' in doc.provider.xiom.models, false, '模型键不重复 provider 前缀')
     const text = readFileSync(file, 'utf8')
     const second = applyClient('opencode', CTX, { home, now: when })
     assert.equal(second.ok, true)
-    assert.notEqual(second.backup, first.backup, '同秒再次写入不覆盖上一份备份')
+    assert.equal(second.unchanged, true)
+    assert.equal(second.backup, null, '已接管的 OpenCode 配置不重复备份')
     assert.equal(readFileSync(file, 'utf8'), text, '重复执行幂等')
+    assert.equal(readdirSync(join(home, '.config', 'opencode')).filter((n) => n.includes('.xiom-backup-')).length, 1)
+    const reverted = revertClient('opencode', CTX, { home })
+    assert.equal(reverted.ok, true, JSON.stringify(reverted))
+    assert.equal(reverted.mode, 'backup')
+    assert.equal(readFileSync(file, 'utf8'), original, '还原回到写入前原样字节')
+    assert.equal(readFileSync(first.backup, 'utf8'), original)
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
@@ -408,6 +430,21 @@ test('opencode：自定义模型写入 models 与顶层 model；损坏 JSON 拒�
   } finally { rmSync(home, { recursive: true, force: true }) }
 })
 
+test('opencode：新建文件只含 XIOM 配置时一键还原直接删除', () => {
+  const home = tmpHome()
+  try {
+    const file = join(home, '.config', 'opencode', 'opencode.json')
+    const created = applyClient('opencode', CTX, { home, now: new Date(2026, 0, 2, 3, 4, 5) })
+    assert.equal(created.ok, true, JSON.stringify(created))
+    assert.equal(created.backup, null)
+    const reverted = revertClient('opencode', CTX, { home })
+    assert.equal(reverted.ok, true, JSON.stringify(reverted))
+    assert.equal(reverted.mode, 'removed')
+    assert.equal(existsSync(file), false, '只剩 XIOM 字段的新建文件不留下空 JSON 壳')
+    assert.equal(revertClient('opencode', CTX, { home }).ok, false, '再次还原明确报告没有可还原内容')
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
 test('codex：可写目标是 config.toml，预览提示环境变量 XIOM_API_KEY', () => {
   const home = tmpHome()
   try {
@@ -418,6 +455,258 @@ test('codex：可写目标是 config.toml，预览提示环境变量 XIOM_API_KE
     assert.match(plan.content, /base_url = "http:\/\/127\.0\.0\.1:8326\/v1"/u)
     assert.match(plan.note, /XIOM_API_KEY/u)
   } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+/* ---- Continue / Cline / 一键还原 ---------------------------------------------- */
+
+test('Continue 新建 config.yaml：写入标记块列表项，重复写入幂等，还原删除新建文件', () => {
+  const home = tmpHome()
+  try {
+    const plan = clientPlan('continue', CTX, { home })
+    assert.equal(plan.ok, true)
+    assert.equal(plan.writable, true)
+    assert.ok(plan.file.endsWith(join('.continue', 'config.yaml')), plan.file)
+    const first = applyClient('continue', CTX, { home })
+    assert.equal(first.ok, true, JSON.stringify(first))
+    assert.equal(first.backup, null)
+    const text = readFileSync(first.file, 'utf8')
+    assert.match(text, /^models:\n  # >>> xiom gateway >>>/u)
+    const m = text.match(/- name: XIOM\n\s+provider: openai\n\s+model: ("[^"]*")\n\s+apiBase: ("[^"]*")\n\s+apiKey: ("[^"]*")/u)
+    assert.ok(m, text)
+    assert.equal(JSON.parse(m[2]), 'http://127.0.0.1:8326/v1')
+    assert.equal(JSON.parse(m[3]), KEY)
+    assert.equal(JSON.parse(m[1]), 'xiom/auto')
+    const second = applyClient('continue', CTX, { home })
+    assert.equal(second.unchanged, true)
+    assert.equal(second.backup, null)
+    assert.equal(readFileSync(first.file, 'utf8'), text, '重复执行幂等')
+    const reverted = revertClient('continue', CTX, { home })
+    assert.equal(reverted.ok, true, JSON.stringify(reverted))
+    assert.equal(reverted.mode, 'removed')
+    assert.equal(existsSync(first.file), false, '新建文件还原后直接移除')
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('Continue 已有 config.yaml：保留用户模型与其他顶层键，还原恢复原文件字节', () => {
+  const home = tmpHome()
+  try {
+    const dir = join(home, '.continue')
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, 'config.yaml')
+    const original = 'name: my-assistant\nmodels:\n  - name: local\n    provider: openai\n    model: qwen\ncontext:\n  - provider: file\n'
+    writeFileSync(file, original, 'utf8')
+    const first = applyClient('continue', { ...CTX, model: 'xiom/coding' }, { home })
+    assert.equal(first.ok, true, JSON.stringify(first))
+    assert.ok(first.backup !== null && existsSync(first.backup))
+    const text = readFileSync(file, 'utf8')
+    assert.ok(text.includes('  - name: local\n    provider: openai\n    model: qwen'), '用户模型原样保留')
+    assert.ok(text.includes('- name: XIOM'), '追加 XIOM 条目')
+    assert.ok(text.indexOf('# >>> xiom gateway >>>') < text.indexOf('context:'), '插入在 models 段内、下一个顶层键之前')
+    assert.ok(text.includes('context:\n  - provider: file'), '后续顶层键保留')
+    assert.equal(text.match(/- name: XIOM/gu).length, 1)
+    const second = applyClient('continue', { ...CTX, model: 'xiom/coding' }, { home })
+    assert.equal(second.unchanged, true)
+    assert.equal(second.backup, null)
+    assert.equal(readFileSync(file, 'utf8'), text)
+    const reverted = revertClient('continue', CTX, { home })
+    assert.equal(reverted.ok, true, JSON.stringify(reverted))
+    assert.equal(reverted.mode, 'backup')
+    assert.equal(readFileSync(file, 'utf8'), original)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('Continue 已有 config.json：按扩展名走 JSON 合并，重复写入不重复追加', () => {
+  const home = tmpHome()
+  try {
+    const dir = join(home, '.continue')
+    mkdirSync(dir, { recursive: true })
+    const file = join(dir, 'config.json')
+    const original = JSON.stringify({ models: [{ title: 'Local', provider: 'openai', model: 'qwen' }], theme: 'dark' }, null, 2) + '\n'
+    writeFileSync(file, original, 'utf8')
+    const plan = clientPlan('continue', CTX, { home })
+    assert.ok(plan.file.endsWith('config.json'))
+    const first = applyClient('continue', CTX, { home })
+    assert.equal(first.ok, true, JSON.stringify(first))
+    const doc = JSON.parse(readFileSync(file, 'utf8'))
+    assert.equal(doc.theme, 'dark')
+    assert.equal(doc.models.length, 2)
+    assert.equal(doc.models[0].title, 'Local')
+    assert.equal(doc.models[1].xiomGateway, true)
+    assert.equal(doc.models[1].apiBase, 'http://127.0.0.1:8326/v1')
+    assert.equal(doc.models[1].apiKey, KEY)
+    const second = applyClient('continue', CTX, { home })
+    assert.equal(second.unchanged, true)
+    assert.equal(second.backup, null)
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).models.length, 2)
+    const reverted = revertClient('continue', CTX, { home })
+    assert.equal(reverted.mode, 'backup')
+    assert.equal(readFileSync(file, 'utf8'), original)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('Continue 双文件并存优先 config.yaml；行内数组拒绝写入且不留临时文件', () => {
+  const home = tmpHome()
+  try {
+    const dir = join(home, '.continue')
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(join(dir, 'config.yaml'), 'name: mine\n', 'utf8')
+    writeFileSync(join(dir, 'config.json'), '{}\n', 'utf8')
+    assert.ok(clientPlan('continue', CTX, { home }).file.endsWith('config.yaml'))
+    const inlineHome = tmpHome()
+    try {
+      const inlineDir = join(inlineHome, '.continue')
+      mkdirSync(inlineDir, { recursive: true })
+      const inlineFile = join(inlineDir, 'config.yaml')
+      const original = 'models: [a, b]\nother: 1\n'
+      writeFileSync(inlineFile, original, 'utf8')
+      const res = applyClient('continue', CTX, { home: inlineHome })
+      assert.equal(res.ok, false)
+      assert.match(res.error, /行内数组/u)
+      assert.equal(readFileSync(inlineFile, 'utf8'), original, '拒绝写入时原文件未动')
+      assert.deepEqual(readdirSync(inlineDir), ['config.yaml'], '不留备份或临时文件')
+    } finally { rmSync(inlineHome, { recursive: true, force: true }) }
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('Cline / Roo Code：只读模板并按编辑器扩展目录给出本机检测状态', () => {
+  const home = tmpHome()
+  const clean = tmpHome()
+  try {
+    mkdirSync(join(home, '.vscode', 'extensions', 'saoudrizwan.claude-dev-3.48.0'), { recursive: true })
+    const hit = clientPlan('cline', CTX, { home })
+    assert.equal(hit.ok, true)
+    assert.equal(hit.writable, false)
+    assert.equal(hit.detected, true)
+    assert.match(hit.note, /检测到本机已安装 Cline/u)
+    assert.match(hit.content, /Cline \/ Roo Code/u)
+    assert.equal(applyClient('cline', CTX, { home }).ok, false)
+    assert.equal(revertClient('cline', CTX, { home }).ok, false)
+    const miss = clientPlan('cline', CTX, { home: clean })
+    assert.equal(miss.detected, false)
+    assert.match(miss.note, /未检测到/u)
+  } finally { rmSync(home, { recursive: true, force: true }); rmSync(clean, { recursive: true, force: true }) }
+})
+
+test('一键还原：新建 Claude Code 配置被删除，带 XIOM 标记的脏备份被跳过', () => {
+  const home = tmpHome()
+  try {
+    const first = applyClient('claude-code', CTX, { home })
+    assert.equal(first.ok, true, JSON.stringify(first))
+    assert.equal(first.backup, null)
+    const file = first.file
+    const dirtyBackup = join(home, '.claude', 'settings.json.xiom-backup-99991231-235959-999')
+    writeFileSync(dirtyBackup, readFileSync(file, 'utf8'), 'utf8')
+    const reverted = revertClient('claude-code', CTX, { home })
+    assert.equal(reverted.ok, true, JSON.stringify(reverted))
+    assert.equal(reverted.mode, 'removed', '脏备份不能当成用户原文件恢复')
+    assert.equal(existsSync(file), false)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+test('一键还原：未知客户端、只读客户端、无配置文件都返回明确错误', () => {
+  const home = tmpHome()
+  try {
+    assert.equal(revertClient('nope', CTX, { home }).ok, false)
+    const ro = revertClient('cursor', CTX, { home })
+    assert.equal(ro.ok, false)
+    assert.match(ro.error, /只读模板，没有可还原的配置文件/u)
+    const none = revertClient('codex', CTX, { home })
+    assert.equal(none.ok, false)
+    assert.match(none.error, /没有找到可还原的配置文件/u)
+  } finally { rmSync(home, { recursive: true, force: true }) }
+})
+
+/* ---- Anthropic 流式错误归一化 ------------------------------------------------ */
+
+test('anthropicErrorTypeOf：429→rate_limit_error、503/529→overloaded_error、其余 api_error', () => {
+  assert.equal(anthropicErrorTypeOf(429), 'rate_limit_error')
+  assert.equal(anthropicErrorTypeOf('429'), 'rate_limit_error')
+  assert.equal(anthropicErrorTypeOf(503), 'overloaded_error')
+  assert.equal(anthropicErrorTypeOf(529), 'overloaded_error')
+  assert.equal(anthropicErrorTypeOf(400), 'invalid_request_error')
+  assert.equal(anthropicErrorTypeOf(401), 'authentication_error')
+  assert.equal(anthropicErrorTypeOf(500), 'api_error')
+  assert.equal(anthropicErrorTypeOf(undefined), 'api_error')
+})
+
+test('Anthropic 流式错误帧保留上游 429 类型与请求号；重复 settle 不追加帧', () => {
+  const translator = createAnthropicTranslator({
+    anthropicError() {}, json() {}, chatOnce() {},
+    chatStream(chat, onEvent, onDone, onError) {
+      const err = Object.assign(new Error('slow down'), { xiomStatus: 429 })
+      onError(err)
+      onError(err)
+      onDone()
+      onEvent({ choices: [{ delta: { content: 'late frame after close' } }] })
+    },
+    dualTool: (x) => x, mergeFragment: (a, b) => b, anthropicThinkingEffort: () => null,
+    state: { stats: { failed: 0 } },
+    executeAlias: async () => ({ ok: false, status: 503, message: 'x' }),
+    resolveIntentAlias: () => null, aliasError() {}, setAliasHeaders() {},
+  })
+  const chunks = []
+  let ended = false
+  const res = { xiomRequestId: 'req-429', writeHead() {}, write(s) { chunks.push(s); return true }, end() { ended = true } }
+  const body = { model: 'stub:chat', messages: [{ role: 'user', content: 'hi' }], stream: true, max_tokens: 64 }
+  translator.streamFromChat(res, { model: 'stub:chat', messages: [{ role: 'user', content: 'hi' }], stream: true }, body, 'msg_test')
+  const text = chunks.join('')
+  assert.match(text, /^event: message_start\n/u)
+  const line = text.split('\n').find((l) => l.startsWith('data: ') && l.includes('"type":"error"'))
+  assert.ok(line, text)
+  const payload = JSON.parse(line.slice(6))
+  assert.equal(payload.error.type, 'rate_limit_error')
+  assert.equal(payload.error.code, 'upstream_error')
+  assert.equal(payload.error.message, 'slow down')
+  assert.equal(payload.error.requestId, 'req-429')
+  assert.equal(ended, true)
+  assert.equal(text.match(/"type":"error"/gu).length, 1, '重复 fail 只发一帧错误')
+  assert.equal(text.includes('message_stop'), false, '错误收尾后迟到的 finish 不再写 message_stop')
+  assert.equal(text.includes('late frame after close'), false, '错误收尾后迟到的事件被丢弃')
+  assert.equal(chunks.filter((c) => c.includes('event: error')).length, 1)
+})
+
+/* ---- 意图路由决策统计 ---------------------------------------------------------- */
+
+test('路由决策统计：按别名/成本类型/跳过原因聚合，利用率与最近记录有界', () => {
+  const empty = routingStatsSummary(createRoutingStats())
+  assert.equal(empty.total, 0)
+  assert.equal(empty.utilization.freeOrSubscription, 0)
+  assert.deepEqual(empty.aliases, [])
+  const stats = createRoutingStats()
+  recordRoutingDecision(stats, { alias: '', selectedModel: 'm', selectedChannel: 'c' }, 1)
+  assert.equal(stats.total, 0, '显式模型请求不计入意图路由统计')
+  recordRoutingDecision(stats, { alias: 'fast', selectedModel: 'm-fast', selectedChannel: 'chan-a', costBasis: 'free', skipped: [{ reason: 'cooling' }, { reason: 'over_budget' }, { reason: 'cooling' }] }, 100)
+  recordRoutingDecision(stats, { alias: 'auto', selectedModel: 'm-paid', selectedChannel: 'chan-b', costBasis: 'paid', skipped: ['paid_fallback_disabled'] }, 200)
+  recordRoutingDecision(stats, { alias: 'fast', selectedModel: 'm-sub', selectedChannel: 'chan-a', costBasis: 'subscription' }, 300)
+  recordRoutingDecision(stats, { alias: 'free', costBasis: 'none', errorCode: 'no_candidate', skipped: [{ reason: 'cooling' }, { reason: 'unknown' }] }, 400)
+  const s = routingStatsSummary(stats)
+  assert.equal(s.total, 4)
+  assert.deepEqual(s.aliases.map((a) => [a.alias, a.requests]), [['xiom/fast', 2], ['xiom/auto', 1], ['xiom/free', 1]])
+  const fast = s.aliases[0]
+  assert.deepEqual(fast.models, [{ model: 'm-fast', count: 1 }, { model: 'm-sub', count: 1 }])
+  assert.deepEqual(fast.channels, [{ channel: 'chan-a', count: 2 }])
+  assert.deepEqual(fast.costBasis, { free: 1, subscription: 1, paid: 0, unknown: 0, none: 0 })
+  assert.equal(s.aliases[1].costBasis.paid, 1)
+  assert.deepEqual(s.aliases[1].errors, [])
+  assert.deepEqual(s.aliases[2].errors, [{ code: 'no_candidate', count: 1 }])
+  assert.deepEqual(s.skipReasons, [{ reason: 'cooling', count: 3 }, { reason: 'over_budget', count: 1 }, { reason: 'paid_fallback_disabled', count: 1 }, { reason: 'unknown', count: 1 }])
+  assert.equal(s.costBasis.free, 1)
+  assert.equal(s.costBasis.subscription, 1)
+  assert.equal(s.costBasis.paid, 1)
+  assert.equal(s.costBasis.none, 1)
+  assert.equal(s.utilization.free, 0.25)
+  assert.equal(s.utilization.subscription, 0.25)
+  assert.equal(s.utilization.freeOrSubscription, 0.5)
+  assert.equal(s.utilization.paid, 0.25)
+  assert.equal(s.recent.length, 4)
+  assert.equal(s.recent[0].alias, 'xiom/free', '最近记录倒序')
+  assert.deepEqual(s.recent[0].skipped, ['cooling', 'unknown'])
+  for (let i = 0; i < 25; i += 1) recordRoutingDecision(stats, { alias: 'cheap', selectedModel: 'm', costBasis: 'free' }, 1000 + i)
+  const capped = routingStatsSummary(stats)
+  assert.equal(capped.total, 29)
+  assert.equal(capped.recent.length, 20, '最近记录上限 20 条')
+  assert.equal(capped.recent[0].at, 1024)
+  assert.equal(routingStatsSummary(null).total, 0)
 })
 
 /* ---- 诊断包真实 zip ---------------------------------------------------------------- */

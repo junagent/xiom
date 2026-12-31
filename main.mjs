@@ -19,7 +19,7 @@ import { createAccounts, refreshOutcome, waitForExpiry } from './accounts.mjs'
 import { ensurePoolHome } from './pool-home.mjs'
 import { createUpstreams } from './upstreams.mjs'
 import { collectLogs, ensureTroubleshoot, jsonEntry, readmeText, writeBundle, troubleshootReport } from './diagnostics.mjs'
-import { listClients, clientPlan, applyClient } from './clients.mjs'
+import { listClients, clientPlan, applyClient, revertClient } from './clients.mjs'
 import { createLogging } from './logging.mjs'
 /* Pro 授权：license.mjs 是纯算法，pro.mjs 才是把它接进 XIOM 的那一层。
    免费版功能不阉割，Pro 解锁的是「团队 / 规模化」那几位（见 FEATURES）。 */
@@ -1108,7 +1108,9 @@ async function boot() {
     lastSelfcheck = { at: Date.now(), checks: checks.map((c) => ({ id: c.id, title: c.title, ok: c.ok === true, skipped: c.skipped === true, detail: String(c.detail ?? '') })) }
     return json(res, 200, { ok: failed.length === 0, at: lastSelfcheck.at, checks,
       summary: { accounts: total, accountsLive: live, upstreams: up, gateway: gwOn, tier: entitlement.ok ? 'pro' : 'free',
-        keys: extraKeys + (gateway !== null && gateway.state.key !== '' ? 1 : 0) } })
+        keys: extraKeys + (gateway !== null && gateway.state.key !== '' ? 1 : 0) },
+      /* 最近一次意图路由决策统计：各虚拟模型命中分布、跳过原因排行、免费/订阅利用率。 */
+      routingStats: gateway !== null && typeof gateway.routingStats === 'function' ? gateway.routingStats() : null })
   }})
 
   // ---- two listeners, one saved document ---------------------------------------------------
@@ -1686,6 +1688,18 @@ async function boot() {
     try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
     try {
       const result = applyClient(patch?.id, clientCtx())
+      return json(res, result.ok === true ? 200 : 400, result)
+    } catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
+  }})
+  ws.register({ kind: 'exact', path: '/xiom/clients/revert', handler: async (req, res) => {
+    if (!uiTokenOk(req)) return json(res, 403, { error: 'the XIOM UI token is required' })
+    if (req.method !== 'POST') return json(res, 405, { error: 'method not allowed' })
+    const chunks = await uiChunks(req, res)
+    if (chunks === null) return
+    let patch = {}
+    try { patch = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') } catch { return json(res, 400, { error: 'body is not JSON' }) }
+    try {
+      const result = revertClient(patch?.id, clientCtx())
       return json(res, result.ok === true ? 200 : 400, result)
     } catch (e) { return json(res, 500, { error: String(e?.message ?? e) }) }
   }})

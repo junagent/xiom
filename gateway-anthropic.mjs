@@ -7,6 +7,18 @@
 import { randomUUID } from 'node:crypto'
 import { createToolCallTracker } from './tool-calls.mjs'
 
+/* Anthropic's SSE error event carries the same type taxonomy as its JSON errors; a relay that
+   answers 429 or 529 mid-stream must not be flattened to api_error, or SDK retry/backoff logic
+   never triggers. */
+const ANTHROPIC_ERROR_TYPES = new Map([
+  [400, 'invalid_request_error'], [401, 'authentication_error'], [403, 'permission_error'],
+  [404, 'not_found_error'], [413, 'request_too_large'], [429, 'rate_limit_error'],
+  [503, 'overloaded_error'], [529, 'overloaded_error'],
+])
+export function anthropicErrorTypeOf(status) {
+  return ANTHROPIC_ERROR_TYPES.get(Number(status)) ?? 'api_error'
+}
+
 /* Everything this layer touches in the host gateway is passed in, explicitly: no hidden closure
    state, so a change here can only break the protocol it owns. */
 export function createAnthropicTranslator(deps) {
@@ -212,11 +224,17 @@ export function createAnthropicTranslator(deps) {
       send('content_block_start', { index: textBlock.index, content_block: { type: 'text', text: '' } })
       return textBlock
     }
-    const settle = (error) => {
+    let settled = false
+    const settle = (error, status = undefined) => {
+      /* finish and fail can both arrive from a relay that sends [DONE] and then errors; a second
+         settle would append a message_stop or error frame after the stream already closed. */
+      if (settled) return
+      settled = true
       start(selectedModel)
       if (beat !== null) clearInterval(beat)
       if (error !== undefined) {
-        send('error', { error: { type: 'api_error', message: String(error?.message ?? error), code: 'upstream_error', requestId: String(res.xiomRequestId ?? '') } })
+        const code = Number.isInteger(status) ? status : (error?.xiomStatus ?? error?.upstreamStatus)
+        send('error', { error: { type: anthropicErrorTypeOf(code), message: String(error?.message ?? error), code: 'upstream_error', requestId: String(res.xiomRequestId ?? '') } })
         res.end()
         return
       }
@@ -241,6 +259,7 @@ export function createAnthropicTranslator(deps) {
       res.end()
     }
     const onEvent = (event) => {
+      if (settled) return
       if (event?.usage) usage = event.usage
       const choice = event?.choices?.[0]
       if (choice?.finish_reason != null) finishReason = choice.finish_reason
@@ -281,7 +300,7 @@ export function createAnthropicTranslator(deps) {
         }
       }
     }
-    return { start, onEvent, finish: () => settle(), fail: (error) => settle(error), get started() { return started } }
+    return { start, onEvent, finish: () => settle(), fail: (error, status) => settle(error, status), get started() { return started } }
   }
   function streamFromChat(res, chat, body, id) {
     const controller = streamController(res, body, id)
@@ -328,7 +347,7 @@ export function createAnthropicTranslator(deps) {
           }
           return anthropicError(res, outcome.error.status, outcome.error.message, outcome.error.status === 429 ? 'rate_limit_error' : 'api_error', outcome.error.code)
         }
-        return controller.fail(new Error(outcome.error.message))
+        return controller.fail(new Error(outcome.error.message), outcome.error.status)
       }
       if (!controller.started) controller.start(outcome.candidate.id)
       if (outcome.interrupted) return controller.fail(new Error(outcome.message || 'stream interrupted'))
@@ -341,7 +360,7 @@ export function createAnthropicTranslator(deps) {
         state.error = String(error?.message ?? error)
         const explicit = Number.isInteger(error?.xiomStatus) ? error.xiomStatus : null
         const status = explicit ?? (error?.upstreamStatus === 429 ? 429 : 502)
-        return anthropicError(res, status, state.error, status === 429 ? 'rate_limit_error' : 'api_error')
+        return anthropicError(res, status, state.error, anthropicErrorTypeOf(status))
       }
       return json(res, 200, responseFromChat(completion, body, id))
     }
