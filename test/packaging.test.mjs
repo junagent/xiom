@@ -9,6 +9,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -46,7 +47,7 @@ test('main.mjs 与所有被 import 的模块都在仓库里', () => {
   for (const file of listed) assert.equal(existsSync(join(ROOT, file)), true, file + ' 在清单里，但文件不存在')
 })
 
-test('SHA256SUMS.txt 保留含空格的 artifact 文件名且可由 sha256sum/shasum 校验', (t) => {
+test('SHA256SUMS.txt 保留含空格的 artifact 文件名且可由 sha256sum/shasum/Node crypto 校验', () => {
   const dir = mkdtempSync(join(ROOT, '.test-checksums-'))
   try {
     const artifact = 'XIOM Setup 9.9.9.exe'
@@ -55,7 +56,7 @@ test('SHA256SUMS.txt 保留含空格的 artifact 文件名且可由 sha256sum/sh
     const sums = readFileSync(join(dir, 'SHA256SUMS.txt'), 'utf8')
     assert.match(sums, new RegExp('  ' + artifact.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&') + '$', 'mu'))
     /* Windows 默认没有 shasum（Perl），很多环境也没有 sha256sum：有哪个用哪个验，
-       两个都没有时只跳过外部复核，清单格式断言已经在上面跑过。 */
+       两个都没有时用 Node 原生 crypto 逐行复核同一份清单，断言强度不变。 */
     const verifiers = [
       ['sha256sum', ['-c', 'SHA256SUMS.txt']],
       ['shasum', ['-a', '256', '-c', 'SHA256SUMS.txt']],
@@ -72,7 +73,18 @@ test('SHA256SUMS.txt 保留含空格的 artifact 文件名且可由 sha256sum/sh
       assert.match(output, /OK/u)
       checked += 1
     }
-    if (checked === 0) t.skip('本机没有 sha256sum 或 shasum，仅校验了清单格式')
+    if (checked === 0) {
+      let verified = 0
+      for (const line of sums.split(/\r?\n/u)) {
+        if (line === '' || line.startsWith('#')) continue
+        const m = /^([0-9a-f]{64})  (.+)$/u.exec(line)
+        assert.ok(m, 'SHA256SUMS.txt 行格式非法：' + line)
+        const actual = createHash('sha256').update(readFileSync(join(dir, m[2]))).digest('hex')
+        assert.equal(actual, m[1], 'SHA-256 不一致：' + m[2])
+        verified += 1
+      }
+      assert.equal(verified, 1)
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

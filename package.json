@@ -38,6 +38,8 @@
     "dist:portable": "electron-builder --win portable",
     "build:src": "node scripts/build-from-source.mjs",
     "checksums": "node scripts/checksums.mjs",
+    "release:gate": "node scripts/release-gate.mjs",
+    "release:update-check": "node scripts/check-update-chain.mjs",
     "indexnow": "node scripts/indexnow.mjs"
   },
   "dependencies": {
