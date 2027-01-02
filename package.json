@@ -74,7 +74,7 @@
     "esbuild": "^0.25.5"
   },
   "overrides": {
-    "tar": "8.0.2"
+    "tar": "8.2.5"
   },
   "build": {
     "appId": "com.xiom.app",
