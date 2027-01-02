@@ -11,7 +11,7 @@
  *   - %SystemDrive%/      a literal unexpanded variable directory from an accidental copy
  *
  * Dry run by default: prints every item with its size and the total, deletes nothing. Pass --apply
- * to actually remove them. Anything git tracks is never touched: the plan checks `git ls-files`
+ * to actually remove them; pass --keep <name> (repeatable) to spare an entry, e.g. release/. Anything git tracks is never touched: the plan checks `git ls-files`
  * first and drops every entry that is still tracked (that is a mistake in the checkout, not junk).
  * `node_modules/` and `.git/` are never candidates.
  */
@@ -51,9 +51,11 @@ function trackedPaths(root) {
 
 /**
  * Build the cleanup plan for a checkout. Returns [{ rel, bytes, reason }]; `rel` uses forward slashes.
- * Tracked files are never included.
+ * Tracked files are never included. `options.keep` names entries (or prefixes like 'audit/') to leave
+ * alone — e.g. `--keep release` when the last installers are still waiting to be uploaded.
  */
-export function planJunk(root = ROOT) {
+export function planJunk(root = ROOT, { keep = [] } = {}) {
+  const kept = (rel) => keep.some((k) => k !== '' && (rel === k || rel.startsWith(k.replace(/\/+$/, '') + '/')))
   const tracked = trackedPaths(root)
   const isTracked = (rel) => tracked.some((t) => t === rel || t.startsWith(rel + '/'))
   const plan = []
@@ -61,6 +63,7 @@ export function planJunk(root = ROOT) {
   try { names = readdirSync(root) } catch { return plan }
   for (const name of names) {
     if (NEVER.has(name)) continue
+    if (kept(name)) continue
     const looksJunk = ROOT_PATTERNS.some((re) => re.test(name))
     const isAudit = name === 'audit'
     if (!looksJunk && !isAudit) continue
@@ -69,7 +72,7 @@ export function planJunk(root = ROOT) {
       for (const child of readdirSync(full)) {
         if (AUDIT_KEEP.has(child)) continue
         const rel = 'audit/' + child
-        if (isTracked(rel)) continue
+        if (isTracked(rel) || kept(rel)) continue
         plan.push({ rel, bytes: sizeOf(join(full, child)), reason: 'audit/ 一次性探针与中间数据' })
       }
       continue
@@ -111,7 +114,15 @@ if (invokedDirectly) {
   const apply = process.argv.includes('--apply')
   const rootArg = process.argv.indexOf('--root')
   const root = rootArg === -1 ? ROOT : resolve(process.argv[rootArg + 1])
-  const plan = planJunk(root)
+  /* --keep release  (repeatable, or comma-separated) leaves those entries untouched. */
+  const keep = []
+  for (let i = 0; i < process.argv.length; i++) {
+    if (process.argv[i] === '--keep' && process.argv[i + 1] !== undefined) {
+      keep.push(...process.argv[i + 1].split(',').map((s) => s.trim()).filter(Boolean))
+      i += 1
+    }
+  }
+  const plan = planJunk(root, { keep })
   console.log(`[clean] ${apply ? '删除' : '试运行（加 --apply 才会删除）'} 于 ${relative(process.cwd(), root) || '.'}：`)
   console.log(formatPlan(plan))
   if (apply) {

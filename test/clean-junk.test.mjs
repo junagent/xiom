@@ -69,6 +69,18 @@ test('apply 后垃圾消失，源码与 audit 工具还在；计划里任何一�
   } finally { rmSync(root, { recursive: true, force: true }) }
 })
 
+test('--keep 可以留下指定条目（如 release/），其余照清', () => {
+  const root = fixture()
+  try {
+    const rels = planJunk(root, { keep: ['release'] }).map((i) => i.rel)
+    assert.ok(!rels.includes('release'), 'release 被 --keep 留下了')
+    assert.ok(rels.includes('build.log'))
+    const onlyOne = planJunk(root, { keep: ['audit/ui-old.png'] }).map((i) => i.rel)
+    assert.ok(!onlyOne.includes('audit/ui-old.png'))
+    assert.ok(onlyOne.includes('release'))
+  } finally { rmSync(root, { recursive: true, force: true }) }
+})
+
 test('名字像垃圾但被 git 跟踪的文件不会被列入清理计划', () => {
   const root = fixture()
   try {
