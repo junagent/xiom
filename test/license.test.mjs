@@ -23,11 +23,14 @@ const { privateKey, publicKey } = generateKeyPairSync('ed25519')
 const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' })
 const publicPem = publicKey.export({ type: 'spki', format: 'pem' })
 
+/* 夹具的时间必须相对「今天」：曾经写死成 2027-01-01，测试在到期当天集体变红，
+   而它本来测的是验签，不是日历。过期 / 未生效的边界由下一条用例显式注入 now 来测。 */
+const DAY = 86400000
 const payload = (over = {}) => ({
   id: 'XIOM-TEST-0001', product: PRODUCT_ID, plan: 'yearly', seats: 1,
   email: 'a@b.c', order: 'ORD-1', machine: [],
-  iat: new Date('2026-01-01T00:00:00Z').toISOString(),
-  exp: new Date('2027-01-01T00:00:00Z').toISOString(),
+  iat: new Date(Date.now() - 30 * DAY).toISOString(),
+  exp: new Date(Date.now() + 365 * DAY).toISOString(),
   ...over,
 })
 
@@ -69,7 +72,7 @@ test('别人的私钥签出来的卡，用我们的公钥验不过', () => {
 })
 
 test('过期与未生效都拒绝', () => {
-  const expired = signLicense(payload({ exp: '2020-01-01T00:00:00Z' }), privatePem)
+  const expired = signLicense(payload({ iat: '2020-01-01T00:00:00Z', exp: '2020-06-01T00:00:00Z' }), privatePem)
   assert.equal(verifyLicense(expired, publicPem, { now: Date.parse('2026-06-01T00:00:00Z') }).reason, 'expired')
 
   const future = signLicense(payload({ iat: '2030-01-01T00:00:00Z', exp: '2031-01-01T00:00:00Z' }), privatePem)
