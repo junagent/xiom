@@ -167,7 +167,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
 
   // ---- settings scope: the card reads/writes the plugin's xdpool namespace
   async function readSettings() {
-    const r = await fetch('/xiom/settings', { credentials: 'same-origin' })
+    const r = await fetch('/xiom/settings', { credentials: 'same-origin', headers: uiHeaders() })
     return r.json()
   }
   const listeners = new Set()
@@ -177,7 +177,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     getSnapshot() { return snapshot },
     subscribe(l) { listeners.add(l); return () => listeners.delete(l) },
     async set(field, value) {
-      const r = await fetch('/xiom/settings', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ [field]: value }) })
+      const r = await fetch('/xiom/settings', { method: 'POST', headers: Object.assign({ 'content-type': 'application/json' }, uiHeaders()), body: JSON.stringify({ [field]: value }) })
       if (!r.ok) return false
       snapshot = { value: await r.json(), writable: true }
       emit()
@@ -266,7 +266,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
       ? '网关 ' + String(st.host ?? '127.0.0.1') + ':' + String(st.port ?? 8326) + ' · 已开启'
       : '网关已关闭'
   }
-  const syncCap = () => fetch('/xiom/gateway', { credentials: 'same-origin' })
+  const syncCap = () => fetch('/xiom/gateway', { credentials: 'same-origin', headers: uiHeaders() })
     .then((r) => r.json()).then(paintCap).catch(() => {})
   void syncCap()
   setInterval(syncCap, 5000)
@@ -280,7 +280,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     if (document.documentElement.dataset.xiomTheme !== theme) document.documentElement.dataset.xiomTheme = theme
     fetch('/xiom/caption', {
       method: 'POST', credentials: 'same-origin',
-      headers: { 'content-type': 'application/json' },
+      headers: Object.assign({ 'content-type': 'application/json' }, uiHeaders()),
       body: JSON.stringify({ theme }),
     }).catch(() => {})
   }
@@ -330,7 +330,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     b.addEventListener('click', onClick)
     return b
   }
-  const snapRelaunch = () => { fetch('/xiom/relaunch', { method: 'POST', credentials: 'same-origin' }).catch(() => {}) }
+  const snapRelaunch = () => { fetch('/xiom/relaunch', { method: 'POST', credentials: 'same-origin', headers: uiHeaders() }).catch(() => {}) }
   const snapShow = (note) => {
     if (note !== undefined) snapNote = note
     if (snapBox === null) return
@@ -384,13 +384,13 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     }
     snapBox.appendChild(snapEl('div', 'border-top:1px solid ' + c.line + ';margin-top:6px;padding-top:7px;color:' + c.dim + ';font:10.5px/1.6 ui-monospace,Consolas,monospace;word-break:break-all', String(snapData.dir ?? '')))
   }
-  const snapLoad = (note) => fetch('/xiom/snapshots', { credentials: 'same-origin' })
+  const snapLoad = (note) => fetch('/xiom/snapshots', { credentials: 'same-origin', headers: uiHeaders() })
     .then((r) => r.json())
     .then((d) => { snapData = d; snapShow(note === undefined ? '' : note) })
     .catch((e) => { snapShow('读取快照失败：' + String(e && e.message || e)) })
   const snapCreate = () => {
     snapShow('正在创建快照…')
-    fetch('/xiom/snapshots/create', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: '{}' })
+    fetch('/xiom/snapshots/create', { method: 'POST', credentials: 'same-origin', headers: Object.assign({ 'content-type': 'application/json' }, uiHeaders()), body: '{}' })
       .then((r) => r.json())
       .then((d) => { if (d.ok !== true) return snapShow('创建失败：' + String(d.error ?? '未知错误')); snapData = d; snapShow('已创建 ' + String((d.created ?? []).length) + ' 份快照。') })
       .catch((e) => snapShow('创建失败：' + String(e && e.message || e)))
@@ -398,7 +398,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   const snapRestore = (id) => {
     if (window.confirm('恢复这个快照会用它的内容覆盖当前文件，重启 XIOM 后生效。当前状态会先自动备份一份，可以再回滚回来。继续？') !== true) return
     snapShow('正在恢复…')
-    fetch('/xiom/snapshots/restore', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: id }) })
+    fetch('/xiom/snapshots/restore', { method: 'POST', credentials: 'same-origin', headers: Object.assign({ 'content-type': 'application/json' }, uiHeaders()), body: JSON.stringify({ id: id }) })
       .then((r) => r.json())
       .then((d) => { if (d.ok !== true) return snapShow('恢复失败：' + String(d.error ?? '未知错误')); snapData = d; snapShow('已把「' + String(d.file && d.file.label || '') + '」恢复到 ' + snapWhen(d.restoredFrom && d.restoredFrom.createdAt || Date.now()) + ' 的快照，重启 XIOM 后生效。') })
       .catch((e) => snapShow('恢复失败：' + String(e && e.message || e)))
@@ -1029,7 +1029,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     Promise.all([
       fetch('/xiom/models', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()),
       fetch('/xiom/probe', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()).catch(() => null),
-      fetch('/xiom/gateway/models', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => null),
+      fetch('/xiom/gateway/models', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()).catch(() => null),
       fetch('/xiom/dsh-models', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()).catch(() => null),
     ]).then(([models, probe, live, dsh]) => {
       if (models.ok !== true) { modelData = null; return modelShow('读取失败：' + String(models.error === undefined ? '未知错误' : models.error)) }
@@ -1497,7 +1497,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
   const checkLoad = (note) => {
     if (note !== undefined) checkNote = note
     checkShow()
-    fetch('/xiom/selfcheck', { credentials: 'same-origin' }).then((r) => r.json())
+    fetch('/xiom/selfcheck', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json())
       .then((d) => { checkData = d; checkNote = ''; checkShow() })
       .catch((e) => { checkNote = '自检失败：' + String(e && e.message || e); checkShow() })
   }
@@ -1522,7 +1522,7 @@ const uiHeaders = () => ({ 'x-xiom-ui': uiToken() })
     let welcomed = null
     try { welcomed = window.localStorage.getItem('xiom.welcome') } catch { welcomed = '1' }
     if (welcomed !== null) return
-    fetch('/xiom/selfcheck', { credentials: 'same-origin' }).then((r) => r.json()).then((d) => {
+    fetch('/xiom/selfcheck', { credentials: 'same-origin', headers: uiHeaders() }).then((r) => r.json()).then((d) => {
       try { window.localStorage.setItem('xiom.welcome', '1') } catch {}
       const source = (d.checks ?? []).find((row) => row.id === 'source')
       if (source === undefined || source.ok === true) return

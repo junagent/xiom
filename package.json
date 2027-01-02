@@ -84,6 +84,7 @@
       "tool-calls.mjs",
       "ports.mjs",
       "relay-guard.mjs",
+      "ui-auth.mjs",
       "snapshot.mjs",
       "diagnostics.mjs",
       "upstreams.mjs",

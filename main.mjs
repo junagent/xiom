@@ -19,6 +19,7 @@ import { createUpstreams } from './upstreams.mjs'
 import { renderModels, syncProfile, readTable, driftOf } from './dsh-models.mjs'
 import { collectLogs, jsonEntry, readmeText, writeBundle } from './diagnostics.mjs'
 import { createLogging } from './logging.mjs'
+import { createUiGuard, installUiGuard, sameSecret } from './ui-auth.mjs'
 /* Pro 授权：license.mjs 是纯算法，pro.mjs 才是把它接进 XIOM 的那一层。
    免费版功能不阉割，Pro 解锁的是「团队 / 规模化」那几位（见 FEATURES）。 */
 import {
@@ -160,10 +161,7 @@ const randomKey = () => randomBytes(24).toString('base64url')
 /* A fresh token on every launch, handed only to the page we serve. It is what separates "our
    own renderer asking for the gateway key" from any other local process asking on 8325. */
 const UI_TOKEN = randomBytes(16).toString('hex')
-const uiTokenOk = (req) => {
-  const given = String(req.headers['x-xiom-ui'] ?? '')
-  return given !== '' && given === UI_TOKEN
-}
+const uiTokenOk = (req) => sameSecret(req.headers['x-xiom-ui'], UI_TOKEN)
 
 // ---- gateway key at rest ------------------------------------------------------------------
 // The key every client of XIOM's gateway must present used to sit in settings.json in plain
@@ -385,6 +383,12 @@ async function boot() {
   const ws = backend.webServer
   const origin = 'http://127.0.0.1:' + ws.port
   writeUiPort(ws.port)
+
+  /* Every /xiom/* route is gated here: installUiGuard wraps ws.register once, before any
+     route is registered, so a new route cannot forget the UI token, Host and Origin checks
+     that live in ui-auth.mjs. The static assets ('/', '/app.js', …) are not under /xiom/ and
+     register unchanged. */
+  installUiGuard(ws, createUiGuard({ token: UI_TOKEN, origin }))
 
   /* ---- 中继守护 -------------------------------------------------------------------------
      The pool relay is XIOM's own upstream: the gateway forwards to it, so a relay that is not
@@ -1206,12 +1210,14 @@ async function boot() {
       jsonEntry('ledger.json', { recent: usage === null ? [] : usage.recent(200) }),
     ]
     /* A failed probe is itself diagnostic information, so record the error rather than abort. */
-    const grab = async (url) => {
-      try { const answer = await fetch(url); return await answer.json() }
+    const grab = async (url, headers) => {
+      try { const answer = await fetch(url, { headers }); return await answer.json() }
       catch (e) { return { error: String(e?.message ?? e) } }
     }
     entries.push(jsonEntry('health.json', await grab('http://' + gateway.state.host + ':' + gateway.state.port + '/health')))
-    entries.push(jsonEntry('selfcheck.json', await grab('http://127.0.0.1:' + ws.port + '/xiom/selfcheck')))
+    /* /xiom/selfcheck is a gated route now; the bundle fetches it from inside this process,
+       so it presents the same per-launch token the renderer uses. */
+    entries.push(jsonEntry('selfcheck.json', await grab('http://127.0.0.1:' + ws.port + '/xiom/selfcheck', { 'x-xiom-ui': UI_TOKEN })))
     if (wanted.includeLogs !== false) {
       try { for (const row of collectLogs(logDir())) entries.push(row) }
       catch (e) { entries.push({ name: 'logs/README.txt', text: '读取日志失败：' + String(e?.message ?? e) }) }
