@@ -132,7 +132,7 @@ Pro 解锁的是 7 位「团队 / 规模化」能力，每一条在免费版里�
 | `POST /v1/responses` | OpenAI Responses；支持 `store`、`previous_response_id` 续接、`GET /v1/responses/{id}`、`…/input_items`、`DELETE` |
 | `POST /v1/messages` | Anthropic Messages（Claude Code / Cline 直连），含 `count_tokens` |
 | `POST /v1/embeddings` | 仅在配置了向量上游时转发；没有就**明确 501**，不编造向量 |
-| `GET /health` | 协议路径、超时档位、渠道熔断与并发、密钥限额、上下文窗口表来源、通用上游摘要 |
+| `GET /health` | 不带 key 只返回存活位 `{ok:true}`；带网关 key 时再返回协议路径、超时档位、渠道熔断与并发、密钥限额、上下文窗口表来源、通用上游摘要 |
 
 鉴权：`Authorization: Bearer <key>` 或 `x-api-key: <key>`。明文只在创建时显示一次（磁盘上只有 sha256）。
 
@@ -168,13 +168,12 @@ Electron 主进程 (main.mjs)
 npm install --legacy-peer-deps
 npm run build:renderer   # 打包 react 到 renderer/vendor.js
 npm start                # 开发运行
-npm test                 # 125 条测试（约 7 秒，不联网、不碰账号池）
+npm test                 # 全部测试（约十几秒，不联网、不碰账号池）
 npm run dist             # 安装版 → release/XIOM Setup <版本>.exe
 npm run dist:portable    # 便携版（免安装，单 exe）
 ```
 
-`npm run strip` 会在打包前对 `node_modules/dsh-xdpool` 打一串补丁（去社区入口、改文案、修显示等），
-`predist` 已把它挂在 `dist` 之前，所以直接 `npm run dist` 即可。
+`npm install --legacy-peer-deps` 的 `postinstall` 会把 `patches/dsh-xdpool-3.0.7.patch` 应用到 `node_modules/dsh-xdpool`（去社区入口、改文案、修显示等），也可以手动跑 `npm run strip` —— 同一件事，幂等。补丁在装依赖时就打好了，所以直接 `npm run dist` 即可。
 
 上游插件数据目录沿用 `~/.dsh/.xdpool`（与 DSH 共享账号池、路由链、API Key）；
 XIOM 自己的设置放 `%APPDATA%\XIOM\xiom\`（`settings.json` 会被上游整体重写，因此壳层偏好走 sidecar：
@@ -222,8 +221,7 @@ XIOM 自有代码以 **MIT** 许可发布（见 [`LICENSE`](LICENSE)），Copyri
 本项目的运行依赖两个上游（均为 MIT，声明随安装包发布）：
 
 - **XD Pool**（[XDTrees/dsh-xdpool](https://github.com/XDTrees/dsh-xdpool)）—— 账号池、渠道登录、模型聚合。
-  随包分发的 `dsh-xdpool` 运行时文件是**修改版**（打包前由 `scripts/strip-community.mjs` 与
-  `scripts/patch-*.mjs` 生成），修改范围与理由写在 `THIRD-PARTY-NOTICES.txt` 第一节。
+  随包分发的 `dsh-xdpool` 运行时文件是**修改版**（`patches/dsh-xdpool-3.0.7.patch`，由 `scripts/apply-patches.mjs` 在安装依赖时应用），修改范围与理由写在 `THIRD-PARTY-NOTICES.txt` 第一节。
 - **channel-pack**（Jet，[deepseek-harness-codearts](https://gitee.com/iJetLi/deepseek-harness-codearts)）—— 渠道适配层，原样拷贝。
 
 XIOM 是独立桌面应用，**不是** XD Pool 的官方版本，也未获其背书。

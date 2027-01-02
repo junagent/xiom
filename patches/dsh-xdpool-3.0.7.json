@@ -1,0 +1,10 @@
+{
+  "package": "dsh-xdpool",
+  "version": "3.0.7",
+  "patch": "dsh-xdpool-3.0.7.patch",
+  "delete": [
+    "assets/community-qr-qq.jpg",
+    "assets/community-qr-wechat.jpg"
+  ],
+  "about": "XIOM ships a modified dsh-xdpool (community links stripped, display and protocol fixes). This patch is the full difference between pristine dsh-xdpool@3.0.7 and the patched tree the installers are built from. Applied by scripts/apply-patches.mjs on postinstall. Upstream attribution: node_modules/dsh-xdpool/LICENSE and THIRD-PARTY-NOTICES.txt."
+}

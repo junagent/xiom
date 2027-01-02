@@ -7,7 +7,7 @@
  */
 import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'node:fs'
 import { join, dirname } from 'node:path'
-import { randomBytes, pbkdf2Sync, createCipheriv, createDecipheriv } from 'node:crypto'
+import { randomBytes, pbkdf2, createCipheriv, createDecipheriv } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { homedir } from 'node:os'
 import { Context, Service } from '@deepseek-ai/cordis'
@@ -33,13 +33,31 @@ const warn = (...a) => console.warn('[xiom]', ...a)
 // made by either side stay restorable by the other.
 const BACKUP_FORMAT = 'dsh-xdpool/backup-encrypted'
 const BACKUP_ITERATIONS = 310000
-function backupKey(password, salt, iterations) {
-  return pbkdf2Sync(Buffer.from(String(password), 'utf8'), salt, iterations, 32, 'sha256')
+/* An envelope comes from a file the user opened, so `iterations` is attacker-controlled input.
+   Left unbounded, a tampered backup can claim 10^12 rounds and freeze this process inside the
+   KDF; run synchronously it freezes every request (and the UI) while it does. Accept the range
+   real cards emit (310000 today, generous for legacy or newer cards) and run pbkdf2 off the
+   event loop. */
+const BACKUP_ITERATIONS_MIN = 10000
+const BACKUP_ITERATIONS_MAX = 2000000
+function backupIterations(raw) {
+  if (raw === undefined || raw === null) return BACKUP_ITERATIONS
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return BACKUP_ITERATIONS
+  if (n < BACKUP_ITERATIONS_MIN || n > BACKUP_ITERATIONS_MAX) {
+    throw new Error('envelope iterations out of range: ' + String(raw))
+  }
+  return Math.trunc(n)
 }
-function encryptBackupPayload(plaintext, password) {
+function backupKey(password, salt, iterations) {
+  return new Promise((resolve, reject) => {
+    pbkdf2(Buffer.from(String(password), 'utf8'), salt, iterations, 32, 'sha256', (err, key) => (err ? reject(err) : resolve(key)))
+  })
+}
+async function encryptBackupPayload(plaintext, password) {
   const salt = randomBytes(16)
   const iv = randomBytes(12)
-  const cipher = createCipheriv('aes-256-gcm', backupKey(password, salt, BACKUP_ITERATIONS), iv)
+  const cipher = createCipheriv('aes-256-gcm', await backupKey(password, salt, BACKUP_ITERATIONS), iv)
   const data = Buffer.concat([cipher.update(Buffer.from(plaintext, 'utf8')), cipher.final(), cipher.getAuthTag()])
   return {
     format: BACKUP_FORMAT, version: 1,
@@ -47,16 +65,21 @@ function encryptBackupPayload(plaintext, password) {
     iterations: BACKUP_ITERATIONS, data: data.toString('base64'),
   }
 }
-function decryptBackupPayload(envelope, password) {
+async function decryptBackupPayload(envelope, password) {
   const salt = Buffer.from(String(envelope?.salt ?? ''), 'base64')
   const iv = Buffer.from(String(envelope?.iv ?? ''), 'base64')
   const raw = Buffer.from(String(envelope?.data ?? ''), 'base64')
   if (raw.length <= 16) throw new Error('envelope is empty')
-  const iterations = Number.isFinite(envelope?.iterations) ? envelope.iterations : BACKUP_ITERATIONS
-  const decipher = createDecipheriv('aes-256-gcm', backupKey(password, salt, iterations), iv)
+  const iterations = backupIterations(envelope?.iterations)
+  const key = await backupKey(password, salt, iterations)
+  const decipher = createDecipheriv('aes-256-gcm', key, iv)
   decipher.setAuthTag(raw.subarray(raw.length - 16))
   return Buffer.concat([decipher.update(raw.subarray(0, raw.length - 16)), decipher.final()]).toString('utf8')
 }
+/* Exported for the crypto tests: envelope handling is pure and must be verifiable without booting
+   the whole pool. */
+export { encryptBackupPayload, decryptBackupPayload, BACKUP_ITERATIONS_MIN, BACKUP_ITERATIONS_MAX }
+
 function sendJsonResponse(res, code, body) {
   const text = JSON.stringify(body)
   res.statusCode = code
@@ -162,7 +185,7 @@ export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPa
               const secret = call.payload?.__xiomPassword ?? call.payload?.payload?.__xiomPassword ?? ''
               const rpcId = doc.rpcId
               let plain
-              try { plain = decryptBackupPayload(sealed, String(secret)) }
+              try { plain = await decryptBackupPayload(sealed, String(secret)) }
               catch { return sendJsonResponse(res, 200, { type: 'server-response', rpcId, result: { ok: false, error: { message: '密码不对，或文件已损坏。' } } }) }
               let payload
               try { payload = JSON.parse(plain) }
@@ -191,7 +214,7 @@ export async function startBackend({ dataDir, host = '127.0.0.1', port = 0, uiPa
             const value = parsed?.result?.value
             if (parsed?.result?.ok !== false && value && value.payload !== undefined) {
               parsed.result.value = {
-                envelope: encryptBackupPayload(JSON.stringify(value.payload), sealPassword),
+                envelope: await encryptBackupPayload(JSON.stringify(value.payload), sealPassword),
                 warnings: Array.isArray(value.warnings) ? value.warnings : [],
               }
               sealed = Buffer.from(JSON.stringify(parsed))

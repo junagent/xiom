@@ -56,7 +56,7 @@ XIOM 是一个独立的 Windows 桌面大模型路由器：自建 Electron 宿�
 | `/v1/messages` | POST | 可用 | Anthropic 协议（Claude Code / Cline 直连）；流式/非流式、`tool_use`、`ping` 心跳 |
 | `/v1/messages/count_tokens` | POST | 可用 | 估算值（JSON 长度 / 4），非真实分词 |
 | `/v1/embeddings` | POST | **501** | 见 4.1：当前没有向量渠道，明确拒绝而不是假成功；可插拔真实向量服务 |
-| `/health` | GET | 可用 | `{ok, models, responses, messages, store, embeddings, modelHealth, channels, channelLimits, timeouts, listen, lan, limits}` |
+| `/health` | GET | 可用 | 不带网关 key 只返回 `{ok:true}`（存活位）；带 key 返回 `{ok, models, responses, messages, store, embeddings, modelHealth, channels, channelLimits, timeouts, listen, lan, limits}` |
 
 **思考挡位**：`/v1/responses` 的 `reasoning.effort`，以及 Anthropic `/v1/messages` 的 `thinking.budget_tokens`（≤2048→low、≤10240→medium、≤32768→high、更大→max），都会翻成上游的 `reasoning_effort`；`none`/`off` 则一个字段都不发。回包里回显 `reasoning: {effort, summary: null}`。详见 6.8。
 Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic 客户端指到 `http://127.0.0.1:8326`）+ 网关 key 即可。托盘菜单里可一键复制 `/v1/responses`、`/v1/messages` 示例。
@@ -133,7 +133,7 @@ Client 配置：只要把 base URL 指到 `http://127.0.0.1:8326/v1`（Anthropic
 代价与残留：改写后上游看到的不是标准工具往来，因此模型的「正在调用工具」段落对上游不可见（客户端这边仍然看到完整的调用与结果）；codearts 的适配器会把工具消息内容丢成空（该渠道当前无可用账号）；loomy 的 Hy4-Flash / GLM-5.3-Flash 偶发上游 429 或长时间无响应——与改写无关。
 
 ### 4.5 账号使用方式（每渠道调度策略）的语义是**近似**实现
-上游 3.0.7 把该设置写进环境变量后没有任何代码读取（已确认），XIOM 用 `scripts/patch-usage-strategy.mjs` 注入读取与选择逻辑：
+上游 3.0.7 把该设置写进环境变量后没有任何代码读取（已确认），XIOM 用上游补丁（`patches/dsh-xdpool-3.0.7.patch`）注入读取与选择逻辑：
 - `priority`：完全按候选顺序（= 上游原生行为）；
 - `round-robin`：按「渠道 + 模型」轮转；
 - `balanced`：最近最少使用优先（LRU，不是加权随机）；
@@ -351,7 +351,7 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 | `gateway-anthropic.mjs`（约 286 行） | Anthropic Messages 的全部翻译（请求体、工具、stop_reason、流式事件、reasoning 兜底），通过 `createAnthropicTranslator(deps)` 显式注入依赖 |
 | `logging.mjs`（约 100 行） | 按天日志、7 天保留、`registerSecret` + 脱敏 |
 
-拆分原则：**只拆能显式注入依赖的层**。`/v1/responses` 与 `responseStore`、`chatStream`、`trace` 互相咬合，硬拆会把共享状态复制成两份 bug，所以留在原处。`npm test` 的 125 条用例（含四协议形状/流式/工具/错误面/授权与额度/账本窗口与报表）是拆分的验收标准。
+拆分原则：**只拆能显式注入依赖的层**。`/v1/responses` 与 `responseStore`、`chatStream`、`trace` 互相咬合，硬拆会把共享状态复制成两份 bug，所以留在原处。`npm test` 的全部用例（含四协议形状/流式/工具/错误面/授权与额度/账本窗口与报表）是拆分的验收标准。
 
 ### 6.17 授权与 Pro（1.2.0 起，1.3.0 补实闸门）
 
@@ -384,29 +384,22 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 
 **报表落在哪**：`%APPDATA%\XIOM\xiom\reports\xiom-report-YYYYMMDD.md`（同一天覆盖，自动清 90 天前的）。触发点是启动 90 秒后一次 + 每 6 小时一次 —— 用户机器不会整天开着，所以不锚 0 点。
 
-## 7. 对上游的改造（全部在构建期脚本里，源码可回滚）
+## 7. 对上游的改造（随仓库携带的一份可审阅补丁）
 
-`npm run strip`（= `predist`，17 个脚本按序执行，全部幂等、支持 `--dry`、写前备份 `*.orig-*`）：
+改造集中在 `patches/dsh-xdpool-3.0.7.patch` —— 从原版 `dsh-xdpool@3.0.7` 到打包用树的**完整 unified diff**，旁边的 `patches/dsh-xdpool-3.0.7.json` 写明包名、版本、要删的文件（两张社区二维码）。
 
-| 脚本 | 作用 |
+- 应用器：`scripts/apply-patches.mjs`（无依赖的小型 unified diff 应用器，精确匹配不做 fuzz）。`npm install` 的 `postinstall` 自动运行，`npm run strip` 保留为别名；重复运行是幂等的（第二次报告 already applied）。
+- 依赖升级保护：元数据里的版本与 `package.json` 声明的版本不一致时直接报错退出，防止换版本忘了重做补丁（`test/vendor-patch.test.mjs` 也会校验）。
+- 以前是 18 个 `scripts/patch-*.mjs` / `strip-community.mjs` 在 `predist` 里按顺序做字符串替换：写死过开发机路径、要随依赖版本重排、也不留可审阅的改动记录。现在是：
+
+| 改动 | 说明 |
 | --- | --- |
-| `strip-community.mjs` | 去掉「点 Star」「交流群」、二维码资源、26 条 locale、更新面板外链、DSH→XIOM 品牌替换、版本号钉到 `package.json` 的 `version` |
-| `patch-usage-strategy.mjs` | 让每渠道「账号使用方式」真正生效（见 4.5） |
-| `patch-combo-platforms.mjs` | 组合成员的展开要认得登录渠道（否则 `trae:x` 被改写成 `trae/x`） |
-| `patch-split-platforms.mjs` | 把成员还原成编辑器分组时保留 `channel:model` 形式 |
-| `patch-chain-catalog.mjs` | 链路目录拿到登录渠道名单（上游只给了个返回 `[]` 的占位） |
-| `patch-catalog-refresh.mjs` | 成员变了但 id 与数量没变时也要刷新目录（上游只比较 id 与长度） |
-| `patch-host-roster.mjs` | 登录渠道名单按渠道累积，不要因 60 秒缓存而闪空 |
-| `patch-lane-cache.mjs` | 未就绪渠道的「空模型列表」不要被缓存 60 秒 |
-| `patch-test-model.mjs` | 「账号池 → 测试」要探测账号真能调的模型（不是目录里第一个） |
-| `patch-failure-reason.mjs` | 渠道类模型失败时显示上游真实原因，而不是笼统错误 |
-| `patch-channel-prefix.mjs` | 失败信息里渠道前缀被打印两遍（`codearts: codearts: …`） |
-| `patch-minimax-tool-name.mjs` | MiniMax 的 SSE 丢了 `tool_call.name`，补回 |
-| `patch-backup-crypto.mjs` | 备份加解密下沉到后端 |
-| `patch-pool-display.mjs` | 账号池显示修复（今日已领、签到状态、凭据到期标识、冷启动「预热中」自愈） |
-| `patch-app-icon.mjs` | 侧栏品牌图标换成应用图标 `/icon.png` |
-| `patch-brand-icon-only.mjs` | 侧栏品牌区整块置空（品牌只在顶栏） |
-| `patch-remove-rail-links.mjs` | 移除无意义的「侧栏入口」开关（DSH 宿主专属功能） |
+| 去掉「点 Star」「交流群」入口与两张二维码资源 | 社区推广链接不随包分发 |
+| 品牌替换与界面文案 | DSH→XIOM、侧栏品牌区只在顶栏显示、图标换成 `/icon.png`、去掉「侧栏入口」开关 |
+| 账号池显示修复 | 今日已领、签到状态、凭据到期标识、冷启动「预热中」自愈 |
+| 渠道行为修复 | 「账号使用方式」真正生效（见 4.5）、组合成员展开认得登录渠道、成员还原保留 `channel:model`、链路目录拿到登录渠道名单、成员变化即刷新目录、登录名单按渠道累积、未就绪渠道空列表不缓存、测试探测真实可用模型 |
+| 协议转换修复 | 渠道类失败显示上游真实原因、渠道前缀不再打印两遍、MiniMax SSE 补回 `tool_call.name` |
+| 备份加解密下沉到后端 | 见 4.x 备份相关章节 |
 
 ## 8. 构建与验收
 
@@ -414,7 +407,7 @@ XIOM 对外用三个端口：界面 8325、网关 8326、池子 relay 8331（内
 ```
 npm run build:src                 # = node scripts/build-from-source.mjs
 ```
-它内部按顺序执行：`npm ci --legacy-peer-deps` → 检查/补拉 Electron 二进制 → `npm run strip` → `node --test test/*.test.mjs`（125 例）→ `scripts/scan-secrets.mjs` → `electron-builder --win --dir` → `scripts/make-notices.mjs`（必须吃预打包的 asar）→ `electron-builder --win nsis portable` → `scripts/checksums.mjs`。实测干净树约 10 分钟。
+它内部按顺序执行：`npm ci --legacy-peer-deps`（`postinstall` 自动给 `node_modules/dsh-xdpool` 打补丁）→ 检查/补拉 Electron 二进制 → `node --test test/*.test.mjs`（全部用例）→ `scripts/scan-secrets.mjs` → `electron-builder --win --dir` → `scripts/make-notices.mjs`（必须吃预打包的 asar）→ `electron-builder --win nsis portable` → `scripts/checksums.mjs`。实测干净树约 10 分钟。
 
 只重打包（跳过依赖安装，node_modules 已就绪时）：
 ```
@@ -454,7 +447,7 @@ CDP 工具：`audit/lib.mjs`（`connect(9339)` → `{evaluate, shot, sleep}`）�
 - 生成器 `scripts/make-notices.mjs`（`npm run notices`）扫的是**实际打包的 asar**；正确顺序：构建 → 生成清单 → 再构建。
 
 ### 9.2 署名（为什么托盘里有「关于 XIOM」）
-随包分发的 `node_modules/dsh-xdpool/lib/client.js` 等文件是 **XD Pool 的修改版**（打包前由 `scripts/strip-community.mjs` 与 `scripts/patch-*.mjs` 生成）。MIT 要求在副本中保留版权与许可声明**并注明已修改**，因此：
+随包分发的 `node_modules/dsh-xdpool/lib/client.js` 等文件是 **XD Pool 的修改版**（差异完整记录在 `patches/dsh-xdpool-3.0.7.patch`，由 `scripts/apply-patches.mjs` 在安装依赖时应用）。MIT 要求在副本中保留版权与许可声明**并注明已修改**，因此：
 - 上游 `LICENSE` 原样保留在 asar 内，未被移除或替换；
 - `THIRD-PARTY-NOTICES.txt` 第一节写明「哪些文件被改、改了什么、为什么」；
 - 托盘「关于 XIOM」直接给出上游名称、作者、链接与 MIT 许可，用户不需要翻源码才能看到归属。

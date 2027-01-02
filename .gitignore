@@ -9,8 +9,8 @@ dist/
 tmp-*/
 %SystemDrive%/
 
-# 本地补丁备份：这些是 scripts/patch-*.mjs 的历史快照，
-# 需要时用 git 就能回看，不必再存一份在磁盘上。
+# 本地补丁备份：手写的历史快照，git 历史就能回看；
+# 运行 `npm run clean:junk -- --apply` 可以连同其他构建垃圾一起清掉。
 *.bak-*
 *.orig-*
 scripts/client.js.orig

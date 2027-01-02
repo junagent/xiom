@@ -8,7 +8,7 @@
 // What it does, in order:
 //   1. preflight: Node version, npm, clean-ish tree, free disk
 //   2. npm ci --legacy-peer-deps           (exact dependency tree from package-lock.json)
-//   3. npm run strip                       (apply the patched-pool patches to node_modules)
+//   3. node scripts/apply-patches.mjs      (apply patches/dsh-xdpool-*.patch to node_modules; idempotent, also run by postinstall)
 //   4. node scripts/make-notices.mjs        (THIRD-PARTY-NOTICES.txt, version stamped)
 //   5. npm test                            (node --test, no network needed)
 //   6. node scripts/scan-secrets.mjs        (no credential ever lands in a package)
@@ -110,9 +110,10 @@ if (!existsSync(electronBinary)) {
 }
 
 // ---------- 3. patches onto the vendored pool ----------
-// The pool client is shipped as a patched build; the scripts are idempotent, so running
-// them on a fresh node_modules is exactly how the published packages were produced.
-run('patches', 'npm', ['run', '--silent', 'strip'])
+// The pool is shipped as a patched build: patches/dsh-xdpool-3.0.7.patch is the auditable diff
+// from pristine to patched, applied by scripts/apply-patches.mjs. npm ci's postinstall already
+// ran it; calling it again is idempotent and keeps --skip-install honest.
+run('patches', NODE, [join(ROOT, 'scripts', 'apply-patches.mjs')])
 
 // ---------- 4. tests ----------
 if (SKIP_TEST) {

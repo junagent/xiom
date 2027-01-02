@@ -43,9 +43,9 @@ node scripts/build-from-source.mjs        # 一条命令，产出两个安装包
 
 1. **预检** —— Node 版本、`package-lock.json` 是否存在、平台提示；
 2. **`npm ci --legacy-peer-deps`** —— 严格按 lockfile 装依赖（`--legacy-peer-deps` 是因为 dsh-* 家族声明了对 cordis 的 peer 版本范围，和 npm 的严格检查有冲突）；
-3. **`npm run strip`** —— 把 18 个补丁/清理脚本依次应用到 `node_modules/dsh-xdpool/lib/client.js` 等文件上（见下方「为什么要打补丁」）；脚本幂等，重复跑不会叠加；
+3. **`scripts/apply-patches.mjs`** —— 把 `patches/dsh-xdpool-3.0.7.patch` 应用到 `node_modules/dsh-xdpool`（`npm ci` 的 `postinstall` 已经打过一次，这一步幂等，重复跑不会叠加）；补丁从原版 3.0.7 到修改版是一个可逐行审阅的 unified diff，见下方「为什么要打补丁」；
 4. **`node scripts/make-notices.mjs`** —— 重新生成 `THIRD-PARTY-NOTICES.txt`，版本号取自 `package.json`；
-5. **`npm test`** —— `node --test`，80 个用例（协议契约、账本、账号、渠道、模型目录、上游、限流、诊断包…），不需要网络；
+5. **`npm test`** —— `node --test`，全部用例（协议契约、账本、账号、渠道、模型目录、上游、限流、诊断包…），不需要网络；
 6. **`node scripts/scan-secrets.mjs`** —— 扫描所有受版本控制的文件，确认没有凭据、没有本机绝对路径被带进包；
 7. **`electron-builder --win nsis portable`** —— 产出两个安装包，构建时强制 `CSC_IDENTITY_AUTO_DISCOVERY=false`（不签名）；
 8. **`node scripts/checksums.mjs`** —— 写 `SHA256SUMS.txt` 与 `ASAR-MANIFEST.txt`。
@@ -117,7 +117,13 @@ XIOM 复用了 XD Pool（`dsh-xdpool`，MIT）作为渠道与账号层，但以*
 3. 修若干显示与协议转换缺陷（模型名可读化、失败原因透传、MiniMax 工具名、备份加解密…）；
 4. 把 `POOL_VERSION` 钉到 `package.json` 的版本号，让版本号只有一个来源。
 
-`node_modules/dsh-xdpool/lib/client.js` 因此是**修改版**，这一点在 `THIRD-PARTY-NOTICES.txt` 与说明书 §9 里都写明了；上游 LICENSE 完整保留，补丁脚本本身全部开源在 `scripts/` 下，你可以逐行审阅。
+`node_modules/dsh-xdpool/lib/client.js` 等三个文件因此是**修改版**，这一点在 `THIRD-PARTY-NOTICES.txt` 与说明书 §9 里都写明了；上游 LICENSE 完整保留。
+
+修改本身不再是 18 个在 `predist` 里按顺序做字符串替换的 `scripts/patch-*.mjs` / `scripts/strip-community.mjs`（那些脚本写死过开发机路径、要按依赖版本重新排顺序，也不留一份可审阅的改动记录），而是：
+
+- `patches/dsh-xdpool-3.0.7.patch`：从 npm 上的原版 `dsh-xdpool@3.0.7` 到 XIOM 使用的修改版的完整 unified diff（`lib/client.js`、`lib/index.js`、`vendor/channel-pack/pack.js` 三个文件）；
+- `patches/dsh-xdpool-3.0.7.json`：补丁对应的依赖版本与要删除的两个资源文件（社区二维码）；
+- `scripts/apply-patches.mjs`：零依赖的应用器，`npm install` 的 `postinstall` 自动运行（`npm run strip` 是同一件事的别名）。精确匹配上下文，不模糊套用；已打过会报告 already，对不上会直接失败并说明是哪个 hunk。升级 `dsh-xdpool` 时重新生成补丁即可，版本号对不上会被拒绝。
 
 ---
 

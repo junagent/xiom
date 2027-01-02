@@ -139,18 +139,20 @@ test('不认识的错误照原样透传，不被瞎改写', async () => {
 })
 
 test('/health 报出每渠道并发、在跑数与窗口来源', async () => {
-  const answer = await fetch(baseOf(guarded) + '/health').then((r) => r.json())
+  /* 详细 /health 现在要持有网关密钥；无密钥只回 { ok: true }。 */
+  const auth = { headers: { authorization: 'Bearer ' + MASTER } }
+  const answer = await fetch(baseOf(guarded) + '/health', auth).then((r) => r.json())
   assert.equal(answer.channelLimits.perChannel, 1)
   assert.deepEqual(answer.channelLimits.inFlight, {})
   assert.equal(answer.contextWindows, 'configured (context.json)')
   assert.equal(guarded.limits().perChannel, 1)
-  const plain = await fetch(baseOf(blind) + '/health').then((r) => r.json())
+  const plain = await fetch(baseOf(blind) + '/health', auth).then((r) => r.json())
   assert.equal(plain.contextWindows, 'unknown')
   /* 主机说窗口表不存在时，/health 不许吹成「已配置」。 */
   const honest = open({ contextWindow: () => 1000, contextSource: () => 'none' })
   await honest.start({ host: '127.0.0.1', port: 0 })
   honest.setKey(MASTER)
-  const said = await fetch(baseOf(honest) + '/health').then((r) => r.json())
+  const said = await fetch(baseOf(honest) + '/health', auth).then((r) => r.json())
   assert.equal(said.contextWindows, 'unknown')
   await honest.stop()
 })

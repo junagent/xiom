@@ -270,7 +270,7 @@ test('排队等待渠道槽位时客户端断开，槽位不会泄漏', async ()
   const firstResult = await first
   assert.equal(firstResult.status, 200)
   await new Promise((resolve) => setTimeout(resolve, 250))
-  const health = await send(slotBase, '/health', { key: null })
+  const health = await send(slotBase, '/health')
   assert.equal(health.json.channelLimits.inFlight.slot ?? 0, 0, 'no slot may leak after a queued caller leaves')
   const third = await send(slotBase, '/v1/chat/completions', { method: 'POST', timeoutMs: 4000, body })
   assert.equal(third.status, 200, 'the channel must remain usable after the queued caller left')

@@ -98,8 +98,12 @@ test('五个协议入口在没有密钥时都是 401', async () => {
   }
 })
 
-test('/health 报出六个协议入口、超时与限额', async () => {
-  const r = await send('/health', { key: null })
+test('/health 未带密钥只回 ok；带密钥才报出六个协议入口、超时与限额', async () => {
+  const anon = await send('/health', { key: null })
+  assert.equal(anon.status, 200)
+  assert.deepEqual(anon.json, { ok: true }, 'unauthenticated /health must not leak channels, LAN addresses or limits')
+
+  const r = await send('/health')
   assert.equal(r.status, 200)
   assert.equal(r.json.ok, true)
   assert.equal(r.json.models, '/v1/models')
@@ -452,11 +456,39 @@ test('附加密钥可用、停用即失效，超出 rpm 拿 429', async () => {
   extraKeys.length = 0
 })
 
-test('浏览器预检能得到 CORS 应答（局域网客户端要用）', async () => {
+test('CORS 默认不回声任何 Origin；白名单里的浏览器 Origin 才能拿到预检应答', async () => {
   const r = await send('/v1/chat/completions', { method: 'OPTIONS', key: null, headers: { origin: 'http://example.test', 'access-control-request-method': 'POST' } })
   assert.equal(r.status, 204)
-  assert.equal(r.headers['access-control-allow-origin'], 'http://example.test')
-  assert.match(String(r.headers['access-control-allow-headers']), /x-api-key/)
+  assert.equal(r.headers['access-control-allow-origin'], undefined, 'no Origin may be echoed without opting in')
+  assert.equal(r.headers['access-control-allow-headers'], undefined)
+
+  /* 白名单明确写出来的 Origin 才拿到 CORS 头；其他网页依旧被浏览器拦住。 */
+  const gw = createGateway({
+    upstreamBase: 'http://127.0.0.1:' + stub.port,
+    upstreamKey: () => 'relay-secret',
+    getKey: () => '', keys: () => [], maxConcurrent: 4,
+    corsOrigins: ['http://example.test'],
+    log: () => {},
+  })
+  await gw.start({ host: '127.0.0.1', port: 0 })
+  gw.setKey(MASTER_KEY)
+  const preflight = (origin) => new Promise((resolve, reject) => {
+    const call = httpRequest('http://127.0.0.1:' + gw.state.port + '/v1/chat/completions', { method: 'OPTIONS', headers: { origin, 'access-control-request-method': 'POST' } }, (res) => {
+      res.resume()
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers }))
+    })
+    call.on('error', reject)
+    call.end()
+  })
+  try {
+    const allowed = await preflight('http://example.test')
+    assert.equal(allowed.status, 204)
+    assert.equal(allowed.headers['access-control-allow-origin'], 'http://example.test')
+    assert.match(String(allowed.headers['access-control-allow-headers']), /x-api-key/)
+    const denied = await preflight('http://evil.example')
+    assert.equal(denied.status, 204)
+    assert.equal(denied.headers['access-control-allow-origin'], undefined)
+  } finally { await gw.stop() }
 })
 
 test('主密钥走 x-api-key 也认（Claude Code 就是这么带的）', async () => {

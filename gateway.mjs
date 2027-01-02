@@ -568,6 +568,21 @@ export function createGateway(options) {
     return { id: String(found.id), label: String(found.label ?? found.id), hint: String(found.hint ?? ''),
       rpm: Number(found.rpm ?? 0), concurrent: Number(found.concurrent ?? 0) }
   }
+  /* Same key check as identify() without touching key stats: /health asks "may I see the full
+     report?" and an unauthenticated poll should not make a key look used. */
+  const authorized = (req) => {
+    const token = tokenOf(req)
+    if (token === '') return false
+    if (state.key !== '' && sameSecret(token, state.key)) return true
+    const given = digest(token)
+    let ok = false
+    for (const entry of keyring()) {
+      let bin = null
+      try { bin = Buffer.from(String(entry?.hash ?? ''), 'hex') } catch { bin = null }
+      if (bin !== null && bin.length === given.length && timingSafeEqual(bin, given) && entry.enabled !== false) ok = true
+    }
+    return ok
+  }
 
   /* Sliding one-minute window per key, plus a cap on how many requests we hand upstream at
      once. The pool channels rate-limit us if we pile on, and a runaway client would poison
@@ -707,17 +722,29 @@ export function createGateway(options) {
     res.once('close', release)
   }
 
-  /* Browser clients (a page, an Electron app, a web IDE) cannot even send the request unless
-     the preflight is answered and the origin is echoed back. */
+  /* CORS is opt-in. This gateway is called by non-browser clients carrying a Bearer key, so
+     echoing back whatever Origin a page sent bought nothing and let any website in the user's
+     browser spend the pool's quota. Name the browser origins that should be allowed through
+     options.corsOrigins (env XIOM_CORS_ORIGINS or the saved corsOrigins list); everything else
+     gets no access-control-allow-origin, and the browser blocks the read. */
+  const corsOriginList = () => {
+    try {
+      const raw = typeof options.corsOrigins === 'function' ? options.corsOrigins() : options.corsOrigins
+      return Array.isArray(raw) ? raw.map((o) => String(o).trim().toLowerCase()).filter((o) => o !== '') : []
+    } catch { return [] }
+  }
   const applyCors = (req, res) => {
     const origin = String(req.headers.origin ?? '')
     if (origin !== '') {
-      res.setHeader('access-control-allow-origin', origin)
       res.setHeader('vary', 'origin')
-      res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
-      res.setHeader('access-control-allow-headers', 'authorization, content-type, x-api-key, anthropic-version, anthropic-beta, openai-beta')
-      res.setHeader('access-control-expose-headers', 'x-request-id')
-      res.setHeader('access-control-max-age', '600')
+      const allowed = corsOriginList()
+      if (allowed.includes('*') || allowed.includes(origin.toLowerCase())) {
+        res.setHeader('access-control-allow-origin', origin)
+        res.setHeader('access-control-allow-methods', 'GET, POST, DELETE, OPTIONS')
+        res.setHeader('access-control-allow-headers', 'authorization, content-type, x-api-key, anthropic-version, anthropic-beta, openai-beta')
+        res.setHeader('access-control-expose-headers', 'x-request-id')
+        res.setHeader('access-control-max-age', '600')
+      }
     }
     if (req.method === 'OPTIONS') { res.writeHead(204); res.end(); return true }
     return false
@@ -2076,11 +2103,17 @@ export function createGateway(options) {
       res.once('close', write)
     }
     if (applyCors(req, res)) return
-    if (path === '/health') return json(res, 200, { ok: true, models: '/v1/models', responses: '/v1/responses', messages: '/v1/messages', store: '/v1/responses/{id}', embeddings: '/v1/embeddings', modelHealth: '/v1/models?healthy=1', timeouts: { firstByteMs: FIRST_BYTE_TIMEOUT_MS, streamIdleMs: STREAM_IDLE_TIMEOUT_MS, nonStreamMs: NONSTREAM_TIMEOUT_MS, totalMs: TOTAL_TIMEOUT_MS },
-      channels: channelReport(), channelLimits: { failLimit: CHANNEL_FAIL_LIMIT, cooldownMs: CHANNEL_COOLDOWN_MS, perChannel: channelLimits.perChannel, inFlight: channelLoad() },
-      contextWindows: typeof options.contextSource === 'function' ? (options.contextSource() === 'none' ? 'unknown' : 'context.json') : (typeof options.contextWindow === 'function' ? 'configured (context.json)' : 'unknown'),
-      direct: options.directSummary?.() ?? null,
-      listen: { host: state.host, port: state.port }, lan: state.host === '0.0.0.0' ? (options.lanAddresses?.() ?? []) : [], limits: { keys: keyring().filter((k) => k?.enabled !== false).length + (state.key === '' ? 0 : 1), maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } })
+    if (path === '/health') {
+      /* Unauthenticated callers get a liveness bit only. The detailed report names the channels,
+         their cooldowns, concurrency, LAN addresses and how many keys exist: that is for whoever
+         holds a gateway key, not for every page and process that can reach 127.0.0.1. */
+      if (!authorized(req)) return json(res, 200, { ok: true })
+      return json(res, 200, { ok: true, models: '/v1/models', responses: '/v1/responses', messages: '/v1/messages', store: '/v1/responses/{id}', embeddings: '/v1/embeddings', modelHealth: '/v1/models?healthy=1', timeouts: { firstByteMs: FIRST_BYTE_TIMEOUT_MS, streamIdleMs: STREAM_IDLE_TIMEOUT_MS, nonStreamMs: NONSTREAM_TIMEOUT_MS, totalMs: TOTAL_TIMEOUT_MS },
+        channels: channelReport(), channelLimits: { failLimit: CHANNEL_FAIL_LIMIT, cooldownMs: CHANNEL_COOLDOWN_MS, perChannel: channelLimits.perChannel, inFlight: channelLoad() },
+        contextWindows: typeof options.contextSource === 'function' ? (options.contextSource() === 'none' ? 'unknown' : 'context.json') : (typeof options.contextWindow === 'function' ? 'configured (context.json)' : 'unknown'),
+        direct: options.directSummary?.() ?? null,
+        listen: { host: state.host, port: state.port }, lan: state.host === '0.0.0.0' ? (options.lanAddresses?.() ?? []) : [], limits: { keys: keyring().filter((k) => k?.enabled !== false).length + (state.key === '' ? 0 : 1), maxConcurrent: limits.maxConcurrent, inFlight: inflightTotal() } })
+    }
     if (!state.enabled) { state.stats.failed += 1; return openaiError(res, 503, 'the XIOM gateway is switched off', 'service_unavailable') }
     const identity = identify(req)
     ledgerIdentity = identity

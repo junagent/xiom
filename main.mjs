@@ -1032,6 +1032,19 @@ async function boot() {
     directUpstream: (model) => (upstreams === null ? null : upstreams.resolve(model)),
     directModels: () => (upstreams === null ? [] : upstreams.models()),
     directSummary: () => (upstreams === null ? null : upstreams.summary()),
+    /* Browser origins allowed to call the gateway cross-origin. Empty by default: the gateway is
+       for non-browser clients carrying a Bearer key. A web client needs an explicit opt-in —
+       XIOM_CORS_ORIGINS=https://app.example,https://other.example or the saved
+       settings.xdpool.corsOrigins array. */
+    corsOrigins: () => {
+      const env = String(process.env.XIOM_CORS_ORIGINS ?? '').split(',')
+      let saved = []
+      try {
+        const list = backend?.root?.settings?.store?.xdpool?.corsOrigins
+        if (Array.isArray(list)) saved = list
+      } catch { saved = [] }
+      return [...env, ...saved]
+    },
     log: (line) => console.log('[xiom] ' + line),
   })
   logging.registerSecret(gatewayKey)
@@ -1214,7 +1227,8 @@ async function boot() {
       try { const answer = await fetch(url, { headers }); return await answer.json() }
       catch (e) { return { error: String(e?.message ?? e) } }
     }
-    entries.push(jsonEntry('health.json', await grab('http://' + gateway.state.host + ':' + gateway.state.port + '/health')))
+    /* Detailed /health is for the key holder now; the bundle presents the gateway key. */
+    entries.push(jsonEntry('health.json', await grab('http://' + gateway.state.host + ':' + gateway.state.port + '/health', { authorization: 'Bearer ' + gatewayKey })))
     /* /xiom/selfcheck is a gated route now; the bundle fetches it from inside this process,
        so it presents the same per-launch token the renderer uses. */
     entries.push(jsonEntry('selfcheck.json', await grab('http://127.0.0.1:' + ws.port + '/xiom/selfcheck', { 'x-xiom-ui': UI_TOKEN })))
